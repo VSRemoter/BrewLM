@@ -2,10 +2,22 @@
 export type SettingsSectionId = "appearance" | "ai" | "local" | "studio" | "audio" | "usage" | "data" | "phone" | "sync" | "sharing" | "about";
 
 let next: SettingsSectionId | null = null;
+let nextAnchor: string | null = null;
 
-/** Open Settings on this section next time (e.g. from a "BrewLM AI limit reached" notice). */
-export function openSettingsAt(id: SettingsSectionId): void {
+/**
+ * Open Settings on this section next time (e.g. from a "BrewLM AI limit reached" notice).
+ * `anchor` names a part of the section to scroll to (takeSettingsAnchor).
+ */
+export function openSettingsAt(id: SettingsSectionId, anchor?: string): void {
   next = id;
+  nextAnchor = anchor ?? null;
+}
+
+/** True once if Settings was opened to scroll to this part of a section. */
+export function takeSettingsAnchor(anchor: string): boolean {
+  if (nextAnchor !== anchor) return false;
+  nextAnchor = null;
+  return true;
 }
 
 /** The section asked for, once; null for the default. */

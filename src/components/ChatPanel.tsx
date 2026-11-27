@@ -33,6 +33,7 @@ import {
   Type,
   Pencil,
   Plus,
+  Quote,
   Route,
   Search,
   Settings2,
@@ -171,23 +172,12 @@ import { THEMES, chooseTheme } from "../lib/themes";
 import { FONTS, chooseFont } from "../lib/fonts";
 import type { Artifact, ChatMessage, Folder, Settings, Source, Thinking } from "../lib/types";
 import { BrewingStatus, IconButton } from "./ui";
+import { addQuote, parseQuoteArg, pickQuote, QUOTE_AUTHOR_MAX, QUOTE_LIMIT, QUOTE_TEXT_MAX, type ChatQuote } from "../lib/quotes";
+import { openSettingsAt } from "../lib/settingsNav";
+import { CHAT_QUOTES_ANCHOR } from "./settings/ChatQuotesCard";
 
 const HISTORY_LIMIT = 16;
 const EMPTY_INDEX: MentionIndex = { notebooks: [], folders: [], items: [] };
-
-/** Empty-chat inspiration: one quote is picked each time a new chat opens. */
-const CHAT_QUOTES: { text: string; author: string }[] = [
-  { text: "The mind is not a vessel to be filled, but a fire to be kindled.", author: "Plutarch" },
-  { text: "Somewhere, something incredible is waiting to be known.", author: "Carl Sagan" },
-  { text: "I am still learning.", author: "Michelangelo" },
-  { text: "The important thing is not to stop questioning.", author: "Albert Einstein" },
-  { text: "Real knowledge is to know the extent of one's ignorance.", author: "Confucius" },
-  { text: "He who learns but does not think, is lost; he who thinks but does not learn is in great danger.", author: "Confucius" },
-  { text: "Wonder is the beginning of wisdom.", author: "Socrates" },
-  { text: "It is not that I'm so smart. But I stay with the questions much longer.", author: "Albert Einstein" },
-  { text: "We are a way for the cosmos to know itself.", author: "Carl Sagan" },
-  { text: "The more I learn, the more I realize how much I don't know.", author: "Albert Einstein (attributed)" },
-];
 
 interface ChatCommand {
   cmd: string;
@@ -394,6 +384,13 @@ const COMMANDS: ChatCommand[] = [
     desc: "Show or hide token counts and cost on AI replies and Studio outputs",
     icon: Info,
     takesArgs: false,
+  },
+  {
+    cmd: "/quote add",
+    usage: '/quote add "<quote>" — <author>',
+    desc: "Save a quote for new chats to show",
+    icon: Quote,
+    takesArgs: true,
   },
   ...(["show", "hide"] as const).map((mode) => ({
     cmd: `/thinking ${mode}`,
@@ -662,6 +659,7 @@ Type \`/\` in the composer to browse them (arrow keys + Enter).
 - \`/imagemodel <id>\` — swaps the model \`/image\` draws with (your image models autocomplete). \`/imagemodel add <id>\` and \`/imagemodel remove <id>\` edit that list, just like \`/model\`; added ids are checked against OpenRouter's image models. Also in Settings → AI Model → Image model.
 - \`/researchmodel <id>\` — picks the model Deep Research and \`/search\` run on, separate from your chat model (your research models autocomplete); \`/researchmodel main\` goes back to your main model. \`/researchmodel add <id>\` and \`/researchmodel remove <id>\` edit that list. Also in Settings → AI Model → Research model.
 - \`/voice\` — shows which voices the Audio overview hosts use. \`/voicehost <name>\` and \`/voicecohost <name>\` switch the Host's and Co-Host's voice, and \`/voice swap\` trades them. \`/voice add <name>\` saves a voice — on OpenRouter use the model's own voice name (e.g. \`voice_3150\` for Voxtral TTS 3), for ElevenLabs add its voice ID too, e.g. \`/voice add Rachel 21m00Tcm4TlvDq8ikWAM\` — and \`/voice remove <name>\` deletes one. Also in Settings → Audio Voices.
+- \`/quote add "<quote>" — <author>\` — saves a quote to the list new, empty chats pick from, e.g. \`/quote add "Stay curious." — Anonymous\`. The author is optional. Up to ${QUOTE_LIMIT} quotes of ${QUOTE_TEXT_MAX} characters each. Edit, remove or turn them off in Settings → Appearance → New chat quotes.
 - \`/star\` — stars or un-stars this notebook (pinned order on the homepage).
 - \`/details [on|off]\` — shows or hides the token counts and cost under each AI reply and at the foot of each Studio output (e.g. "9.8k in · 637 out · $0.0042"). The cost is what OpenRouter billed; other providers show an estimate marked "~". Also in Settings → Appearance.
 - **Thinking effort** — the brain button beside Send in the chat box picks how hard reasoning models think before answering, app-wide: Auto (each model's own default), Low (faster and cheaper), Medium, or High (slower, better on hard questions). Models that don't reason ignore it, and local models don't show it. When it isn't Auto the button shows the level. Also in Settings → AI Model.
@@ -1242,11 +1240,24 @@ export default function ChatPanel({
   const [folders, setFolders] = useState<Folder[]>([]);
   const [ingesting, setIngesting] = useState(false);
   const [dragActive, setDragActive] = useState(false);
-  /** Quote for the empty-chat splash — re-rolled whenever a different chat opens. */
-  const emptyQuote = useMemo(
-    () => CHAT_QUOTES[Math.floor(Math.random() * CHAT_QUOTES.length)],
-    [chatId]
-  );
+  /**
+   * Quote for the empty-chat splash: re-rolled whenever a different chat opens,
+   * and when the list changes under it (only if the one on screen is gone).
+   */
+  const chatQuotes = settings.chatQuotes;
+  const [emptyQuote, setEmptyQuote] = useState<ChatQuote | null>(() => pickQuote(chatQuotes));
+  const quoteChatRef = useRef(chatId);
+  useEffect(() => {
+    const sameChat = quoteChatRef.current === chatId;
+    quoteChatRef.current = chatId;
+    setEmptyQuote((cur) =>
+      sameChat && cur && chatQuotes.some((q) => q.text === cur.text && q.author === cur.author) ? cur : pickQuote(chatQuotes, cur)
+    );
+  }, [chatId, chatQuotes]);
+  const editQuotes = () => {
+    openSettingsAt("appearance", CHAT_QUOTES_ANCHOR);
+    onOpenSettings();
+  };
   // Chat background popover; dimDraft mirrors chatBgDim for smooth live slider preview.
   const [bgMenuOpen, setBgMenuOpen] = useState(false);
   const [dimDraft, setDimDraft] = useState(chatBgDim);
@@ -2591,6 +2602,42 @@ export default function ChatPanel({
       return;
     }
 
+    // /quote add "<quote>" — <author>: save a quote for empty chats (Settings → Appearance).
+    if (/^\/quotes?(\s|$)/i.test(text)) {
+      const arg = text.replace(/^\/quotes?\s*/i, "").trim();
+      const addArg = /^add(\s|$)/i.test(arg) ? arg.replace(/^add\s*/i, "") : null;
+      let reply: string;
+      if (addArg === null || !addArg.trim()) {
+        reply =
+          'Save a quote for new chats with `/quote add "<quote>" — <author>`, e.g. `/quote add "Stay curious." — Anonymous`. The author is optional. ' +
+          `Up to ${QUOTE_LIMIT} quotes, ${QUOTE_TEXT_MAX} characters each (${QUOTE_AUTHOR_MAX} for the author). Edit or remove them in Settings → Appearance → New chat quotes.`;
+      } else {
+        const draft = parseQuoteArg(addArg);
+        const fresh = await loadSettings();
+        if (draft.text.trim().length > QUOTE_TEXT_MAX)
+          reply = `That quote is ${draft.text.trim().length} characters. Quotes can be up to ${QUOTE_TEXT_MAX}: try a shorter one.`;
+        else if (draft.author.trim().length > QUOTE_AUTHOR_MAX)
+          reply = `The author is ${draft.author.trim().length} characters. Authors can be up to ${QUOTE_AUTHOR_MAX}.`;
+        else {
+          const r = addQuote(fresh.chatQuotes, draft);
+          if (!r.ok) reply = r.error;
+          else {
+            await patchSettings({ chatQuotes: r.list });
+            onSettingsChanged();
+            reply =
+              `Saved to your new chat quotes (${r.list.length} of ${QUOTE_LIMIT}):\n\n> “${r.quote.text}”` +
+              (r.quote.author ? `\n> — ${r.quote.author}` : "") +
+              (fresh.showChatQuotes ? "" : "\n\nQuotes are turned off for new chats right now. Turn them on in Settings → Appearance → New chat quotes.");
+          }
+        }
+      }
+      const replyMsg = await addMessage(chatId, notebookId, "assistant", reply);
+      setMsgs((prev) => [...prev, replyMsg]);
+      onChatActivity?.(chatId, isFirst ? text : undefined);
+      textareaRef.current?.focus();
+      return;
+    }
+
     // /details [on|off] — show/hide the usage line under AI replies (app-wide).
     if (/^\/details(\s|$)/i.test(text)) {
       const arg = text.replace(/^\/details\s*/i, "").trim().toLowerCase();
@@ -3315,12 +3362,23 @@ export default function ChatPanel({
             <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-2xl bg-accent">
               <BrewIcon size={18} strokeWidth={1.8} className="text-accent-ink" />
             </div>
-            <p className="max-w-md text-[15px] font-medium italic leading-relaxed text-ink-2">
-              {`“${emptyQuote.text}”`}
-            </p>
-            <p className="mt-2 text-[12px] tracking-wide text-ink-3">
-              — {emptyQuote.author}
-            </p>
+            {settings.showChatQuotes && emptyQuote && (
+              <div className="group flex flex-col items-center">
+                <p className="max-w-md text-[15px] font-medium italic leading-relaxed text-ink-2">
+                  {`“${emptyQuote.text}”`}
+                </p>
+                {emptyQuote.author && (
+                  <p className="mt-2 text-[12px] tracking-wide text-ink-3">— {emptyQuote.author}</p>
+                )}
+                {/* Phones have no hover: the link stays faintly visible there. */}
+                <button
+                  onClick={editQuotes}
+                  className="mt-3 flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-ink-3 opacity-60 transition-opacity hover:text-ink-2 focus-visible:opacity-100 md:opacity-0 md:group-hover:opacity-100"
+                >
+                  <Pencil size={11} strokeWidth={2} /> Edit quotes
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <div ref={threadRef} className="chat-column chat-thread mx-auto px-5 py-6">

@@ -8,6 +8,7 @@ import { normalizeHex } from "./color";
 import { DEFAULT_CUSTOM_BG, DEFAULT_CUSTOM_TEXT } from "./customTheme";
 import { parseLookPrefs, parseMyLooks } from "./look";
 import { parseAppIcon } from "./appIcon";
+import { parseQuotes, serializeQuotes } from "./quotes";
 import type {
   Amount,
   AudioFormat,
@@ -312,6 +313,8 @@ const SERIALIZERS: { [K in keyof Settings]: (s: Settings) => string } = {
   look: (s) => JSON.stringify(s.look),
   myLooks: (s) => JSON.stringify(s.myLooks ?? []),
   appIcon: (s) => s.appIcon,
+  chatQuotes: (s) => serializeQuotes(s.chatQuotes),
+  showChatQuotes: (s) => (s.showChatQuotes ? "1" : "0"),
 };
 
 export async function loadSettings(): Promise<Settings> {
@@ -330,7 +333,7 @@ export async function loadSettings(): Promise<Settings> {
     localSttBaseUrl, localSttKey, localSttModel, searchService, searxngUrl, braveKey, tavilyKey,
     imageRunsOn, localImageBaseUrl, localImageKey, localImageModel, localImageApi,
     localSttEngine, builtinWhisperModel, localEmbedBaseUrl, localEmbedKey, localImageWorkflow, localTtsEngine,
-    animateBackgrounds, look, myLooks, appIcon, agentTools, agentStudio,
+    animateBackgrounds, look, myLooks, appIcon, agentTools, agentStudio, chatQuotes, showChatQuotes,
   ] = await Promise.all([
     getSetting("openrouterKey"),
     getSetting("openaiKey"),
@@ -403,6 +406,8 @@ export async function loadSettings(): Promise<Settings> {
     getSetting("appIcon"),
     getSetting("agentTools"),
     getSetting("agentStudio"),
+    getSetting("chatQuotes"),
+    getSetting("showChatQuotes"),
   ]);
   // Validate what we read — earlier builds may have persisted garbage values.
   const ttsProv: TtsProvider = (Object.keys(TTS_PROVIDER_LABELS) as TtsProvider[]).includes(
@@ -526,6 +531,9 @@ export async function loadSettings(): Promise<Settings> {
     look: parseLookPrefs(look),
     myLooks: parseMyLooks(myLooks),
     appIcon: parseAppIcon(appIcon),
+    chatQuotes: parseQuotes(chatQuotes),
+    // Missing key → on: new chats show a quote, as they always have.
+    showChatQuotes: showChatQuotes !== "0",
     keepRecordings: keepRecordings !== "0",
   });
 }

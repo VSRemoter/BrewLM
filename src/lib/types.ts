@@ -1,5 +1,6 @@
 import type { OpenRouterRouting } from "./routing";
 import type { Look, LookPrefs } from "./look";
+import type { ChatQuote } from "./quotes";
 
 export interface Notebook {
   id: string;
@@ -305,6 +306,10 @@ export interface Settings {
   myLooks: Look[];
   /** App icon variant id (appIcon.ts). Per device (sync.ts LOCAL_SETTINGS). */
   appIcon: string;
+  /** Quotes a new, empty chat picks from (quotes.ts); the built-in list until edited. */
+  chatQuotes: ChatQuote[];
+  /** A new, empty chat shows one of chatQuotes; off, just the BrewLM mark. */
+  showChatQuotes: boolean;
 }
 
 export interface Flashcard {

@@ -33,6 +33,7 @@ import { confirmAction } from "../ConfirmDialog";
 import { platform } from "../../platform";
 import type { Settings } from "../../lib/types";
 import { SelectMenu } from "../ui";
+import ChatQuotesCard from "./ChatQuotesCard";
 import ColorField from "./ColorField";
 import { Card, Disclosure, Row, SectionTitle, Slider, Toggle } from "./controls";
 import { ImportLookDialog, LookCard, SaveLookDialog, Segmented } from "./LookParts";
@@ -580,6 +581,8 @@ export default function AppearanceSection({
           <Toggle label="Open reasoning" checked={settings.showReasoning} onChange={(on) => patch({ showReasoning: on })} />
         </Row>
       </Card>
+
+      <ChatQuotesCard settings={settings} patch={patch} />
 
       {saving && <SaveLookDialog onSave={saveLook} onClose={() => setSaving(false)} />}
       {importing && <ImportLookDialog onImport={importLook} onClose={() => setImporting(false)} />}

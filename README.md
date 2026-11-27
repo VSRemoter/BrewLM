@@ -173,6 +173,7 @@ Type `/` in chat to open the palette with autocomplete.
 | `/voice add <name> [voice ID]` · `/voice remove <name>` | Save or delete a voice (ElevenLabs: a name + its voice ID; OpenRouter: the model's voice name, e.g. `voice_3150`) |
 | `/theme <name>` · `/font <name>` | Switch the app theme or interface font instantly |
 | `/details [on\|off]` | Show or hide token counts and cost under AI replies |
+| `/quote add "<quote>" — <author>` | Save a quote for new, empty chats to show (edit them in Settings → Appearance) |
 | `/ground` | Toggle source grounding for this notebook |
 | `/move <folder>` | File the notebook into a folder (`/move out` lifts it to the root) |
 | `/star` | Star or un-star the notebook |
