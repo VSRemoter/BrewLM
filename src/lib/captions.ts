@@ -133,8 +133,6 @@ export function vimeoRef(raw: string): VimeoRef | null {
   return id && /^\d{5,}$/.test(id) ? { id, hash } : null;
 }
 
-export const isVimeoUrl = (url: string) => vimeoRef(url) !== null;
-
 /** Vimeo players a page embeds (iframes, og:video), in page order, without duplicates. */
 export function embeddedVimeoRefs(html: string, max = MAX_VIDEOS): VimeoRef[] {
   const out: VimeoRef[] = [];

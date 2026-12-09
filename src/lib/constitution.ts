@@ -259,6 +259,3 @@ export const CONSTITUTION_TEMPLATES: ConstitutionTemplate[] = [
     body: ASSISTANT_BODY,
   },
 ];
-
-/** The body seeded when no template is chosen. */
-export const CONSTITUTION_BODY = CONSTITUTION_TEMPLATES[0].body;

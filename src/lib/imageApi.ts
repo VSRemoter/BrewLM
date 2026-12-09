@@ -87,11 +87,6 @@ export async function maxImagesPerRequest(model: string): Promise<number> {
   return Math.max(1, (await loadModelSpecs()).get(model.trim())?.n?.max ?? 1);
 }
 
-/** True when the model refuses to run without a reference image (edit-only models). */
-export async function requiresInputReference(model: string): Promise<boolean> {
-  return ((await loadModelSpecs()).get(model.trim())?.input_references?.min ?? 0) > 0;
-}
-
 /**
  * A few image models that can edit (accept a reference image), preferred ones
  * first — for "this model can't edit" suggestions.

@@ -22,7 +22,6 @@ import {
   localThinkingFields,
   prewarmCache,
   supportsTemperature,
-  takesThinking,
   ThinkSplitter,
 } from "./llm";
 
@@ -186,6 +185,30 @@ describe("OpenRouter output sizing", () => {
     replies.push(errorResponse(402, "You requested up to 32000 tokens, but can only afford 5000."), openAiText("ok"));
     expect(await ask({})).toBe("ok");
     expect(sent[1].max_tokens).toBe(5000);
+  });
+});
+
+describe("Thinking budget", () => {
+  it("caps thinking tokens on OpenRouter, even on Auto", async () => {
+    replies.push(openAiText("ok"));
+    await ask({ thinkingBudget: 8000 });
+    expect(sent[0].reasoning).toEqual({ max_tokens: 8000 });
+  });
+
+  it("sends nothing to a model that doesn't reason, or when thinking is Off", async () => {
+    replies.push(openAiText("a"), openAiText("b"));
+    await ask({ model: "plain/small", thinkingBudget: 8000 });
+    await ask({ thinking: "off", thinkingBudget: 8000 });
+    expect(sent[0].reasoning).toBeUndefined();
+    expect(sent[1].reasoning).toBeUndefined();
+  });
+
+  it("turns effort down to low on OpenAI and Anthropic", async () => {
+    replies.push(openAiText("a"), anthropicText("b"));
+    await ask({ provider: "openai", model: "o4-mini", thinking: "high", thinkingBudget: 8000 });
+    await ask({ provider: "anthropic", model: "claude-effort", thinkingBudget: 8000 });
+    expect(sent[0].reasoning_effort).toBe("low");
+    expect(sent[1].output_config).toEqual({ effort: "low" });
   });
 });
 
@@ -407,18 +430,6 @@ describe("Temperature", () => {
     await ask({ model: "anthropic/claude-opus-4.7", temperature: 0.3 });
     await ask({ model: "not/listed", temperature: 0.3 });
     expect(sent.map((b) => b.temperature)).toEqual([0.3, undefined, undefined, 0.3]);
-  });
-});
-
-describe("takesThinking", () => {
-  it("says which models take a thinking level, and null when it can't tell", async () => {
-    expect(await takesThinking("openrouter", "k", "think/big")).toBe(true);
-    expect(await takesThinking("openrouter", "k", "plain/small")).toBe(false);
-    expect(await takesThinking("anthropic", "k", "claude-effort")).toBe(true);
-    expect(await takesThinking("anthropic", "k", "claude-unknown")).toBeNull();
-    expect(await takesThinking("openai", "k", "o4-mini")).toBe(true);
-    expect(await takesThinking("openai", "k", "gpt-4o")).toBe(false);
-    expect(await takesThinking("local", "", "llama")).toBe(false);
   });
 });
 

@@ -467,6 +467,14 @@ export function chunksToBase64(chunks: Uint8Array[]): string {
   return btoa(bin);
 }
 
+/** The voice provider and model synthesizeScript uses with these settings (for an output's details). */
+export function voiceUsed(settings: Settings): { provider: Settings["ttsProvider"]; model?: string } {
+  const p = settings.ttsProvider;
+  if (p === "system") return { provider: p };
+  if (p === "brewlm") return { provider: p, model: aiConfigNow().roles.tts.model };
+  return { provider: p, model: settings.ttsModel.trim() || DEFAULT_TTS_MODELS[p] };
+}
+
 /**
  * Turn a script (solo narration or two-host conversation) into one
  * concatenated audio file, using the TTS provider configured in Settings →

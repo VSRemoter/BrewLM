@@ -927,26 +927,6 @@ html.theme-fade *::after {
   animation-duration: 2.1s;
 }
 
-@keyframes om-pulse-dot {
-  0%,
-  80%,
-  100% {
-    opacity: 0.25;
-  }
-  40% {
-    opacity: 1;
-  }
-}
-.typing-dot {
-  animation: om-pulse-dot 1.2s infinite;
-}
-.typing-dot:nth-child(2) {
-  animation-delay: 0.15s;
-}
-.typing-dot:nth-child(3) {
-  animation-delay: 0.3s;
-}
-
 /* While a drawing is open, the audio mini player steps clear of Excalidraw's
    corner controls (zoom/undo left, help right): to the bottom left while the
    drawing sits in the Studio panel, to the bottom centre in full screen. */

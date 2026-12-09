@@ -50,7 +50,7 @@ export function useAiOffered(): boolean {
       live = false;
     };
   }, []);
-  // Same rule as brewlmAi.ts aiOffered(): the account's answer once signed in, the public one otherwise.
+  // The account's answer once signed in, the public one otherwise.
   const account = status.account;
   return account ? account.aiForSale === true || account.plan === "pro" || account.plan === "max" : forSale;
 }

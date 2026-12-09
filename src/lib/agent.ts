@@ -115,6 +115,10 @@ export interface AgentRun {
 /** Written when the model is still asking for tools after its last round. */
 export const OUT_OF_STEPS =
   "I looked through your sources but ran out of look-ups before writing an answer. Try asking again, a little more specifically.";
+/** Written when the model used tools, then answered with nothing. */
+export const NO_ANSWER = "I looked through your sources but didn't manage to write an answer. Try asking again.";
+/** Leads the reason when the model's study item couldn't be made and it then wrote nothing. */
+export const NOT_MADE = "I couldn't make that in Studio: ";
 
 /** One message's usage over all its rounds (each round reports its own). */
 export function sumUsage(a: StreamUsage | null, b: StreamUsage): StreamUsage {
@@ -168,6 +172,23 @@ const str = (v: unknown): string => (typeof v === "string" ? v.trim() : typeof v
 const int = (v: unknown): number | undefined => {
   const n = typeof v === "number" ? v : typeof v === "string" && v.trim() ? Number(v) : NaN;
   return Number.isFinite(n) ? Math.floor(n) : undefined;
+};
+/**
+ * Free text however the model wrote it: a string, or a list or object of
+ * parts (some models structure a document's instructions as
+ * { covers, structure, look }). Anything else is "".
+ */
+const freeText = (v: unknown, depth = 0): string => {
+  if (typeof v === "string") return v.trim();
+  if (typeof v === "number") return String(v);
+  if (depth > 2 || !v || typeof v !== "object") return "";
+  const parts = Array.isArray(v)
+    ? v.map((x) => freeText(x, depth + 1))
+    : Object.entries(v).map(([k, x]) => {
+        const t = freeText(x, depth + 1);
+        return t && `${k.replace(/_/g, " ")}: ${t}`;
+      });
+  return parts.filter(Boolean).join("\n");
 };
 const quote = (s: string, max = 60) => `“${s.length > max ? `${s.slice(0, max - 1)}…` : s}”`;
 
@@ -355,8 +376,13 @@ const MAX_STUDY_SOURCES = 30;
  * document's instructions are the one free text, shown on the card in full
  * enough to judge. A notebook with no sources can still have a document made
  * (from general knowledge), and nothing else.
+ *
+ * `request` is the user's own message. When the model asks for a document
+ * but leaves out its instructions (or names them something else), the
+ * user's words are the instructions, rather than a refusal the model keeps
+ * running into.
  */
-export function studyTool(sources: Source[], start: StartStudy, defs: StudioDefaults = {}): AgentTool {
+export function studyTool(sources: Source[], start: StartStudy, defs: StudioDefaults = {}, request = ""): AgentTool {
   const { readable, find } = sourceIndex(sources);
   const kinds: readonly StudyKind[] = readable.length === 0 ? ["document"] : STUDY_KINDS;
 
@@ -375,7 +401,9 @@ export function studyTool(sources: Source[], start: StartStudy, defs: StudioDefa
         focus: str(a.focus),
         report: str(a.report_type) as StudyReport,
         format: (docFormatFrom(str(a.format)) ?? undefined) as DocFormat | undefined,
-        instructions: str(a.instructions),
+        instructions:
+          [a.instructions, a.instruction, a.description, a.details, a.content, a.prompt].map((v) => freeText(v)).find(Boolean) ||
+          (kind === "document" ? request.trim() : ""),
         title: str(a.title),
         sourceIds: picked.map((s) => s.id),
       },
@@ -470,6 +498,8 @@ export async function chatToolset(o: {
   seen?: Set<string>;
   /** Starts a Studio item; absent where there's no approval card or the notebook is read-only. */
   study?: StartStudy;
+  /** The user's message (a document's instructions when the model leaves them out). */
+  request?: string;
 }): Promise<AgentTool[]> {
   if (o.fixedPrompt) return [];
   const deeper = o.settings.agentTools && o.grounded && !o.whole;
@@ -477,7 +507,7 @@ export async function chatToolset(o: {
   if (!deeper && !study) return [];
   if (!(await agentAvailable(o.settings, o.apiKey))) return [];
   const tools: AgentTool[] = deeper ? sourceTools(o.sources, o.settings, o.seen) : [];
-  const maker = study ? studyTool(o.sources, o.study!, o.settings) : null;
+  const maker = study ? studyTool(o.sources, o.study!, o.settings, o.request) : null;
   if (maker) tools.push(maker);
   return tools;
 }
@@ -534,6 +564,8 @@ export async function* agentChat(opts: StreamOptions, run: AgentRun | null): Asy
   let charsLeft = TURN_CHARS;
   let reasoningBefore = "";
   let forceAnswer = false;
+  /** Why the last item the model asked for couldn't be made, until one is. */
+  let notMade = "";
 
   for (let round = 0; ; round++) {
     const last = forceAnswer || round >= MAX_TOOL_ROUNDS;
@@ -572,10 +604,14 @@ export async function* agentChat(opts: StreamOptions, run: AgentRun | null): Asy
       throw e;
     }
     if (thought.trim()) reasoningBefore = before ? `${before}\n\n${thought}` : thought;
-    if (asked.length === 0) return;
+    if (asked.length === 0) {
+      // Tools ran, then the answer came back empty: say why rather than leave a blank reply.
+      if (round > 0 && !text.trim()) yield notMade ? `${NOT_MADE}${notMade}` : NO_ANSWER;
+      return;
+    }
     if (last) {
       // Told to answer and still asking: keep what it wrote, or say why there's nothing.
-      if (!text.trim()) yield OUT_OF_STEPS;
+      if (!text.trim()) yield notMade ? `${NOT_MADE}${notMade}` : OUT_OF_STEPS;
       return;
     }
     if (opts.signal?.aborted) throw aborted();
@@ -601,9 +637,11 @@ export async function* agentChat(opts: StreamOptions, run: AgentRun | null): Asy
           approval = await tool.ask(args);
         } catch (e) {
           if (isAbortError(e) || opts.signal?.aborted) throw aborted();
-          out = `Not made: ${e instanceof Error ? e.message : String(e)}`;
+          notMade = e instanceof Error ? e.message : String(e);
+          out = `Not made: ${notMade}`;
         }
         if (approval) {
+          notMade = "";
           calls++;
           done.add(signature(call, args));
           const step: AgentStep = { label: approval.title.replace(/\?$/, ""), ok: true, running: true };

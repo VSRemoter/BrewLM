@@ -9,8 +9,8 @@
  * in a sandboxed iframe (scripts only, opaque origin, no network) — see
  * sandboxDoc.
  */
-import { streamChat, type LlmMessage, type StreamUsage } from "./llm";
-import type { Provider, Thinking } from "./types";
+import type { PassProgress } from "./interactiveProgress";
+import { streamChat, type StreamOptions } from "./llm";
 
 export interface InteractiveOptions {
   /** What to build, in the user's words; empty = the model picks something fitting from the sources. */
@@ -148,34 +148,53 @@ export function extractHtml(raw: string): string {
 }
 
 /**
- * Stream the page build and return the extracted HTML. llm.ts sizes the
- * output to the model's own limit; progress reports the characters written
- * so far so the job row can show the page growing.
+ * One streamed pass (storyboard or page) that reports what it has so far —
+ * reply, reasoning and how long it has been writing — at most every 400 ms.
  */
-export async function writePage(opts: {
-  provider: Provider;
-  apiKey: string;
-  model: string;
-  temperature?: number;
-  thinking?: Thinking;
-  maxOutput?: number | null;
-  messages: LlmMessage[];
-  signal: AbortSignal;
-  onUsage?: (usage: StreamUsage) => void;
-  onProgress?: (chars: number) => void;
-}): Promise<string> {
+export async function streamPass(opts: StreamOptions & { onProgress?: (p: PassProgress) => void }): Promise<string> {
   const { onProgress, ...request } = opts;
-  let out = "";
+  let text = "";
+  let thinking = "";
+  let firstText = 0;
   let reported = 0;
-  for await (const delta of streamChat(request)) {
-    out += delta;
-    if (onProgress && Date.now() - reported > 400) {
-      reported = Date.now();
-      onProgress(out.length);
-    }
+  const report = () => {
+    if (!onProgress || Date.now() - reported < 400) return;
+    reported = Date.now();
+    onProgress({ text, thinking, writingMs: firstText ? Date.now() - firstText : 0 });
+  };
+  const stream = streamChat({
+    ...request,
+    onReasoning: (r) => {
+      thinking = r;
+      request.onReasoning?.(r);
+      report();
+    },
+  });
+  for await (const delta of stream) {
+    if (!firstText && delta) firstText = Date.now();
+    text += delta;
+    report();
   }
-  return extractHtml(out);
+  return text;
 }
+
+/**
+ * Stream the page build and return the extracted HTML. llm.ts sizes the
+ * output to the model's own limit; progress lets the job row show the stage
+ * and time left (interactiveProgress.ts).
+ */
+export async function writePage(
+  opts: StreamOptions & { signal: AbortSignal; onProgress?: (p: PassProgress) => void }
+): Promise<string> {
+  return extractHtml(await streamPass({ thinkingBudget: PAGE_THINKING_BUDGET, ...opts }));
+}
+
+/**
+ * Most tokens a page build (new page, Fix, revision) may spend thinking. The
+ * storyboard already did the planning; left alone, a reasoning model can
+ * think through its whole output allowance and never write the page.
+ */
+export const PAGE_THINKING_BUDGET = 8000;
 
 /* --------------------------------- sandbox --------------------------------- */
 

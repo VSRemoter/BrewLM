@@ -41,8 +41,6 @@ const EMBED_BATCH = 64;
 const EMBED_MODEL_OR = "openai/text-embedding-3-small";
 const EMBED_MODEL_OAI = "text-embedding-3-small";
 const EMBED_DIMS = 512;
-/** Above this much source text, report tools condense instead of retrieving. */
-export const MAP_REDUCE_THRESHOLD = 45_000;
 
 /** True for sources that carry prompt-usable text (not constitutions or media still lacking a description/transcript). */
 export const isRetrievable = (s: Source) => {
@@ -613,131 +611,199 @@ export async function rankChunks(
   return out;
 }
 
-/* ------------------------- map-reduce condensation ------------------------ */
+/* ------------------------- notes on every source ------------------------- */
+/*
+ * For notebooks too big to send whole, Studio tools get notes on EVERY
+ * source plus the passages most relevant to what they're making
+ * (studioGrounding.ts). Each source's notes are written once and kept until
+ * that source changes, so adding a source costs one source's worth of calls,
+ * not a pass over the whole notebook.
+ */
 
 const MAX_GROUPS_PER_LEVEL = 60;
-/** Parallel condense calls per pass — keeps a whole-book condense under a minute. */
+/** Parallel note calls within one source. */
 const CONDENSE_POOL = 4;
+/** Sources taking notes at once (cloud): with CONDENSE_POOL, at most 8 calls in flight. */
+const SOURCE_POOL = 2;
+/** A source this short goes into the notes as it is: a summary would save nothing. */
+const VERBATIM_NOTE_CHARS = 3000;
+/** Longest one source's notes get, so a whole book still leaves room for the other sources. */
+const MAX_SOURCE_NOTES = 8000;
+/** Output cap for one note call: notes are short, but a reasoning model thinks first. */
+const NOTE_MAX_TOKENS = 16_000;
+/** Thinking for one note call: it's transcription, not reasoning. */
+const NOTE_THINKING_BUDGET = 2000;
+/** Words per note never go below this, however many groups share the target. */
+const MIN_NOTE_WORDS = 150;
 
 interface CondenseItem {
   label: string;
   text: string;
 }
 
+/** How long one source's notes may be: about a seventh of it, within bounds. */
+export function sourceNoteTarget(chars: number): number {
+  return Math.min(MAX_SOURCE_NOTES, Math.max(VERBATIM_NOTE_CHARS, Math.round(chars * 0.15)));
+}
+
+/** Content fingerprint (length + FNV-1a): changes whenever a source's text does. */
+function textSig(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return `${text.length}:${(h >>> 0).toString(36)}`;
+}
+
 /**
  * Reduce `items` to ≤ targetChars of dense notes via repeated LLM passes.
- * Each pass groups items up to the budget's condenseGroup and condenses each group, so
- * arbitrarily large material converges (400-page PDF: ~100 groups → ~7 notes).
+ * Each pass groups items up to the budget's condenseGroup and condenses each
+ * group, asking for its share of the target, so large material converges
+ * without collapsing (a 400-page source: ~30 groups → one more pass → done).
  */
 async function condenseTo(
   items: CondenseItem[],
   settings: Settings,
-  focus: string,
   targetChars: number,
+  acc: ReturnType<typeof newUsageAccumulator>,
   signal?: AbortSignal
 ): Promise<string> {
-  const goal = focus || "a comprehensive, detailed representation of the full notebook material";
   let notes = items;
-  // Fold every map-reduce call into one usage event: a 400-page notebook fires
-  // ~100 completions per condensation, and the dashboard should show the true
-  // total cost — without 100 phantom generations.
-  const acc = newUsageAccumulator();
-  try {
-    for (let pass = 0; pass < 4; pass++) {
-      throwIfAborted(signal);
-      const joined = notes.map((n) => `### ${n.label}\n${n.text}`).join("\n\n");
-      if (joined.length <= targetChars) return joined;
+  const joinNotes = (list: CondenseItem[]) => list.map((n) => n.text).join("\n\n");
+  for (let pass = 0; pass < 4; pass++) {
+    throwIfAborted(signal);
+    const joined = joinNotes(notes);
+    if (joined.length <= targetChars) return joined;
 
-      // Huge material gets bigger groups rather than a dropped tail: every
-      // pass covers ALL of the text in roughly MAX_GROUPS_PER_LEVEL calls.
-      const total = notes.reduce((n, item) => n + item.text.length, 0);
-      // Local models: groups must fit the window, even if that means more calls.
-      const groupCap = contextBudget(settings).condenseGroup;
-      const groupChars =
-        settings.provider === "local" ? groupCap : Math.max(groupCap, Math.ceil(total / MAX_GROUPS_PER_LEVEL));
-      const groups: CondenseItem[] = [];
-      let cur: CondenseItem | null = null;
-      for (const item of notes) {
-        if (cur && cur.text.length + item.text.length > groupChars) {
-          groups.push(cur);
-          cur = { label: item.label, text: item.text };
-        } else if (cur) {
-          cur = { label: cur.label, text: `${cur.text}\n\n${item.text}` };
-        } else {
-          cur = { label: item.label, text: item.text };
-        }
+    // Huge material gets bigger groups rather than a dropped tail: every
+    // pass covers ALL of the text in roughly MAX_GROUPS_PER_LEVEL calls.
+    const total = notes.reduce((n, item) => n + item.text.length, 0);
+    // Local models: groups must fit the window, even if that means more calls.
+    const groupCap = contextBudget(settings).condenseGroup;
+    const groupChars =
+      settings.provider === "local" ? groupCap : Math.max(groupCap, Math.ceil(total / MAX_GROUPS_PER_LEVEL));
+    const groups: CondenseItem[] = [];
+    let cur: CondenseItem | null = null;
+    for (const item of notes) {
+      if (cur && cur.text.length + item.text.length > groupChars) {
+        groups.push(cur);
+        cur = { label: item.label, text: item.text };
+      } else if (cur) {
+        cur = { label: cur.label, text: `${cur.text}\n\n${item.text}` };
+      } else {
+        cur = { label: item.label, text: item.text };
       }
-      if (cur) groups.push(cur);
-
-      const next = await mapPool(groups, CONDENSE_POOL, async (g) => {
-        const note = (
-          await complete({
-            provider: settings.provider,
-            apiKey: activeKey(settings),
-            model: settings.model,
-            // Notes are short, but a reasoning model thinks first: a small fixed
-            // cap left it no room to write, failing the whole podcast or report.
-            thinking: settings.thinking,
-            maxOutput: settings.maxOutput,
-            signal,
-            onUsage: (u) => addUsage(acc, u),
-            messages: [
-              {
-                role: "user",
-                content:
-                  `Below is an excerpt from "${g.label}". Extract everything relevant to ${goal} ` +
-                  `as dense bullet notes (max 400 words): key facts, arguments, figures, dates, names, ` +
-                  `definitions, caveats. Quote specifics exactly; write nothing that isn't in the excerpt.\n\n${g.text}`,
-              },
-            ],
-          })
-        ).trim();
-        return { label: g.label, text: note };
-      });
-      if (next.length === 0) return joined.slice(0, targetChars);
-      notes = next;
     }
-    return notes.map((n) => `### ${n.label}\n${n.text}`).join("\n\n").slice(0, targetChars);
-  } finally {
-    void recordAccumulated("studio", settings.provider, settings.model, acc);
+    if (cur) groups.push(cur);
+    // ~6.5 characters a word: each note gets its share of the target.
+    const words = Math.max(MIN_NOTE_WORDS, Math.min(1200, Math.floor(targetChars / groups.length / 6.5)));
+
+    const next = await mapPool(groups, CONDENSE_POOL, async (g) => {
+      const note = (
+        await complete({
+          provider: settings.provider,
+          apiKey: activeKey(settings),
+          model: settings.model,
+          thinking: settings.thinking,
+          thinkingBudget: NOTE_THINKING_BUDGET,
+          maxOutput: settings.maxOutput,
+          maxTokens: NOTE_MAX_TOKENS,
+          signal,
+          onUsage: (u) => addUsage(acc, u),
+          messages: [
+            {
+              role: "user",
+              content:
+                `Below is an excerpt from "${g.label}". Write dense bullet notes on everything in it ` +
+                `(max ${words} words): key facts, arguments, figures, dates, names, definitions, ` +
+                `formulas, examples and caveats. Quote specifics exactly; write nothing that isn't in the excerpt.\n\n${g.text}`,
+            },
+          ],
+        })
+      ).trim();
+      return { label: g.label, text: note };
+    });
+    if (next.length === 0) return joined.slice(0, targetChars);
+    notes = next;
   }
+  return joinNotes(notes).slice(0, targetChars);
+}
+
+/** The source's text in pieces of about `cap` characters, from its index when it has one. */
+async function sourcePieces(src: Source, cap: number): Promise<string[]> {
+  const chunks = await chunksForSource(src.id);
+  const bodies: string[] = [];
+  if (chunks.length > 0) bodies.push(...chunks.map((c) => c.text));
+  else {
+    const text = sourceText(src);
+    for (let i = 0; i < text.length; i += cap) bodies.push(text.slice(i, i + cap));
+  }
+  const pieces: string[] = [];
+  let cur = "";
+  for (const b of bodies) {
+    if (cur && cur.length + b.length > cap) {
+      pieces.push(cur);
+      cur = b;
+    } else {
+      cur = cur ? `${cur}\n\n${b}` : b;
+    }
+  }
+  if (cur) pieces.push(cur);
+  return pieces;
+}
+
+/** One source's notes: its own text when short, else read in full and kept until the text changes. */
+async function sourceNotes(
+  src: Source,
+  settings: Settings,
+  acc: ReturnType<typeof newUsageAccumulator>,
+  signal?: AbortSignal
+): Promise<string> {
+  const text = sourceText(src);
+  const target = sourceNoteTarget(text.length);
+  if (text.length <= target) return text;
+  const key = `condense.src.${src.id}`;
+  const sig = textSig(text);
+  try {
+    const raw = await getSetting(key);
+    if (raw) {
+      const cached = JSON.parse(raw) as { sig?: string; notes?: string };
+      if (cached.sig === sig && typeof cached.notes === "string" && cached.notes.length > 0) return cached.notes;
+    }
+  } catch {
+    /* cache miss or corrupt entry — recompute */
+  }
+  const pieces = await sourcePieces(src, contextBudget(settings).condenseGroup);
+  const notes = await condenseTo(
+    pieces.map((p) => ({ label: src.title, text: p })),
+    settings,
+    target,
+    acc,
+    signal
+  );
+  try {
+    await setSetting(key, JSON.stringify({ sig, notes }));
+  } catch {
+    /* caching is best-effort */
+  }
+  return notes;
 }
 
 /**
- * Exhaustive coverage of every source (chunk-level), for notebook-wide
- * reports on material far larger than any context window. Returns notes
- * grounded in the sources, grouped under their titles.
+ * How many characters each source's notes get when they must share `target`:
+ * short ones keep everything, the rest split what's left evenly.
  */
-export async function condenseSources(
-  sources: Source[],
-  settings: Settings,
-  focus: string,
-  onPhase?: (phase: string) => void,
-  signal?: AbortSignal
-): Promise<string> {
-  const textual = sources.filter(isRetrievable).slice(0, 12);
-  const groupCap = contextBudget(settings).condenseGroup;
-  // Chunk-level starting points keep even huge single sources fully covered.
-  const items: CondenseItem[] = [];
-  for (const src of textual) {
-    const chunks = await chunksForSource(src.id);
-    const bodies = chunks.length
-      ? chunks.map((c) => c.text)
-      : [sourceText(src).slice(0, groupCap)];
-    // Pre-group chunks so level 1 starts near groupCap per item.
-    let cur = "";
-    for (const b of bodies) {
-      if (cur && cur.length + b.length > groupCap) {
-        items.push({ label: src.title, text: cur });
-        cur = b;
-      } else {
-        cur = cur ? `${cur}\n\n${b}` : b;
-      }
-    }
-    if (cur) items.push({ label: src.title, text: cur });
-  }
-  onPhase?.(`Condensing ${textual.length} sources (full coverage)…`);
-  return condenseTo(items, settings, focus, Math.min(28_000, contextBudget(settings).sources), signal);
+export function shareNotes(lengths: number[], target: number): number[] {
+  const out = new Array<number>(lengths.length).fill(0);
+  const order = lengths.map((len, i) => ({ len, i })).sort((a, b) => a.len - b.len);
+  let left = Math.max(0, target);
+  order.forEach(({ len, i }, k) => {
+    const fair = Math.floor(left / (order.length - k));
+    out[i] = Math.min(len, fair);
+    left -= out[i];
+  });
+  return out;
 }
 
 /** Changes whenever a source is added, removed, or its content edited. */
@@ -749,35 +815,103 @@ function notebookSignature(sources: Source[]): string {
     .join("|");
 }
 
-/**
- * Focus-neutral whole-notebook condensation, cached per notebook content
- * state in the settings table. The expensive map-reduce runs once; every
- * Studio tool (report, flashcards, quiz, mindmap, audio) then reuses the
- * same notes until any source changes.
- */
-/**
- * Condensations in progress, so parallel Studio jobs share one pass instead of
- * each running it. `waiters` counts the jobs still wanting it: the pass stops
- * only when the last of them is cancelled.
- */
-const condensing = new Map<string, { work: Promise<string>; ctrl: AbortController; waiters: number }>();
+/** Heading for one source's notes. */
+const notesHeading = (title: string) => `### ${title}\n`;
 
-/** `signal` cancels this caller's wait; the shared pass stops once no caller is left. */
-export async function condenseNotebook(
+async function notebookNotesOnce(
   notebookId: string,
   sources: Source[],
   settings: Settings,
+  targetChars: number,
+  onPhase?: (phase: string) => void,
+  signal?: AbortSignal
+): Promise<string> {
+  const textual = inDocumentOrder(sources.filter(isRetrievable));
+  const sig = `${notebookSignature(textual)}#${targetChars}`;
+  const cacheKey = `condense.${notebookId}`;
+  try {
+    const raw = await getSetting(cacheKey);
+    if (raw) {
+      const cached = JSON.parse(raw) as { sig?: string; notes?: string };
+      if (cached.sig === sig && typeof cached.notes === "string" && cached.notes.length > 0) return cached.notes;
+    }
+  } catch {
+    /* cache miss or corrupt entry — recompute */
+  }
+  // Fold every note call into one usage event: a big notebook fires dozens of
+  // completions, and the dashboard should show the true total — without
+  // dozens of phantom generations.
+  const acc = newUsageAccumulator();
+  try {
+    let done = 0;
+    const phase = () =>
+      onPhase?.(`Taking notes on every source — ${done} of ${textual.length}…`);
+    phase();
+    const perSource = await mapPool(textual, settings.provider === "local" ? 1 : SOURCE_POOL, async (src) => {
+      const text = await sourceNotes(src, settings, acc, signal);
+      done++;
+      phase();
+      return text;
+    });
+    // Too long together (a very big notebook, or a small local window):
+    // shorten the longest sources' notes to their share; every source stays in.
+    const room = targetChars - textual.reduce((n, s) => n + notesHeading(s.title).length + 2, 0);
+    const shares = shareNotes(perSource.map((t) => t.length), room);
+    const fitted = await mapPool(
+      perSource.map((text, i) => ({ text, i })),
+      CONDENSE_POOL,
+      async ({ text, i }) => {
+        const share = shares[i];
+        if (text.length <= share) return text;
+        if (share < 600) return text.slice(0, share);
+        return (await condenseTo([{ label: textual[i].title, text }], settings, share, acc, signal)).slice(0, share);
+      }
+    );
+    const notes = textual.map((s, i) => `${notesHeading(s.title)}${fitted[i]}`).join("\n\n");
+    try {
+      await setSetting(cacheKey, JSON.stringify({ sig, notes }));
+    } catch {
+      /* caching is best-effort */
+    }
+    return notes;
+  } finally {
+    void recordAccumulated("studio", settings.provider, settings.model, acc);
+  }
+}
+
+/**
+ * Notes in progress, so parallel Studio jobs share one pass instead of each
+ * running it. `waiters` counts the jobs still wanting it: the pass stops
+ * only when the last of them is cancelled. (Notes already finished for a
+ * source are kept either way.)
+ */
+const condensing = new Map<string, { work: Promise<string>; ctrl: AbortController; waiters: number }>();
+
+/**
+ * Notes on every source of the notebook, under its title, at most
+ * `targetChars` long. `signal` cancels this caller's wait; the shared pass
+ * stops once no caller is left.
+ */
+export async function notebookNotes(
+  notebookId: string,
+  sources: Source[],
+  settings: Settings,
+  targetChars: number,
   onPhase?: (phase: string) => void,
   signal?: AbortSignal
 ): Promise<string> {
   throwIfAborted(signal);
-  const key = `${notebookId}:${notebookSignature(sources)}`;
+  const key = `${notebookId}:${notebookSignature(sources)}#${targetChars}`;
   let run = condensing.get(key);
   if (run) {
-    onPhase?.("Waiting for the notebook summary another tool is building…");
+    onPhase?.("Waiting for the source notes another tool is writing…");
   } else {
     const ctrl = new AbortController();
-    const started = { work: condenseNotebookOnce(notebookId, sources, settings, onPhase, ctrl.signal), ctrl, waiters: 0 };
+    const started = {
+      work: notebookNotesOnce(notebookId, sources, settings, targetChars, onPhase, ctrl.signal),
+      ctrl,
+      waiters: 0,
+    };
     condensing.set(key, started);
     void started.work
       .catch(() => {})
@@ -812,40 +946,4 @@ function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
     signal.addEventListener("abort", onAbort, { once: true });
     work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
   });
-}
-
-async function condenseNotebookOnce(
-  notebookId: string,
-  sources: Source[],
-  settings: Settings,
-  onPhase?: (phase: string) => void,
-  signal?: AbortSignal
-): Promise<string> {
-  const sig = notebookSignature(sources);
-  const cacheKey = `condense.${notebookId}`;
-  try {
-    const raw = await getSetting(cacheKey);
-    if (raw) {
-      const cached = JSON.parse(raw) as { sig?: string; notes?: string };
-      if (cached.sig === sig && typeof cached.notes === "string" && cached.notes.length > 0) {
-        return cached.notes;
-      }
-    }
-  } catch {
-    /* cache miss or corrupt entry — recompute */
-  }
-  const notes = await condenseSources(sources, settings, "", onPhase, signal);
-  try {
-    await setSetting(cacheKey, JSON.stringify({ sig, notes }));
-  } catch {
-    /* caching is best-effort */
-  }
-  return notes;
-}
-
-/** System-prompt wrapper for condensed notebook notes (shared by all tools). */
-export function condensedSystemPrompt(notes: string, role?: { persona: string; rules: string }): string {
-  if (role)
-    return `${role.persona}\n\n# Rules\n${role.rules}\n\nBelow are condensed notes covering EVERY source in the notebook (produced by a full pass over the material). Treat them as the authoritative content of the notebook.\n\n${notes}`;
-  return `You are BrewLM, a thoughtful study assistant. Below are condensed notes covering EVERY source in the notebook (produced by a full pass over the material). Treat them as the authoritative content of the notebook; cite facts to the listed source titles.\n\n${notes}`;
 }

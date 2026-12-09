@@ -229,7 +229,22 @@ export function fmtUsageLine(u: {
 
 /* ---------------------------- Per-output totals --------------------------- */
 
-/** What one Studio output cost to make, saved with it (artifacts.usage, JSON). */
+/** A voice provider (Settings → Audio voices); a plain string keeps this module free of settings types. */
+export type VoiceProvider = "system" | "brewlm" | "openai" | "openrouter" | "elevenlabs" | "local";
+
+/** One instruction sent to make an output, kept for its details card. */
+export interface OutputPrompt {
+  /** What it was: "Prompt", "Revision", "Your request"… */
+  label: string;
+  text: string;
+  /** Characters in the full prompt when `text` was cut to fit (PROMPT_KEEP_CHARS). */
+  fullLength?: number;
+}
+
+/**
+ * What one Studio output cost to make, saved with it (artifacts.usage, JSON).
+ * The fields after `estimated` came later: outputs made before them have none.
+ */
 export interface OutputUsage {
   input: number;
   output: number;
@@ -238,10 +253,39 @@ export interface OutputUsage {
   costUsd?: number;
   /** The cost includes price-table estimates. */
   estimated?: boolean;
+  /** Model calls that reported token counts (absent on older outputs, which only saved when some did). */
+  calls?: number;
+  /** Every chat model asked, in order of first use. */
+  models?: { provider: Provider; model: string }[];
+  /** OpenRouter's upstream providers that served the calls ("DeepInfra"…). */
+  servedBy?: string[];
+  /** What providers billed, summed: calls that reported their cost, plus local calls at $0. */
+  billedUsd?: number;
+  /** Providers with at least one call whose cost was not reported: the true total is unknown. */
+  unbilled?: Provider[];
+  /** Some calls ran on BrewLM AI, which is paid for by the plan, not per call. */
+  plan?: boolean;
+  /** The voices that read an audio overview; their cost is never in the totals above. */
+  voice?: { provider: VoiceProvider; model?: string };
+  /** Wall-clock time from start to save, every run added up. */
+  durationMs?: number;
+  /** Generations behind this output: 1, plus one per revision in place. */
+  runs?: number;
+  /** The instructions sent, oldest first (at most MAX_PROMPTS). */
+  prompts?: OutputPrompt[];
+  /** Prompts sent but not kept once MAX_PROMPTS was reached. */
+  promptsOmitted?: number;
+  /** Revised in place from an output made before details were recorded: some are missing. */
+  partial?: boolean;
 }
 
 /** One model call's usage, with the provider and model that actually served it. */
 export type UsageSink = (provider: Provider, model: string, u: StreamUsage) => void;
+
+/** Longest prompt kept with an output; a longer one keeps its start and its length. */
+export const PROMPT_KEEP_CHARS = 8000;
+/** Most prompts kept with one output (an audio script asks once per section). */
+export const MAX_PROMPTS = 6;
 
 /**
  * Running total across every model call behind one output (a storyboard plus
@@ -253,18 +297,72 @@ export interface UsageMeter {
   costUsd: number;
   priced: boolean;
   calls: number;
+  started: number;
+  models: { provider: Provider; model: string }[];
+  servedBy: string[];
+  billedUsd: number;
+  unbilled: Provider[];
+  plan: boolean;
+  voice?: { provider: VoiceProvider; model?: string };
+  prompts: OutputPrompt[];
+  promptsOmitted: number;
 }
 
-export function newUsageMeter(): UsageMeter {
-  return { total: { input: 0, output: 0, cachedRead: 0 }, costUsd: 0, priced: true, calls: 0 };
+export function newUsageMeter(now = Date.now()): UsageMeter {
+  return {
+    total: { input: 0, output: 0, cachedRead: 0 },
+    costUsd: 0,
+    priced: true,
+    calls: 0,
+    started: now,
+    models: [],
+    servedBy: [],
+    billedUsd: 0,
+    unbilled: [],
+    plan: false,
+    prompts: [],
+    promptsOmitted: 0,
+  };
+}
+
+/** Note a chat model asked for this output, whether or not it reports usage. */
+export function meterModel(m: UsageMeter, provider: Provider, model: string): void {
+  if (!m.models.some((x) => x.provider === provider && x.model === model)) m.models.push({ provider, model });
+}
+
+/** Keep one instruction sent for this output (cut to PROMPT_KEEP_CHARS). */
+export function meterPrompt(m: UsageMeter, label: string, text: string): void {
+  const t = text.trim();
+  if (!t) return;
+  if (m.prompts.length >= MAX_PROMPTS) {
+    m.promptsOmitted += 1;
+    return;
+  }
+  m.prompts.push(
+    t.length > PROMPT_KEEP_CHARS ? { label, text: t.slice(0, PROMPT_KEEP_CHARS), fullLength: t.length } : { label, text: t }
+  );
+}
+
+/** The voices that read this output aloud. */
+export function meterVoice(m: UsageMeter, provider: VoiceProvider, model?: string): void {
+  m.voice = model ? { provider, model } : { provider };
 }
 
 export function meterUsage(m: UsageMeter, provider: Provider, model: string, u: StreamUsage): void {
   if (!u.input && !u.output && !u.cachedRead && !u.cachedWrite && !u.costUsd) return;
+  meterModel(m, provider, model);
   m.calls += 1;
   m.total.input += u.input ?? 0;
   m.total.output += u.output ?? 0;
   m.total.cachedRead += u.cachedRead ?? 0;
+  if (u.servedBy && !m.servedBy.includes(u.servedBy)) m.servedBy.push(u.servedBy);
+  // What was really charged: only a provider-reported amount counts; a
+  // price-table estimate is a guess, so that provider's total stays unknown.
+  if (provider === "brewlm") m.plan = true;
+  else if (provider === "local") {
+    // The user's own model server: nothing is billed.
+  } else if (typeof u.costUsd === "number") m.billedUsd += u.costUsd;
+  else if (!m.unbilled.includes(provider)) m.unbilled.push(provider);
   const cost = replyCostUsd(provider, model, u);
   if (!cost) m.priced = false;
   else {
@@ -273,22 +371,70 @@ export function meterUsage(m: UsageMeter, provider: Provider, model: string, u: 
   }
 }
 
-/** The meter's total, or null when no call reported usage. */
-export function meterTotal(m: UsageMeter): OutputUsage | null {
-  if (m.calls === 0) return null;
-  return { ...m.total, costUsd: m.priced ? m.costUsd : undefined };
+/** The meter's total: what this run cost, took and asked. */
+export function meterTotal(m: UsageMeter, now = Date.now()): OutputUsage {
+  // A cloud model that reported no usage at all: what it charged is unknown.
+  const unbilled = [...m.unbilled];
+  if (m.calls === 0)
+    for (const x of m.models)
+      if (x.provider !== "local" && x.provider !== "brewlm" && !unbilled.includes(x.provider)) unbilled.push(x.provider);
+  const plan = m.plan || (m.calls === 0 && m.models.some((x) => x.provider === "brewlm"));
+  return {
+    ...m.total,
+    costUsd: m.calls > 0 && m.priced ? m.costUsd : undefined,
+    calls: m.calls,
+    models: [...m.models],
+    ...(m.servedBy.length ? { servedBy: [...m.servedBy] } : {}),
+    billedUsd: m.billedUsd,
+    ...(unbilled.length ? { unbilled } : {}),
+    ...(plan ? { plan: true } : {}),
+    ...(m.voice ? { voice: { ...m.voice } } : {}),
+    durationMs: Math.max(0, now - m.started),
+    runs: 1,
+    prompts: [...m.prompts],
+    ...(m.promptsOmitted ? { promptsOmitted: m.promptsOmitted } : {}),
+  };
+}
+
+/** Details were recorded for this output (it was made after they were). */
+export function hasOutputDetails(u: OutputUsage): boolean {
+  return Array.isArray(u.models);
 }
 
 /** An output revised in place: what it cost before plus the revision. */
 export function addOutputUsage(a: OutputUsage | null, b: OutputUsage | null): OutputUsage | null {
   if (!a || !b) return a ?? b;
-  return {
+  const sum: OutputUsage = {
     input: a.input + b.input,
     output: a.output + b.output,
     cachedRead: a.cachedRead + b.cachedRead,
     costUsd: a.costUsd != null && b.costUsd != null ? a.costUsd + b.costUsd : undefined,
     estimated: a.estimated || b.estimated || undefined,
   };
+  if (!hasOutputDetails(a) && !hasOutputDetails(b)) return sum;
+  // Older outputs saved only when some call reported tokens.
+  sum.calls = (a.calls ?? (hasOutputDetails(a) ? 0 : 1)) + (b.calls ?? (hasOutputDetails(b) ? 0 : 1));
+  const models = [...(a.models ?? [])];
+  for (const x of b.models ?? []) if (!models.some((y) => y.provider === x.provider && y.model === x.model)) models.push(x);
+  sum.models = models;
+  const servedBy = [...new Set([...(a.servedBy ?? []), ...(b.servedBy ?? [])])];
+  if (servedBy.length) sum.servedBy = servedBy;
+  const partial = !hasOutputDetails(a) || !hasOutputDetails(b) || a.partial || b.partial;
+  // A part made before billing was recorded has an unknown bill.
+  if (a.billedUsd != null && b.billedUsd != null) sum.billedUsd = a.billedUsd + b.billedUsd;
+  const unbilled = [...new Set([...(a.unbilled ?? []), ...(b.unbilled ?? [])])];
+  if (unbilled.length) sum.unbilled = unbilled;
+  if (a.plan || b.plan) sum.plan = true;
+  const voice = b.voice ?? a.voice;
+  if (voice) sum.voice = voice;
+  if (a.durationMs != null && b.durationMs != null) sum.durationMs = a.durationMs + b.durationMs;
+  if (a.runs != null && b.runs != null) sum.runs = a.runs + b.runs;
+  const prompts = [...(a.prompts ?? []), ...(b.prompts ?? [])];
+  sum.prompts = prompts.slice(0, MAX_PROMPTS);
+  const omitted = (a.promptsOmitted ?? 0) + (b.promptsOmitted ?? 0) + Math.max(0, prompts.length - MAX_PROMPTS);
+  if (omitted) sum.promptsOmitted = omitted;
+  if (partial) sum.partial = true;
+  return sum;
 }
 
 /** artifacts.usage as saved; null for outputs made before it was tracked. */
@@ -300,6 +446,15 @@ export function parseOutputUsage(raw: string | null | undefined): OutputUsage | 
   } catch {
     return null;
   }
+}
+
+/** artifacts.usage for a shared link: the owner's prompts stay with the owner. */
+export function shareableOutputUsage(raw: string | null | undefined): string | null {
+  const u = parseOutputUsage(raw);
+  if (!u) return raw ?? null;
+  if (!u.prompts && !u.promptsOmitted) return raw ?? null;
+  const { prompts: _p, promptsOmitted: _o, ...rest } = u;
+  return JSON.stringify(rest);
 }
 
 /* ------------------------------ Aggregations ------------------------------ */
@@ -315,19 +470,6 @@ export interface UsageSummary {
   estCostUsd: number;
 }
 
-export interface ModelUsage extends UsageSummary {
-  model: string;
-  provider: string;
-}
-
-export interface DayUsage {
-  /** YYYY-MM-DD (local). */
-  day: string;
-  input: number;
-  output: number;
-  costUsd: number;
-}
-
 export function summarize(events: UsageEvent[]): UsageSummary {
   const s: UsageSummary = { events: 0, input: 0, output: 0, cachedRead: 0, realCostUsd: 0, estCostUsd: 0 };
   for (const e of events) {
@@ -339,39 +481,6 @@ export function summarize(events: UsageEvent[]): UsageSummary {
     else s.estCostUsd += estimateCostUsd(e) ?? 0;
   }
   return s;
-}
-
-export function summarizeByModel(events: UsageEvent[]): ModelUsage[] {
-  const byModel = new Map<string, UsageEvent[]>();
-  for (const e of events) {
-    const key = `${e.provider}::${e.model}`;
-    byModel.set(key, [...(byModel.get(key) ?? []), e]);
-  }
-  return [...byModel.entries()]
-    .map(([key, evs]) => {
-      const [provider, model] = key.split("::");
-      return { provider, model, ...summarize(evs) };
-    })
-    .sort((a, b) => b.realCostUsd + b.estCostUsd - (a.realCostUsd + a.estCostUsd));
-}
-
-/** Per-day totals, oldest first, for the last `days` days that have activity. */
-export function summarizeByDay(events: UsageEvent[], days: number): DayUsage[] {
-  const cutoff = new Date();
-  cutoff.setHours(0, 0, 0, 0);
-  cutoff.setDate(cutoff.getDate() - (days - 1));
-  const byDay = new Map<string, DayUsage>();
-  for (const e of events) {
-    if (e.ts < cutoff.getTime()) continue;
-    const d = new Date(e.ts);
-    const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    const row = byDay.get(day) ?? { day, input: 0, output: 0, costUsd: 0 };
-    row.input += e.input;
-    row.output += e.output;
-    row.costUsd += e.cost_usd ?? estimateCostUsd(e) ?? 0;
-    byDay.set(day, row);
-  }
-  return [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day));
 }
 
 export function fmtTokens(n: number): string {

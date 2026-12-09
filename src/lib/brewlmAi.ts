@@ -174,17 +174,6 @@ export function planHasAi(): boolean {
   return plan === undefined || plan === "pro" || plan === "max";
 }
 
-/**
- * Should the app show BrewLM AI and the Pro and Max plans? The server's
- * for-sale switch decides: per account once signed in (early access, or
- * already subscribed), from the public config otherwise. Off until launch.
- */
-export function aiOffered(): boolean {
-  const account = getSyncStatus().account;
-  if (account) return account.aiForSale === true || account.plan === "pro" || account.plan === "max";
-  return config.forSale === true;
-}
-
 export const SIGN_IN_FOR_AI = "BrewLM AI needs your BrewLM account. Sign in under Settings → Sync, or pick another provider in Settings → AI Model.";
 
 /**

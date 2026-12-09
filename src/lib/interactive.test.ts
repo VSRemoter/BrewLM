@@ -98,3 +98,26 @@ describe("parseInteractive", () => {
     expect(parseInteractive(JSON.stringify({ html: "" }))).toBeNull();
   });
 });
+
+describe("streamPass", () => {
+  it("reports reasoning, then the reply, and returns the reply", async () => {
+    const { streamChat } = await import("./llm");
+    const { streamPass } = await import("./interactive");
+    vi.mocked(streamChat).mockImplementation(async function* (opts) {
+      opts.onReasoning?.("Let me think");
+      yield "<!DOCTYPE html>";
+      yield "<html></html>";
+    });
+    const seen: { text: string; thinking: string }[] = [];
+    const out = await streamPass({
+      provider: "openai",
+      apiKey: "k",
+      model: "m",
+      messages: [],
+      onProgress: (p) => seen.push({ text: p.text, thinking: p.thinking }),
+    });
+    expect(out).toBe("<!DOCTYPE html><html></html>");
+    // Reports are throttled: the first one (the reasoning) always goes out.
+    expect(seen[0]).toEqual({ text: "", thinking: "Let me think" });
+  });
+});

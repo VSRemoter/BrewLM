@@ -61,6 +61,14 @@ export interface StreamOptions {
   temperature?: number;
   /** Settings → Thinking effort. "auto" or undefined = the model's default: never sent. */
   thinking?: Thinking;
+  /**
+   * Most tokens to spend thinking, for steps where long thinking buys nothing
+   * (the planning is done) and can eat the whole output allowance. OpenRouter
+   * takes it as `reasoning.max_tokens` (and maps it for effort-only models);
+   * OpenAI and Anthropic get "low" effort instead; local servers ignore it.
+   * Has no effect when thinking is Off.
+   */
+  thinkingBudget?: number;
   /** Settings → Max output, in tokens. null or undefined = automatic. */
   maxOutput?: number | null;
   /** Abort mid-request to cancel generation; fetch + stream stop promptly. */
@@ -253,14 +261,6 @@ function temperatureFor(opts: StreamOptions, limits: ModelLimits | null, effort:
   if (opts.temperature == null || !supportsTemperature(opts.model) || limits?.temperature === false) return undefined;
   if (effort && isClaude(opts.model)) return undefined;
   return opts.temperature;
-}
-
-/** Whether a model takes a Thinking effort level; null when its limits can't be looked up. */
-export async function takesThinking(provider: Provider, apiKey: string, model: string): Promise<boolean | null> {
-  if (provider === "local") return false;
-  if (provider === "openai") return isReasoningModel(model);
-  const limits = await modelLimits(provider, apiKey, model);
-  return limits ? limits.efforts.length > 0 : null;
 }
 
 /** True when an error came from an intentional AbortController cancel. */
@@ -610,8 +610,15 @@ async function openAICompatibleRequest(opts: StreamOptions) {
     if (or) body.reasoning = { effort };
     else body.reasoning_effort = effort;
   };
-  const effort = local ? undefined : effortFor(opts, limits);
+  let effort = local ? undefined : effortFor(opts, limits);
   if (effort) setEffort(effort);
+  if (!local && opts.thinkingBudget && opts.thinking !== "off" && (!limits || limits.efforts.length > 0)) {
+    if (or) body.reasoning = { max_tokens: opts.thinkingBudget };
+    else {
+      effort = effortFor(opts, limits, "low") ?? effort;
+      if (effort) setEffort(effort);
+    }
+  }
   const localThinking = local ? localThinkingFields(opts.thinking) : null;
   if (localThinking) Object.assign(body, localThinking);
   if (opts.jsonMode && opts.provider === "openai") {
@@ -880,7 +887,11 @@ async function anthropicRequest(opts: StreamOptions) {
   const rest = opts.messages.filter((m) => m.role !== "system");
 
   const limits = await modelLimits("anthropic", opts.apiKey, opts.model);
-  const effort = effortFor(opts, limits);
+  // A thinking budget: Claude's adaptive thinking takes no token cap, so think at low effort.
+  const effort =
+    opts.thinkingBudget && opts.thinking !== "off"
+      ? (effortFor(opts, limits, "low") ?? effortFor(opts, limits))
+      : effortFor(opts, limits);
   const temperature = temperatureFor(opts, limits, effort);
   const body: Record<string, unknown> = {
     model: opts.model,

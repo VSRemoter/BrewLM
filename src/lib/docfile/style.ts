@@ -116,7 +116,6 @@ export function readable(text: Hex, bg: Fill, min = 3): Hex {
 
 /* ------------------------------- for the web ------------------------------ */
 
-export const cssColor = (h: Hex) => `#${h}`;
 /** CSS for a fill (our angle 0 = left to right is CSS's 90deg). */
 export const cssFill = (f: Fill) => (typeof f === "string" ? `#${f}` : `linear-gradient(${(f.angle + 90) % 360}deg, #${f.from}, #${f.to})`);
 /** A font stack for the preview: the named font, then sensible fallbacks. */

@@ -1,16 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Source } from "./types";
 
-/** Every condense call the model got, with the signal it was sent. */
+/** Every note call the model got, with the signal it was sent. */
 const calls: AbortSignal[] = [];
+/** The prompt of every note call. */
+const prompts: string[] = [];
+/** Answer note calls at once (true) or hold them until release() (false). */
+let instant = false;
+/** The settings table, for the notes cache. */
+const store = new Map<string, string>();
 /** Resolves every model call still waiting. */
 let release: () => void = () => {};
 
 vi.mock("../platform", () => ({ platform: {} }));
 vi.mock("./db", () => ({
   chunksForSource: async () => [],
-  getSetting: async () => null,
-  setSetting: async () => {},
+  getSetting: async (k: string) => store.get(k) ?? null,
+  setSetting: async (k: string, v: string) => void store.set(k, v),
   sourceText: (s: Source) => s.content,
   uid: () => "id",
 }));
@@ -28,9 +34,11 @@ vi.mock("./usage", () => ({
   recordAccumulated: async () => {},
 }));
 vi.mock("./llm", () => ({
-  complete: (opts: { signal?: AbortSignal }) => {
+  complete: (opts: { signal?: AbortSignal; messages: { content: string }[] }) => {
     const signal = opts.signal!;
     calls.push(signal);
+    prompts.push(opts.messages[0].content);
+    if (instant) return Promise.resolve("notes");
     return new Promise<string>((resolve, reject) => {
       if (signal.aborted) return reject(new DOMException("Aborted", "AbortError"));
       signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
@@ -43,37 +51,43 @@ vi.mock("./llm", () => ({
   },
 }));
 
-const { condenseNotebook, embedTargets, excerptByRelevance } = await import("./rag");
+const { embedTargets, excerptByRelevance, notebookNotes, shareNotes, sourceNoteTarget } = await import("./rag");
 
 let n = 0;
-/** Three 20k-char sources: over the condense target, so the model is called. */
-const notebook = (): Source[] => {
+/** `count` sources of `chars` each (20k: over a source's note target, so the model is called). */
+const notebook = (count = 3, chars = 20_000): Source[] => {
   n++;
-  return [1, 2, 3].map((i) => ({
-    id: `s${n}-${i}`,
+  return Array.from({ length: count }, (_, k) => ({
+    id: `s${n}-${k + 1}`,
     notebook_id: `nb${n}`,
     type: "text",
-    title: `Source ${i}`,
-    content: "x".repeat(20_000),
+    title: `Source ${k + 1}`,
+    content: `${k + 1}`.padEnd(chars, "x"),
     mime: null,
     text: "",
     pinned: 0,
-    created_at: 0,
+    created_at: k,
   })) as Source[];
 };
+const TARGET = 28_000;
+const notesFor = (sources: Source[], signal?: AbortSignal) =>
+  notebookNotes(sources[0].notebook_id, sources, settings, TARGET, undefined, signal);
 const settings = { provider: "openrouter", model: "m" } as never;
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
-describe("condenseNotebook cancel", () => {
+describe("notebookNotes cancel", () => {
   beforeEach(() => {
     calls.length = 0;
+    prompts.length = 0;
+    instant = false;
+    store.clear();
     release = () => {};
   });
 
   it("stops the model calls when its only caller cancels", async () => {
     const sources = notebook();
     const ctrl = new AbortController();
-    const run = condenseNotebook(sources[0].notebook_id, sources, settings, undefined, ctrl.signal);
+    const run = notesFor(sources, ctrl.signal);
     await tick();
     expect(calls.length).toBeGreaterThan(0);
     ctrl.abort();
@@ -85,12 +99,13 @@ describe("condenseNotebook cancel", () => {
     const sources = notebook();
     const a = new AbortController();
     const b = new AbortController();
-    const first = condenseNotebook(sources[0].notebook_id, sources, settings, undefined, a.signal);
-    const second = condenseNotebook(sources[0].notebook_id, sources, settings, undefined, b.signal);
+    const first = notesFor(sources, a.signal);
+    const second = notesFor(sources, b.signal);
     await tick();
     a.abort();
     await expect(first).rejects.toMatchObject({ name: "AbortError" });
     expect(calls.some((s) => s.aborted)).toBe(false);
+    instant = true; // calls that start later (the third source) answer at once
     release();
     await expect(second).resolves.toContain("notes");
   });
@@ -98,14 +113,73 @@ describe("condenseNotebook cancel", () => {
   it("starts a fresh pass after every caller cancelled", async () => {
     const sources = notebook();
     const a = new AbortController();
-    const first = condenseNotebook(sources[0].notebook_id, sources, settings, undefined, a.signal);
+    const first = notesFor(sources, a.signal);
     await tick();
     a.abort();
     await expect(first).rejects.toMatchObject({ name: "AbortError" });
-    const again = condenseNotebook(sources[0].notebook_id, sources, settings);
+    const again = notesFor(sources);
     await tick();
+    instant = true;
     release();
     await expect(again).resolves.toContain("notes");
+  });
+});
+
+describe("notebookNotes coverage", () => {
+  beforeEach(() => {
+    calls.length = 0;
+    prompts.length = 0;
+    instant = true;
+    store.clear();
+  });
+
+  it("covers every source, not just the first 12", async () => {
+    const sources = notebook(29);
+    const notes = await notesFor(sources);
+    for (const s of sources) expect(notes).toContain(`### ${s.title}\n`);
+    expect(calls).toHaveLength(29);
+  });
+
+  it("keeps a short source as it is, with no model call", async () => {
+    const sources = notebook(3, 1000);
+    const notes = await notesFor(sources);
+    expect(calls).toHaveLength(0);
+    expect(notes).toContain(sources[2].content);
+  });
+
+  it("writes a source's notes once and reuses them while its text is the same", async () => {
+    const sources = notebook(2);
+    await notesFor(sources);
+    expect(calls).toHaveLength(2);
+    // A new source: only it is read; the cached notes cover the others.
+    const more = [...sources, { ...sources[0], id: `${sources[0].id}-new`, title: "New", created_at: 9 }];
+    const notes = await notesFor(more);
+    expect(calls).toHaveLength(3);
+    expect(notes).toContain("### New\n");
+  });
+
+  it("reads all of a long source with no index, not just its start", async () => {
+    const [book] = notebook(1, 70_000);
+    await notesFor([book]);
+    // 70k characters in 20k pieces: four notes, the last one from the very end.
+    expect(prompts.length).toBeGreaterThanOrEqual(4);
+  });
+});
+
+describe("shareNotes", () => {
+  it("lets short notes keep everything and splits the rest", () => {
+    expect(shareNotes([100, 5000, 5000], 4100)).toEqual([100, 2000, 2000]);
+  });
+  it("gives everything when it all fits", () => {
+    expect(shareNotes([100, 200], 1000)).toEqual([100, 200]);
+  });
+});
+
+describe("sourceNoteTarget", () => {
+  it("stays within bounds", () => {
+    expect(sourceNoteTarget(1000)).toBe(3000);
+    expect(sourceNoteTarget(40_000)).toBe(6000);
+    expect(sourceNoteTarget(2_000_000)).toBe(8000);
   });
 });
 

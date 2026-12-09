@@ -4,6 +4,7 @@ const calls: { method: string; path: string; body?: unknown }[] = [];
 let manifestConflicts = 0;
 let stored: Uint8Array | null = null;
 const rows: Record<string, unknown>[] = [];
+let sourceText = "";
 
 vi.mock("../platform", () => ({
   platform: {
@@ -50,7 +51,7 @@ vi.mock("./share", async (orig) => ({
     created_at: 1,
     notebook: { title: "T", description: "", cover: COVER, chat_bg: "", chat_bg_dim: 55, grounded: 1, constitution_on: 1 },
     sources: [
-      { id: "s1", notebook_id: "nb", type: "audio", title: "A", content: A, mime: null, text: "", pinned: 0, created_at: 1 },
+      { id: "s1", notebook_id: "nb", type: "audio", title: "A", content: A, mime: null, text: sourceText, pinned: 0, created_at: 1 },
       { id: "s2", notebook_id: "nb", type: "pdf", title: "B", content: B, mime: null, text: "", pinned: 0, created_at: 2 },
     ],
     chunks: [],
@@ -61,10 +62,12 @@ vi.mock("./share", async (orig) => ({
   }),
 }));
 
+import { gzipSync } from "node:zlib";
 import { decryptBlob } from "./vaultCrypto";
 import {
   fromBase64Url,
   gunzip,
+  ManifestTooBig,
   MANIFEST_ID,
   parseShareUrl,
   publishShare,
@@ -83,6 +86,7 @@ beforeEach(() => {
   rows.length = 0;
   manifestConflicts = 0;
   stored = null;
+  sourceText = "";
 });
 
 describe("links", () => {
@@ -141,5 +145,30 @@ describe("publishShare", () => {
     expect(row.version).toBe(5);
     manifestConflicts = 2;
     await expect(publishShare("nb", opts)).rejects.toThrow(/another device/);
+  });
+
+  it("refuses a notebook too big to open again, before uploading anything", async () => {
+    sourceText = "x".repeat(301 * 1024 * 1024);
+    await expect(publishShare("nb", opts)).rejects.toThrow(/too big to share/);
+    expect(calls).toEqual([]);
+    expect(rows).toEqual([]);
+  }, 30_000);
+});
+
+describe("gunzip", () => {
+  it("unpacks text across pieces, up to exactly the limit", async () => {
+    // Random hex barely compresses, so the gzip spans several 64 KB pieces; é and 🎉 can straddle them.
+    const text = Array.from({ length: 40_000 }, () => Math.random().toString(16) + "é🎉").join("");
+    const gz = gzipSync(text);
+    expect(gz.length).toBeGreaterThan(3 * 64 * 1024);
+    const size = Buffer.byteLength(text);
+    expect(await gunzip(gz, size)).toBe(text);
+    await expect(gunzip(gz, size - 1)).rejects.toBeInstanceOf(ManifestTooBig);
+  });
+
+  it("rejects a damaged or cut-off file", async () => {
+    const gz = gzipSync("hello ".repeat(1000));
+    await expect(gunzip(gz.subarray(0, gz.length - 10))).rejects.toThrow();
+    await expect(gunzip(new Uint8Array([1, 2, 3]))).rejects.toThrow();
   });
 });

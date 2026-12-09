@@ -18,29 +18,32 @@ import {
 } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { mediaExt } from "../lib/blobs";
-import { addArtifact, addSource, deleteArtifact, renameArtifact, setArtifactPinned, sourceText, updateArtifact } from "../lib/db";
+import { addArtifact, addSource, deleteArtifact, renameArtifact, setArtifactPinned, updateArtifact } from "../lib/db";
 import { complete, extractJson, isAbortError, type StreamUsage } from "../lib/llm";
+import { indexSource, isRetrievable } from "../lib/rag";
+import { studioSystemPrompt } from "../lib/studioGrounding";
 import {
-  condenseNotebook,
-  condensedSystemPrompt,
-  ensureIndexed,
-  indexSource,
-  isRetrievable,
-  MAP_REDUCE_THRESHOLD,
-  rankChunks,
-} from "../lib/rag";
-import { cancelStudioJob, startStudioJob, throwIfCancelled, useStudioJobs } from "../lib/studioJobs";
-import { reviseOutput } from "../lib/revise";
+  cancelStudioJob,
+  dismissStudioFailure,
+  reportStudioFailure,
+  startStudioJob,
+  throwIfCancelled,
+  useStudioFailures,
+  useStudioJobs,
+} from "../lib/studioJobs";
+import { reviseOutput, revoiced } from "../lib/revise";
 import { writeInParts } from "../lib/longWrite";
 import { deepResearch } from "../lib/research";
 import { activeKey, noKeyMessage } from "../lib/settings";
 import { aiBlock } from "../lib/brewlmAi";
 import { AiBlockedNotice } from "./settings/BrewLmAi";
-import { contextBudget, ensureServerContext } from "../lib/local";
 import {
   addOutputUsage,
+  meterModel,
+  meterPrompt,
   meterTotal,
   meterUsage,
+  meterVoice,
   newUsageMeter,
   parseOutputUsage,
   recordUsage,
@@ -84,17 +87,19 @@ import {
   STORYBOARD_ROLE,
   buildStoryboardPrompt,
   parseInteractive,
+  streamPass,
   writePage,
   type InteractiveOptions,
 } from "../lib/interactive";
+import { expectedPageChars, pageStatus, storyboardStatus } from "../lib/interactiveProgress";
 import { writeAudioScript } from "../lib/audioScript";
-import { synthesizeScript } from "../lib/tts";
+import { synthesizeScript, voiceUsed } from "../lib/tts";
 import type { Artifact, ArtifactKind, Settings, Source } from "../lib/types";
 import ArtifactView from "./ArtifactView";
+import OutputInfo from "./OutputInfo";
 import { confirmAction } from "./ConfirmDialog";
 import DrawingView from "./DrawingView";
 import { activeTheme, isDarkTheme } from "../lib/themes";
-import { buildSystemPrompt } from "./ChatPanel";
 import {
   AudioModal,
   DocumentModal,
@@ -203,6 +208,8 @@ const StudioPanel = forwardRef<
 }, ref) {
   /** This notebook's generations in flight — several can run at once. */
   const jobs = useStudioJobs(notebookId);
+  /** Jobs that failed, kept outside the panel so a later job or leaving the notebook can't hide them. */
+  const failures = useStudioFailures(notebookId);
   const localOnly = useLocalOnly();
   const [error, setError] = useState<string | null>(null);
   const [viewing, setViewing] = useState<Artifact | null>(null);
@@ -246,11 +253,11 @@ const StudioPanel = forwardRef<
     jobIdsRef.current = ids;
   }, [jobs, onArtifactsChanged, onSourcesChanged]);
 
-  /** Abort-aware catch: user cancels are quiet, real errors go to the panel. */
+  /** Abort-aware catch: user cancels are quiet, real errors stay on the panel until dismissed. */
   const failMsg = (e: unknown, prefix: string, signal: AbortSignal): string => {
     if (isAbortError(e) || signal.aborted) return "Cancelled — nothing was saved.";
     const msg = e instanceof Error ? e.message : String(e);
-    setError(msg);
+    reportStudioFailure(notebookId, prefix, msg);
     return `${prefix} failed: ${msg}`;
   };
 
@@ -259,38 +266,20 @@ const StudioPanel = forwardRef<
   const textSources = sources.filter(isTextSource);
 
   /**
-   * Shared grounding: index the scoped sources if needed, then fill the
-   * context budget with the chunks most relevant to `query` (the tool's
-   * prompt). With `exhaustive` on a notebook too big for any context window,
-   * run the cached whole-notebook condensation instead — the expensive
-   * map-reduce pass is computed once, shared by every Studio tool, and
-   * recomputed only when the sources change.
+   * Shared grounding (studioGrounding.ts): the whole notebook when it fits,
+   * else notes on every source plus the passages most relevant to `query`
+   * (the tool's prompt or focus).
    */
-  const groundedSystem = async (
+  const groundedSystem = (
     scoped: Source[],
     query: string,
     opts: {
-      exhaustive?: boolean;
       onPhase?: (phase: string) => void;
       signal?: AbortSignal;
       /** Replaces the chat persona and rules (see buildSystemParts). */
       role?: { persona: string; rules: string };
     } = {}
-  ): Promise<string> => {
-    await ensureIndexed(scoped, settings);
-    if (opts.exhaustive && sourceChars(scoped) > MAP_REDUCE_THRESHOLD) {
-      const notes = await condenseNotebook(notebookId, scoped, settings, opts.onPhase, opts.signal);
-      return condensedSystemPrompt(notes, opts.role);
-    }
-    await ensureServerContext(settings, { load: true });
-    const budget = contextBudget(settings);
-    const retrieved = await rankChunks(scoped, query, settings, budget.sources);
-    return buildSystemPrompt(scoped, [], retrieved.length ? retrieved : undefined, { budget, role: opts.role });
-  };
-
-  /** Prompt-usable source text; over the threshold, reports condense exhaustively. */
-  const sourceChars = (scoped: Source[]) =>
-    scoped.filter(isTextSource).reduce((n, s) => n + sourceText(s).length, 0);
+  ): Promise<string> => studioSystemPrompt(scoped, settings, { query, ...opts });
 
   /**
    * Sources to ground a generation on. When the customize modal scopes to
@@ -349,10 +338,11 @@ const StudioPanel = forwardRef<
         base,
         varietyNote(tool.kind as "flashcards" | "quiz" | "mindmap", artifacts, { focused: hasFocus(base) })
       );
+      meterPrompt(meter, "Prompt", prompt);
       const raw = await complete({
         ...llmRequest(job.signal, meter),
         messages: [
-          { role: "system", content: await groundedSystem(usedSources, base, { exhaustive: true, onPhase: job.setPhase, signal: job.signal }) },
+          { role: "system", content: await groundedSystem(usedSources, base, { onPhase: job.setPhase, signal: job.signal }) },
           { role: "user", content: prompt },
         ],
       });
@@ -429,8 +419,9 @@ const StudioPanel = forwardRef<
       const scoped = scopedSources(sourceIds);
       // Bigger than a context window: groundedSystem runs the cached
       // whole-notebook condensation so the report covers EVERY source.
-      const system = await groundedSystem(scoped, prompt, { exhaustive: true, onPhase: job.setPhase, signal: job.signal });
+      const system = await groundedSystem(scoped, prompt, { onPhase: job.setPhase, signal: job.signal });
       job.setPhase(`Writing ${label.toLowerCase()}…`);
+      meterPrompt(meter, "Prompt", prompt);
       const raw = await complete({
         ...llmRequest(job.signal, meter),
         messages: [
@@ -454,7 +445,9 @@ const StudioPanel = forwardRef<
    * The chosen model and its Settings → AI Model tuning, for one Studio request.
    * Usage goes to the ledger and to `meter`, the output's own running total.
    */
-  const llmRequest = (signal: AbortSignal, meter: UsageMeter) => ({
+  const llmRequest = (signal: AbortSignal, meter: UsageMeter) => {
+    meterModel(meter, settings.provider, settings.model);
+    return {
     provider: settings.provider,
     apiKey: activeKey(settings),
     model: settings.model,
@@ -466,11 +459,8 @@ const StudioPanel = forwardRef<
       void recordUsage("studio", settings.provider, settings.model, u);
       meterUsage(meter, settings.provider, settings.model, u);
     },
-  });
-
-  /** Progress for a page build, e.g. "Building the page… 14 KB written". */
-  const pageProgress = (label: string, setPhase: (p: string) => void) => (chars: number) =>
-    setPhase(`${label}… ${Math.max(1, Math.round(chars / 1024))} KB written`);
+    };
+  };
 
   /**
    * Interactive: a storyboard grounded in the sources, then a self-contained
@@ -496,30 +486,34 @@ const StudioPanel = forwardRef<
       const lens = opts.topic.trim() ? {} : { angle: pickAngle(), format: pickFormat() };
       const prompt = buildStoryboardPrompt(opts, { ...lens, prior: interactivePrior(artifacts) });
       const system = await groundedSystem(scopedSources(opts.sourceIds), opts.topic || buildStoryboardPrompt(opts, lens), {
-        exhaustive: true,
         onPhase: job.setPhase,
         signal: job.signal,
         role: STORYBOARD_ROLE,
       });
       job.setPhase("Planning the storyboard…");
+      meterPrompt(meter, "Storyboard prompt", prompt);
       const storyboard = (
-        await complete({
+        await streamPass({
           ...llmRequest(job.signal, meter),
           messages: [
             { role: "system", content: system },
             { role: "user", content: prompt },
           ],
+          onProgress: (p) => job.setPhase(storyboardStatus(p)),
         })
       ).trim();
       if (storyboard.length < 100) throw new Error("The storyboard came back empty — try again.");
       job.setPhase("Building the page…");
+      const pagePrompt = buildPagePrompt(storyboard);
+      meterPrompt(meter, "Page prompt", pagePrompt);
+      const expected = expectedPageChars(artifacts);
       const html = await writePage({
         ...llmRequest(job.signal, meter),
         messages: [
           { role: "system", content: PAGE_SYSTEM },
-          { role: "user", content: buildPagePrompt(storyboard) },
+          { role: "user", content: pagePrompt },
         ],
-        onProgress: pageProgress("Building the page", job.setPhase),
+        onProgress: (p) => job.setPhase(pageStatus(p, expected)),
       });
       throwIfCancelled(job.signal);
       await addArtifact(
@@ -547,6 +541,8 @@ const StudioPanel = forwardRef<
     }
     const job = startStudioJob(notebookId, "interactive", a.title, "Fixing the page…");
     const meter = newUsageMeter();
+    // The page's own code went with it; the details keep just the request.
+    meterPrompt(meter, "Fix", `This page fails when it runs:\n\n${problem}\n\nFind and fix the cause, and any similar bugs. Change nothing else.\n\n[the page's HTML, ${Math.max(1, Math.round(page.html.length / 1024))} KB]`);
     try {
       const html = await writePage({
         ...llmRequest(job.signal, meter),
@@ -557,7 +553,7 @@ const StudioPanel = forwardRef<
             content: `This page fails when it runs:\n\n${problem}\n\nFind and fix the cause, and any similar bugs. Change nothing else.\n\n${page.html}\n\n${INTERACTIVE_REVISE_FORMAT}`,
           },
         ],
-        onProgress: pageProgress("Fixing the page", job.setPhase),
+        onProgress: (p) => job.setPhase(pageStatus(p, page.html.length, "Fixing the page")),
       });
       throwIfCancelled(job.signal);
       await updateArtifact(
@@ -594,16 +590,18 @@ const StudioPanel = forwardRef<
       // From chat, no pick means every source; from the dialog, an empty pick means none.
       const scoped = opts.allSources ? sources : sources.filter((s) => opts.sourceIds.includes(s.id));
       const system = scoped.some(isTextSource)
-        ? await groundedSystem(scoped, opts.prompt, { exhaustive: true, onPhase: job.setPhase, signal: job.signal, role: DOCUMENT_ROLE })
+        ? await groundedSystem(scoped, opts.prompt, { onPhase: job.setPhase, signal: job.signal, role: DOCUMENT_ROLE })
         : noSourcesSystem();
       job.setPhase(`Writing ${info.noun}…`);
+      const docPrompt = buildDocumentPrompt(opts.format, title, opts.prompt);
+      meterPrompt(meter, "Prompt", docPrompt);
       // As long as the request wants: a reply cut off at the output limit is continued.
       const raw = await writeInParts(
         {
           ...llmRequest(job.signal, meter),
           messages: [
             { role: "system", content: system },
-            { role: "user", content: buildDocumentPrompt(opts.format, title, opts.prompt) },
+            { role: "user", content: docPrompt },
           ],
         },
         (part) => job.setPhase(`Writing ${info.noun} — part ${part}…`)
@@ -646,14 +644,16 @@ const StudioPanel = forwardRef<
       const scoped = scopedSources(o.sourceIds);
       const turns = await writeAudioScript(
         o,
-        async (prompt, focus) =>
-          complete({
+        async (prompt, focus) => {
+          meterPrompt(meter, "Script prompt", prompt);
+          return complete({
             ...llmRequest(job.signal, meter),
             messages: [
-              { role: "system", content: await groundedSystem(scoped, focus, { exhaustive: true, onPhase: job.setPhase, signal: job.signal }) },
+              { role: "system", content: await groundedSystem(scoped, focus, { onPhase: job.setPhase, signal: job.signal }) },
               { role: "user", content: prompt },
             ],
-          }),
+          });
+        },
         job.setPhase
       );
       if (turns.length < 4)
@@ -668,6 +668,10 @@ const StudioPanel = forwardRef<
         });
         audio = result.audio;
         note = result.note;
+        if (audio) {
+          const v = voiceUsed(settings);
+          meterVoice(meter, v.provider, v.model);
+        }
       } catch (e) {
         if (isAbortError(e) || job.signal.aborted) throw e;
         note = `TTS failed (${e instanceof Error ? e.message : "unknown error"}) — script only`;
@@ -703,6 +707,8 @@ const StudioPanel = forwardRef<
     }
     const job = startStudioJob(notebookId, "research", title, "Planning searches…");
     const meter = newUsageMeter();
+    // Research asks many times (planning, searching, writing); the details keep the request.
+    meterPrompt(meter, "Your request", description.trim() ? `${title}\n\n${description}` : title);
     try {
       const outcome = await deepResearch({
         settings,
@@ -758,6 +764,7 @@ const StudioPanel = forwardRef<
     const ctrl = new AbortController();
     reviseCtrlRef.current = ctrl;
     const meter = newUsageMeter();
+    meterPrompt(meter, "Revision", note);
     try {
       const data = await reviseOutput({
         a,
@@ -770,6 +777,10 @@ const StudioPanel = forwardRef<
 
       const title = replace ? a.title : `${a.title} (revised)`;
       throwIfCancelled(ctrl.signal);
+      if (reAudio && revoiced(a, data)) {
+        const v = voiceUsed(settings);
+        meterVoice(meter, v.provider, v.model);
+      }
       if (replace) {
         await updateArtifact(a.id, data, addOutputUsage(parseOutputUsage(a.usage), meterTotal(meter)));
       } else {
@@ -1111,6 +1122,33 @@ const StudioPanel = forwardRef<
               </p>
             ))}
 
+          {failures.map((f) => (
+            <div
+              key={f.id}
+              className={`mt-3 flex items-start gap-2 rounded-lg border px-3 py-2 ${
+                aiBlock(f.message) ? "border-warn-edge bg-warn-bg" : "border-danger-edge bg-danger-bg text-danger"
+              }`}
+            >
+              <div className="min-w-0 flex-1 text-[12px] leading-snug">
+                {aiBlock(f.message) ? (
+                  <AiBlockedNotice message={f.message} onOpenSettings={onOpenSettings} />
+                ) : (
+                  <>
+                    <span className="font-semibold">{f.what} failed:</span> {f.message}
+                  </>
+                )}
+              </div>
+              <button
+                onClick={() => dismissStudioFailure(f.id)}
+                aria-label="Dismiss"
+                title="Dismiss"
+                className="shrink-0 rounded p-0.5 opacity-70 hover:opacity-100"
+              >
+                <X size={13} strokeWidth={2} />
+              </button>
+            </div>
+          ))}
+
           {/* saved artifacts */}
           <div className={readOnly ? "" : "mt-5"}>
             <p className="mb-2 px-1 text-[11px] font-semibold uppercase tracking-wide text-ink-3">
@@ -1204,6 +1242,8 @@ const StudioPanel = forwardRef<
                           className="p-1"
                         />
                       )}
+                      {/* Response details: the model, prompt, time and cost behind it. Drawings are drawn by hand. */}
+                      {settings.showDetails && a.kind !== "drawing" && <OutputInfo artifact={a} />}
                       <button
                         onClick={async () => {
                           await setArtifactPinned(a.id, !a.pinned);

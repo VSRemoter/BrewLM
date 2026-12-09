@@ -11,7 +11,7 @@
 import { BLOB_PREFIX, mediaExt, putBlob } from "./blobs";
 import { getDb } from "./db";
 import { omitMedia, writeSharedSnapshot } from "./share";
-import { fromBase64Url, gunzip, MANIFEST_ID, shareFileId, shareKeys, toBase64Url, type Progress, type ShareManifest } from "./shareLinks";
+import { fromBase64Url, gunzip, MANIFEST_ID, ManifestTooBig, shareFileId, shareKeys, toBase64Url, type Progress, type ShareManifest } from "./shareLinks";
 import { syncServerUrl } from "./sync";
 import { decryptBlob } from "./vaultCrypto";
 import { platform } from "../platform";
@@ -50,7 +50,8 @@ export async function openSharedLink(id: string, secret: Uint8Array, onProgress?
   try {
     const bytes = await decryptBlob(keys, MANIFEST_ID, new Uint8Array(await res.arrayBuffer()));
     manifest = JSON.parse(await gunzip(bytes)) as ShareManifest;
-  } catch {
+  } catch (e) {
+    if (e instanceof ManifestTooBig) throw e;
     throw new Error("This link's key doesn't open it. Check that the whole link was copied, including the part after #.");
   }
   if (manifest.v !== 1) throw new Error("This notebook needs a newer version of BrewLM.");

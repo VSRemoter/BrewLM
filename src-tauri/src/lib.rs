@@ -7,12 +7,6 @@ mod whisper;
 use server::SharingState;
 use tauri::{Emitter, Manager, menu::{Menu, MenuItem}, tray::TrayIconBuilder};
 
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
-
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -168,7 +162,6 @@ pub fn run() {
         // The frame interactive pages run in, with a policy of its own (see sandbox.rs).
         .register_uri_scheme_protocol("brewsandbox", |_ctx, request| sandbox::serve(&request))
         .invoke_handler(tauri::generate_handler![
-            greet,
             restart_app,
             set_app_icon,
             server::start_sharing,
@@ -190,7 +183,6 @@ pub fn run() {
             whisper::whisper_cancel_download,
             whisper::whisper_delete_model,
             whisper::whisper_transcribe,
-            whisper::whisper_cancel,
         ])
         .setup(move |app| {
             if let (Some(p), Some(w)) = (&profile, app.get_webview_window("main")) {

@@ -20,6 +20,7 @@ import { isNotebookColor } from "./notebookColors";
 import { blobRefsIn, isBlobRef } from "./blobs";
 import { parseMentionRefs, serializeMentionRefs } from "./mentions";
 import { getDb, uid, type LibraryImage } from "./db";
+import { shareableOutputUsage } from "./usage";
 import type { Artifact, Chat, ChatMessage, Notebook, Source, SourceChunk } from "./types";
 
 export const SNAPSHOT_FORMAT = "brewlm-notebook";
@@ -59,6 +60,8 @@ export interface SnapshotOptions {
   includeChats?: boolean;
   /** Leave out sources, chats and studio outputs kept on this device only (shared links). */
   leaveOutLocal?: boolean;
+  /** Leave out the prompts saved in Studio outputs' details (shared links). */
+  leaveOutPrompts?: boolean;
 }
 
 const IMAGE_REF_RE = /brewimg:([a-zA-Z0-9-]+)/g;
@@ -91,7 +94,7 @@ export async function readSnapshot(notebookId: string, opts: SnapshotOptions = {
     opts.includeArtifacts ?? true
       ? await d.select<Artifact[]>("SELECT * FROM artifacts WHERE notebook_id = $1 ORDER BY created_at ASC", [notebookId])
       : []
-  );
+  ).map((a) => (opts.leaveOutPrompts ? { ...a, usage: shareableOutputUsage(a.usage) } : a));
   const chats = shown(
     "chats",
     opts.includeChats

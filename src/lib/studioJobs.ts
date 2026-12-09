@@ -68,6 +68,40 @@ export function throwIfCancelled(signal: AbortSignal): void {
   if (signal.aborted) throw new DOMException("Aborted", "AbortError");
 }
 
+/* -------------------------------- failures -------------------------------- */
+
+/**
+ * A Studio job that failed. Kept here, not in the panel, so the message is
+ * still there after the user closed the notebook or started another job
+ * meanwhile; it stays until dismissed.
+ */
+export interface StudioFailure {
+  id: string;
+  notebookId: string;
+  /** The tool or output that failed, e.g. "Interactive". */
+  what: string;
+  message: string;
+}
+
+/** Most failures kept per notebook (newest first). */
+const MAX_FAILURES = 5;
+let failures: StudioFailure[] = [];
+
+export function reportStudioFailure(notebookId: string, what: string, message: string): void {
+  const mine = failures.filter((f) => f.notebookId === notebookId).slice(0, MAX_FAILURES - 1);
+  failures = [
+    { id: crypto.randomUUID(), notebookId, what, message },
+    ...mine,
+    ...failures.filter((f) => f.notebookId !== notebookId),
+  ];
+  for (const l of listeners) l();
+}
+
+export function dismissStudioFailure(id: string): void {
+  failures = failures.filter((f) => f.id !== id);
+  for (const l of listeners) l();
+}
+
 const subscribe = (l: () => void) => {
   listeners.add(l);
   return () => listeners.delete(l);
@@ -86,4 +120,10 @@ export function useStudioJobs(notebookId: string): StudioJob[] {
 
 export function hasStudioJobs(notebookId: string): boolean {
   return jobs.some((j) => j.notebookId === notebookId);
+}
+
+/** The notebook's failed jobs, newest first, until dismissed. */
+export function useStudioFailures(notebookId: string): StudioFailure[] {
+  const all = useSyncExternalStore(subscribe, () => failures);
+  return useMemo(() => all.filter((f) => f.notebookId === notebookId), [all, notebookId]);
 }

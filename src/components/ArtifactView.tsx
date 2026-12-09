@@ -76,7 +76,11 @@ export default function ArtifactView({
   const [exportError, setExportError] = useState<string | null>(null);
   /** Interactive pages: shown over the whole window instead of in the panel. */
   const [expanded, setExpanded] = useState(false);
-  const usage = useMemo(() => (showDetails ? parseOutputUsage(artifact.usage) : null), [showDetails, artifact.usage]);
+  const usage = useMemo(() => {
+    const u = showDetails ? parseOutputUsage(artifact.usage) : null;
+    // No call reported tokens (some local servers): nothing to count.
+    return u && u.calls !== 0 ? u : null;
+  }, [showDetails, artifact.usage]);
   const storage = useItemStorage("artifact", artifact.id, showDetails, artifact.data);
   const storageLine = storage ? fmtItemStorage(storage) : "";
 
@@ -251,7 +255,7 @@ export default function ArtifactView({
       )}
       {(usage || storageLine) && (
         <div className="shrink-0 border-t border-edge-soft px-3 py-1.5 text-[10.5px] text-ink-3">
-          {usage && <span title="Tokens and cost to generate this output, revisions included">{fmtUsageLine(usage)}</span>}
+          {usage && <span title="Tokens and cost to generate this output, revisions included">{fmtUsageLine({ ...usage, servedBy: undefined })}</span>}
           {usage && storageLine && " · "}
           {storageLine && (
             <span title="Space this output takes, files included; Sync storage is what counts toward your Sync limit">

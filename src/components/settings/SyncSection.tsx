@@ -477,13 +477,24 @@ function AccountCard({ account }: { account: AccountInfo }) {
           )}
         </Row>
         {(account.plan === "pro" || account.plan === "max") && <BrewLmAiStatusRow />}
-        <Row label="Storage" desc={`${formatBytes(account.usedBytes)} of ${formatBytes(account.limitBytes)} used`}>
-          <div className="h-2 w-44 overflow-hidden rounded-full bg-edge">
-            <div
-              className={`h-full rounded-full ${used > 0.9 ? "bg-danger" : "bg-accent"}`}
-              style={{ width: `${Math.max(2, used * 100)}%` }}
-            />
-          </div>
+        {/* Without a plan the server still reports a limit, but nothing can be uploaded,
+            so "of 10 GB" would read as space you can still fill. */}
+        <Row
+          label="Storage"
+          desc={
+            account.canSync
+              ? `${formatBytes(account.usedBytes)} of ${formatBytes(account.limitBytes)} used`
+              : `${formatBytes(account.usedBytes)} stored · uploads paused`
+          }
+        >
+          {account.canSync ? (
+            <div className="h-2 w-44 overflow-hidden rounded-full bg-edge">
+              <div
+                className={`h-full rounded-full ${used > 0.9 ? "bg-danger" : "bg-accent"}`}
+                style={{ width: `${Math.max(2, used * 100)}%` }}
+              />
+            </div>
+          ) : null}
         </Row>
       </Card>
       {!account.canSync && (

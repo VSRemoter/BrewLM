@@ -386,16 +386,6 @@ export function Spinner({ size = 14 }: { size?: number }) {
   );
 }
 
-export function TypingDots() {
-  return (
-    <span className="inline-flex items-center gap-1 py-1">
-      {[0, 1, 2].map((i) => (
-        <span key={i} className="typing-dot h-1.5 w-1.5 rounded-full bg-ink-3" />
-      ))}
-    </span>
-  );
-}
-
 /** Brew-bar verbs cycled while the model works up to its first token. */
 const BREW_WORDS = ["pouring", "brewing", "grinding", "streaming", "serving"];
 

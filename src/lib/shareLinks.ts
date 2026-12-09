@@ -46,6 +46,16 @@ export function shareAppUrl(serverUrl = shareServer()?.url): string {
 }
 export const MANIFEST_ID = "manifest";
 const MAX_MISSING = 1000;
+/**
+ * The most a manifest may unpack to. A small gzip file can unpack to gigabytes
+ * (a "zip bomb") and crash the app. Real manifests are big too: search
+ * embeddings travel as text, so one very long source can reach about 56 MB.
+ * Links are checked against the same limit when they're made.
+ */
+export const MAX_MANIFEST = 300 * 1024 * 1024;
+const GZIP_PIECE = 64 * 1024;
+
+export class ManifestTooBig extends Error {}
 
 export interface ShareRow {
   id: string;
@@ -106,9 +116,34 @@ async function gzip(text: string): Promise<Uint8Array> {
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-export async function gunzip(bytes: Uint8Array): Promise<string> {
-  const stream = new Blob([bytes as BlobPart]).stream().pipeThrough(new DecompressionStream("gzip"));
-  return new Response(stream).text();
+/**
+ * Unpack a manifest, stopping as soon as it passes `max` bytes. It goes in by
+ * small pieces, so the output can't jump far past the limit at once.
+ */
+export async function gunzip(bytes: Uint8Array, max = MAX_MANIFEST): Promise<string> {
+  let at = 0;
+  const input = new ReadableStream<BufferSource>({
+    pull(c) {
+      if (at >= bytes.length) return c.close();
+      c.enqueue(bytes.slice(at, (at += GZIP_PIECE)) as BufferSource);
+    },
+  });
+  const reader = input.pipeThrough(new DecompressionStream("gzip")).getReader();
+  const decoder = new TextDecoder();
+  const parts: string[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      void reader.cancel().catch(() => {});
+      throw new ManifestTooBig("This shared notebook is too big to open. The link may be damaged or unsafe.");
+    }
+    parts.push(decoder.decode(value, { stream: true }));
+  }
+  parts.push(decoder.decode());
+  return parts.join("");
 }
 
 /** The keys a link's secret opens: the same derivation as a vault's. */
@@ -200,8 +235,22 @@ export async function publishShare(
   onProgress?: (p: Progress) => void
 ): Promise<ShareRow> {
   signedIn();
-  // Single items the owner keeps on this device only aren't published either.
-  const snapshot = await readSnapshot(notebookId, { includeChats: opts.includeChats, leaveOutLocal: true });
+  // Single items the owner keeps on this device only aren't published either,
+  // nor the prompts behind Studio outputs (their details card shows the rest).
+  const snapshot = await readSnapshot(notebookId, {
+    includeChats: opts.includeChats,
+    leaveOutLocal: true,
+    leaveOutPrompts: true,
+  });
+
+  // Media: the cover always (it's small and shows on the link's card), the rest if wanted.
+  const cover = new Set([snapshot.notebook.cover, snapshot.notebook.chat_bg].filter(Boolean));
+  const refs = snapshotBlobRefs(snapshot).filter((r) => opts.includeMedia || cover.has(r));
+  // Too big to open again? Say so before anything is uploaded, counting every file it could list.
+  const largest: ShareManifest = { v: 1, sharedBy: opts.sharedBy.trim(), files: refs, snapshot };
+  if (new Blob([JSON.stringify(largest)]).size > MAX_MANIFEST)
+    throw new ManifestTooBig("This notebook is too big to share as a link. Move some sources to another notebook and try again.");
+
   const row: ShareRow = existing
     ? { ...existing }
     : {
@@ -224,9 +273,6 @@ export async function publishShare(
   const keys = await shareKeys(secret);
   const base = `/v1/shares/${row.id}`;
 
-  // Media: the cover always (it's small and shows on the link's card), the rest if wanted.
-  const cover = new Set([snapshot.notebook.cover, snapshot.notebook.chat_bg].filter(Boolean));
-  const refs = snapshotBlobRefs(snapshot).filter((r) => opts.includeMedia || cover.has(r));
   const ids = new Map<string, string>();
   for (const r of refs) ids.set(r, await shareFileId(keys, r));
   const missing = new Set<string>();

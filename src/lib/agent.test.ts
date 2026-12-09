@@ -48,6 +48,8 @@ import {
   studyTool,
   MAX_CALLS_PER_ROUND,
   MAX_TOOL_ROUNDS,
+  NO_ANSWER,
+  NOT_MADE,
   OUT_OF_STEPS,
   sourceTools,
   sumUsage,
@@ -363,6 +365,37 @@ describe("make_study_item", () => {
     expect(started[0]).toEqual({ tool: "document", format: "xlsx", instructions: "A budget", title: "Car costs", sourceIds: [] });
     // Without instructions there's nothing to make: the model hears why.
     await expect(tool.ask!({ kind: "document", format: "docx" })).rejects.toThrow(/cover and do/);
+  });
+
+  it("takes the user's own words when the model leaves a document's instructions out", async () => {
+    const started: any[] = [];
+    const ask = "Can you create a file that explains what positive ev is";
+    const tool = studyTool(SOURCES, async (cmd: any) => (started.push(cmd), "ok"), {}, ask);
+    const card = await tool.ask!({ kind: "document", format: "md", title: "Positive EV" });
+    expect(card.detail).toContain(`covering “${ask}”`);
+    await run([{ calls: [{ name: "make_study_item", args: { kind: "document", format: "md", title: "Positive EV" } }] }], [tool], async () => true);
+    expect(started[0]).toMatchObject({ tool: "document", format: "md", instructions: ask, title: "Positive EV" });
+    // Only documents: other kinds don't pick up the message as anything.
+    expect((await tool.ask!({ kind: "quiz" })).detail).not.toContain("positive ev");
+  });
+
+  it("reads instructions the model wrote as a list or an object, or under another name", async () => {
+    const { tool } = studio();
+    const card = await tool.ask!({ kind: "document", instructions: { covers: "Positive EV", structure: ["Formula", "Examples"] } });
+    expect(card.detail).toContain("covers: Positive EV structure: Formula Examples");
+    expect((await tool.ask!({ kind: "document", description: "Notes on fold equity" })).detail).toContain("“Notes on fold equity”");
+  });
+
+  it("says why instead of a blank reply when the item can't be made and the model then writes nothing", async () => {
+    const { tool } = studio();
+    const bad = { calls: [{ name: "make_study_item", args: { kind: "document", format: "md" } }] };
+    const r = await run([bad, bad, bad, {}], [tool], async () => true);
+    expect(r.text).toBe(`${NOT_MADE}Say what the document should cover and do (instructions).`);
+  });
+
+  it("never ends on a blank reply after look-ups", async () => {
+    const r = await run([{ calls: [{ name: "list_sources", args: {} }] }, {}]);
+    expect(r.text).toBe(NO_ANSWER);
   });
 
   it("offers only documents in a notebook without sources", async () => {

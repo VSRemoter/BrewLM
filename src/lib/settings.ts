@@ -582,10 +582,6 @@ export function researchModelFor(s: Settings): string {
   return s.researchModels?.[s.provider]?.trim() || s.model;
 }
 
-export async function saveSettings(s: Settings): Promise<void> {
-  await patchSettings(s);
-}
-
 /**
  * Instant-apply persistence for the settings page: write only the keys present
  * in the patch instead of dumping the whole object.

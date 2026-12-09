@@ -36,7 +36,6 @@ import {
   setNotebookGrounded,
   setNotebookStarred,
   setSourcePinned,
-  sourceText,
   touchChat,
   deleteNotebook,
   touchNotebook,
@@ -48,7 +47,7 @@ import { ingestFiles } from "./ingest";
 import { cloneNotebook } from "./share";
 import { cleanUpShares } from "./shareLinks";
 import { CONSTITUTION_TEMPLATES, CONSTITUTION_TITLE } from "./constitution";
-import { reviseOutput } from "./revise";
+import { reviseOutput, revoiced } from "./revise";
 import { documentTitle, parseStudioCommand } from "./studioCommands";
 import { writeInParts } from "./longWrite";
 import {
@@ -63,7 +62,7 @@ import {
 } from "./document";
 import { artifactText, buildMentionCatalog, exportName, resolveMentions, type MentionItem } from "./mentions";
 import { mentionsForTurn, prepareMentions } from "./mentionLinks";
-import { complete, extractJson, isAbortError, type StreamUsage } from "./llm";
+import { complete, extractJson, isAbortError, type StreamOptions, type StreamUsage } from "./llm";
 import { agentChat, agentInstructions, chatToolset, sumUsage, type AgentRun, type AgentStep } from "./agent";
 import {
   cloneReply,
@@ -81,18 +80,11 @@ import {
 } from "./chatTurns";
 import { stripFetchMarker } from "./fetchList";
 import { interactivePrior, pickAngle, pickFormat, shuffleQuizOptions, varietyNote, withVariety } from "./studioVariety";
-import { buildPagePrompt, buildStoryboardPrompt, PAGE_SYSTEM, parseInteractive, STORYBOARD_ROLE, writePage } from "./interactive";
+import { buildPagePrompt, buildStoryboardPrompt, PAGE_SYSTEM, parseInteractive, STORYBOARD_ROLE, streamPass, writePage } from "./interactive";
+import { expectedPageChars, pageStatus, storyboardStatus, type PassProgress } from "./interactiveProgress";
 import { storeGeneratedImages, stripHistoryImages } from "./genImage";
-import {
-  condenseNotebook,
-  condensedSystemPrompt,
-  ensureIndexed,
-  indexSource,
-  isRetrievable,
-  MAP_REDUCE_THRESHOLD,
-  rankChunks,
-  wholeNotebookFits,
-} from "./rag";
+import { ensureIndexed, indexSource, isRetrievable, rankChunks, wholeNotebookFits } from "./rag";
+import { studioSystemPrompt } from "./studioGrounding";
 import { ensureMediaText } from "./media";
 import { fetchLinkContent, fileToCoverDataUrl } from "./source";
 import { deepResearch } from "./research";
@@ -113,12 +105,15 @@ import {
   type Difficulty,
 } from "./studio";
 import { writeAudioScript } from "./audioScript";
-import { synthesizeScript } from "./tts";
+import { synthesizeScript, voiceUsed } from "./tts";
 import {
   addOutputUsage,
   fmtUsageLine,
+  meterModel,
+  meterPrompt,
   meterTotal,
   meterUsage,
+  meterVoice,
   newUsageMeter,
   parseOutputUsage,
   recordUsage,
@@ -930,6 +925,8 @@ async function runReviseJob(
   const budget = contextBudget(settings);
   const retrieved = await rankChunks(sources, p.note, settings, budget.sources);
   const meter = newUsageMeter();
+  meterModel(meter, settings.provider, settings.model);
+  meterPrompt(meter, "Revision", p.note);
   const data = await reviseOutput({
     a,
     note: p.note,
@@ -951,6 +948,10 @@ async function runReviseJob(
     },
   });
   throwIfAborted(signal);
+  if (p.re_audio && revoiced(a, data)) {
+    const v = voiceUsed(settings);
+    meterVoice(meter, v.provider, v.model);
+  }
   if (p.replace) {
     await updateArtifact(a.id, data, addOutputUsage(parseOutputUsage(a.usage), meterTotal(meter)));
   } else {
@@ -1010,6 +1011,8 @@ async function runGenerateJob(p: {
   const meter = newUsageMeter();
 
   if (p.kind === "research") {
+    // Research asks many times (planning, searching, writing); the details keep the request.
+    meterPrompt(meter, "Your request", o.topic);
     const outcome = await deepResearch({
       settings,
       title: o.topic,
@@ -1045,11 +1048,7 @@ async function runGenerateJob(p: {
   if (grounding.length === 0 || !grounding.some(isTextSource)) {
     throw new Error("This notebook needs at least one text-based source (note, PDF, or link) first.");
   }
-  await ensureIndexed(grounding, settings);
-  /** Total prompt-usable text — decides direct generation vs. cached full-coverage condense. */
-  const totalSourceChars = grounding
-    .filter(isRetrievable)
-    .reduce((sum, s) => sum + sourceText(s).length, 0);
+  meterModel(meter, settings.provider, settings.model);
   const tally = (u: StreamUsage) => {
     void recordUsage("studio", settings.provider, settings.model, u);
     meterUsage(meter, settings.provider, settings.model, u);
@@ -1057,35 +1056,27 @@ async function runGenerateJob(p: {
   /** `query` = what to retrieve from the sources (defaults to the prompt itself). */
   const ask = async (
     prompt: string,
-    opts: { exhaustive?: boolean; query?: string; role?: { persona: string; rules: string } } = {}
+    opts: {
+      query?: string;
+      role?: { persona: string; rules: string };
+      /** What the output's details call this prompt. */
+      label?: string;
+      /** Streams the reply's progress (the Interactive storyboard's word count). */
+      onProgress?: (p: PassProgress) => void;
+    } = {}
   ) => {
-    // Huge notebooks: cached whole-notebook condensation so every tool covers
-    // ALL sources (the expensive pass is computed once, then shared).
-    if (opts.exhaustive && totalSourceChars > MAP_REDUCE_THRESHOLD) {
-      const notes = await condenseNotebook(
-        p.notebook_id,
-        grounding,
-        settings,
-        (ph) => void setJobProgress(ph),
-        signal
-      );
-      return complete({
-        provider: settings.provider,
-        apiKey: key,
-        model: settings.model,
-        thinking: settings.thinking,
-        maxOutput: settings.maxOutput,
-        temperature: settings.temperature ?? undefined,
-        signal,
-        onUsage: tally,
-        messages: [
-          { role: "system", content: condensedSystemPrompt(notes, opts.role) },
-          { role: "user", content: prompt },
-        ],
-      });
-    }
-    const retrieved = await rankChunks(grounding, opts.query ?? prompt, settings, contextBudget(settings).sources);
-    return complete({
+    meterPrompt(meter, opts.label ?? "Prompt", prompt);
+    const run = (request: StreamOptions) =>
+      opts.onProgress ? streamPass({ ...request, onProgress: opts.onProgress }) : complete(request);
+    // As the Studio panel grounds it (studioGrounding.ts): the whole notebook
+    // when it fits, else notes on every source plus the most relevant passages.
+    const system = await studioSystemPrompt(grounding, settings, {
+      query: opts.query ?? prompt,
+      role: opts.role,
+      onPhase: (ph) => void setJobProgress(ph),
+      signal,
+    });
+    return run({
       provider: settings.provider,
       apiKey: key,
       model: settings.model,
@@ -1095,13 +1086,7 @@ async function runGenerateJob(p: {
       signal,
       onUsage: tally,
       messages: [
-        {
-          role: "system",
-          content: buildSystemPrompt(grounding, [], retrieved.length ? retrieved : undefined, {
-            budget: contextBudget(settings),
-            role: opts.role,
-          }),
-        },
+        { role: "system", content: system },
         { role: "user", content: prompt },
       ],
     });
@@ -1120,7 +1105,7 @@ async function runGenerateJob(p: {
   switch (p.kind) {
     case "flashcards": {
       const base = o.prompt || buildFlashcardsPrompt({ amount: o.amount, difficulty: o.difficulty, sourceIds: [], description: o.focus });
-      const raw = await ask(vary("flashcards", base), { exhaustive: true, query: base });
+      const raw = await ask(vary("flashcards", base), { query: base });
       const parsed = JSON.parse(extractJson(raw));
       if (!Array.isArray(parsed) || parsed.length === 0) throw new Error("The model returned an unexpected format. Try again.");
       title = "Flashcards";
@@ -1130,7 +1115,7 @@ async function runGenerateJob(p: {
     }
     case "quiz": {
       const base = o.prompt || buildQuizPrompt({ amount: o.amount, difficulty: o.difficulty, sourceIds: [], description: o.focus });
-      const raw = await ask(vary("quiz", base), { exhaustive: true, query: base });
+      const raw = await ask(vary("quiz", base), { query: base });
       const parsed = JSON.parse(extractJson(raw));
       if (!Array.isArray(parsed) || parsed.length === 0) throw new Error("The model returned an unexpected format. Try again.");
       title = "Quiz";
@@ -1140,7 +1125,7 @@ async function runGenerateJob(p: {
     }
     case "mindmap": {
       const base = o.prompt || buildMindmapPrompt(o.focus);
-      const raw = await ask(vary("mindmap", base), { exhaustive: true, query: base });
+      const raw = await ask(vary("mindmap", base), { query: base });
       data = raw
         .replace(/```(?:markdown|md)?\s*\n?/g, "")
         .replace(/```$/gm, "")
@@ -1166,7 +1151,7 @@ async function runGenerateJob(p: {
         title = f.label;
         prompt = f.prompt;
       }
-      const doc = (await ask(prompt, { exhaustive: true })).trim();
+      const doc = (await ask(prompt)).trim();
       if (doc.length < 30) throw new Error("The report came back empty — try again.");
       data = doc;
       done = `Saved report “${title}” to Studio.`;
@@ -1183,7 +1168,7 @@ async function runGenerateJob(p: {
       };
       const turns = await writeAudioScript(
         opts,
-        (prompt, focus) => ask(prompt, { exhaustive: true, query: focus }),
+        (prompt, focus) => ask(prompt, { query: focus, label: "Script prompt" }),
         (phase) => void setJobProgress(phase)
       );
       if (turns.length < 4) throw new Error("The model didn't write a usable script (it needs lines starting “Host:” and “Co-Host:”). Try again — small local models sometimes lose the format; a larger model is more reliable.");
@@ -1196,6 +1181,10 @@ async function runGenerateJob(p: {
         });
         audio = result.audio;
         note = result.note;
+        if (audio) {
+          const v = voiceUsed(settings);
+          meterVoice(meter, v.provider, v.model);
+        }
       } catch (e) {
         if (isAbortError(e) || signal.aborted) throw e;
         note = `TTS failed (${e instanceof Error ? e.message : "unknown error"}) — script only`;
@@ -1214,13 +1203,17 @@ async function runGenerateJob(p: {
       void setJobProgress("Planning the storyboard…");
       const storyboard = (
         await ask(buildStoryboardPrompt({ topic }, { ...lens, prior: interactivePrior(artifacts) }), {
-          exhaustive: true,
           query: topic || buildStoryboardPrompt({ topic }, lens),
           role: STORYBOARD_ROLE,
+          label: "Storyboard prompt",
+          onProgress: (pp) => void setJobProgress(storyboardStatus(pp)),
         })
       ).trim();
       if (storyboard.length < 100) throw new Error("The storyboard came back empty — try again.");
       void setJobProgress("Building the page…");
+      const pagePrompt = buildPagePrompt(storyboard);
+      meterPrompt(meter, "Page prompt", pagePrompt);
+      const expected = expectedPageChars(artifacts);
       const html = await writePage({
         provider: settings.provider,
         apiKey: key,
@@ -1232,10 +1225,9 @@ async function runGenerateJob(p: {
         onUsage: tally,
         messages: [
           { role: "system", content: PAGE_SYSTEM },
-          { role: "user", content: buildPagePrompt(storyboard) },
+          { role: "user", content: pagePrompt },
         ],
-        onProgress: (chars) =>
-          void setJobProgress(`Building the page… ${Math.max(1, Math.round(chars / 1024))} KB written`),
+        onProgress: (pp) => void setJobProgress(pageStatus(pp, expected)),
       });
       title = "Interactive";
       data = JSON.stringify({ html, storyboard });
@@ -1275,19 +1267,17 @@ async function runDocumentJob(
   if (!instructions) throw new Error("Say what the document should cover and do.");
   const title = (o.title ?? "").trim() || documentTitle(instructions);
   const prompt = buildDocumentPrompt(format, title, instructions);
+  meterModel(meter, settings.provider, settings.model);
+  meterPrompt(meter, "Prompt", prompt);
   void setJobProgress(`Writing ${DOC_FORMAT_INFO[format].noun}…`);
   let system: string;
   if (grounding.some(isTextSource)) {
-    await ensureIndexed(grounding, settings);
-    const total = grounding.filter(isRetrievable).reduce((sum, s) => sum + sourceText(s).length, 0);
-    if (total > MAP_REDUCE_THRESHOLD) {
-      const notes = await condenseNotebook(notebookId, grounding, settings, (ph) => void setJobProgress(ph), signal);
-      system = condensedSystemPrompt(notes, DOCUMENT_ROLE);
-    } else {
-      const budget = contextBudget(settings);
-      const retrieved = await rankChunks(grounding, instructions, settings, budget.sources);
-      system = buildSystemPrompt(grounding, [], retrieved.length ? retrieved : undefined, { budget, role: DOCUMENT_ROLE });
-    }
+    system = await studioSystemPrompt(grounding, settings, {
+      query: instructions,
+      role: DOCUMENT_ROLE,
+      onPhase: (ph) => void setJobProgress(ph),
+      signal,
+    });
     void setJobProgress(`Writing ${DOC_FORMAT_INFO[format].noun}…`);
   } else system = noSourcesSystem();
   // As long as the request wants: a reply cut off at the output limit is continued.

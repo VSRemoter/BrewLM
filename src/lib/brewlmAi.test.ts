@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 let server: { url: string; session: string } | null = null;
 let plan: string | undefined;
-let aiForSale: boolean | undefined;
 vi.mock("./modelLimits", () => ({
   loadOpenRouterCatalog: async () => [
     { id: "z-ai/glm-5.3-flash", pricing: { prompt: "0.0000001", completion: "0.0000005" } },
@@ -11,15 +10,14 @@ vi.mock("./modelLimits", () => ({
 }));
 vi.mock("./sync", () => ({
   shareServer: () => server,
-  getSyncStatus: () => ({ state: "on", syncApiKeys: true, account: plan ? { plan, aiForSale } : undefined }),
+  getSyncStatus: () => ({ state: "on", syncApiKeys: true, account: plan ? { plan } : undefined }),
 }));
 
-const { aiOffered, aiBlock, brewlmChatModels, costLabel, costVsFast, brewlmModelLabel, openRouterApi, OPENROUTER_API, planHasAi, SIGN_IN_FOR_AI, speaksOpenRouter, tierOf, aiConfigNow } = await import("./brewlmAi");
+const { aiBlock, brewlmChatModels, costLabel, costVsFast, brewlmModelLabel, openRouterApi, OPENROUTER_API, planHasAi, SIGN_IN_FOR_AI, speaksOpenRouter, tierOf, aiConfigNow } = await import("./brewlmAi");
 
 beforeEach(() => {
   server = null;
   plan = undefined;
-  aiForSale = undefined;
 });
 
 describe("BrewLM AI requests", () => {
@@ -88,18 +86,5 @@ describe("BrewLM AI allowance", () => {
     expect(all.slice(0, 3)).toEqual(["z-ai/glm-5.3-flash", "deepseek/deepseek-v4.1-flash-1017", "openai/gpt-6.1-sol"]);
     expect(all.length).toBeGreaterThan(3);
     expect(brewlmModelLabel("x-ai/grok-4.7")).toBe("Grok 4.7");
-  });
-});
-
-describe("the for-sale switch", () => {
-  it("hides BrewLM AI until the server offers it, but never from a subscriber", () => {
-    expect(aiOffered()).toBe(false); // signed out, config not open
-    plan = "trial";
-    expect(aiOffered()).toBe(false);
-    aiForSale = true; // early access, or launched
-    expect(aiOffered()).toBe(true);
-    aiForSale = false;
-    plan = "pro"; // bought before the switch went off again
-    expect(aiOffered()).toBe(true);
   });
 });

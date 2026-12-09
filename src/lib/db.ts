@@ -830,14 +830,6 @@ export async function replaceChunks(chunks: SourceChunk[]): Promise<void> {
   }
 }
 
-export async function chunksForNotebook(notebookId: string): Promise<SourceChunk[]> {
-  const d = await getDb();
-  return d.select<SourceChunk[]>(
-    "SELECT * FROM source_chunks WHERE notebook_id = $1 ORDER BY source_id, seq",
-    [notebookId]
-  );
-}
-
 /** A chunk without its embedding (a few KB of JSON each): what ranking reads per message. */
 export type ChunkRow = Omit<SourceChunk, "embedding"> & { has_embedding: number };
 

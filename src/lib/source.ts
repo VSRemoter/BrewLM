@@ -97,10 +97,6 @@ async function extractPdfBytes(data: Uint8Array): Promise<string> {
   return parts.join("\n\n");
 }
 
-export function readFileAsText(file: File): Promise<string> {
-  return file.text();
-}
-
 export function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();

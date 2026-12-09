@@ -221,9 +221,6 @@ function merge(runs: Inline[]): Inline[] {
 const STYLE_KEYS = ["bold", "italic", "code", "strike", "underline", "link", "color", "highlight", "size", "font", "script"] as const;
 const sameStyle = (a: Inline, b: Inline) => STYLE_KEYS.every((k) => (a[k] ?? false) === (b[k] ?? false));
 
-/** The plain text of some runs. */
-export const plain = (runs: Inline[]) => runs.map((r) => r.text).join("");
-
 /* --------------------------------- blocks --------------------------------- */
 
 const HEADING = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;

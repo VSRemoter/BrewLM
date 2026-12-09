@@ -740,6 +740,11 @@ interface SystemPromptOpts {
    * chat (Studio's interactive storyboard). Sources and constitution stay.
    */
   role?: { persona: string; rules: string };
+  /**
+   * Notes on every source (studioGrounding.ts), for a notebook too big to
+   * send whole: they come before the excerpts and cover what the excerpts don't.
+   */
+  notes?: string;
 }
 
 /** The system prompt as one string (one-off requests: /search, Studio). */
@@ -824,6 +829,11 @@ export function buildSystemParts(
   // Sources block: retrieval-ranked chunks when available, legacy prefix
   // truncation otherwise. Either way the section is capped by the sources budget
   // and ends with an honest coverage line so the model knows what it can't see.
+  if (knowledge.length > 0 && opts.notes) {
+    parts.push(
+      `# Notes on every source\nDense notes on each source in this notebook, written from a full read of it. Use them for anything the excerpts below don't show.\n\n${opts.notes}`
+    );
+  }
   if (knowledge.length > 0) {
     const omitted: string[] = [];
     let section = "";
@@ -852,8 +862,9 @@ export function buildSystemParts(
         budget -= cost;
       }
       for (const s of knowledge) if (!covered.has(s.id)) omitted.push(s.title);
-      const coverage =
-        omitted.length === 0
+      const coverage = opts.notes
+        ? "Every source is covered by the notes above; these excerpts add the exact wording of the passages most relevant to this request."
+        : omitted.length === 0
           ? "Relevant excerpts from every source are included here."
           : `Excerpts from ${covered.size} of ${knowledge.length} sources are included, chosen for relevance to the latest message. Not covered here: ${listTitles(omitted)} — if the answer needs them, say so rather than guessing.`;
       section = `# Source excerpts (retrieved by relevance)\nThese are the most relevant passages from the user's sources for the latest message; other passages exist but aren't shown.\n\n${blocks.join("\n\n")}\n\n[Coverage: ${coverage}]`;
@@ -875,12 +886,12 @@ export function buildSystemParts(
         budget -= trimmed.length;
       }
       for (const s of knowledge) if (!included.has(s.id)) omitted.push(s.title);
-      if (omitted.length > 0) {
+      if (omitted.length > 0 && !opts.notes) {
         sections.push(
           `[Coverage: only ${included.size} of ${knowledge.length} sources fit. Not in context: ${listTitles(omitted)} — if the answer needs them, say so rather than guessing.]`
         );
       }
-      section = `# Sources\n${sections.join("\n\n---\n\n")}`;
+      section = sections.length > 0 ? `# Sources\n${sections.join("\n\n---\n\n")}` : "";
     }
     // Where each link source came from, so "what does the link point to?"
     // has an answer even when none of that page's text was picked.
@@ -896,8 +907,8 @@ export function buildSystemParts(
     if (perMessage) {
       if (linkList) parts.push(linkList);
       tail.push(section);
-    } else {
-      parts.push(linkList ? `${section}\n\n${linkList}` : section);
+    } else if (section || linkList) {
+      parts.push(section && linkList ? `${section}\n\n${linkList}` : section || linkList);
     }
   }
 
@@ -2952,6 +2963,7 @@ export default function ChatPanel({
       fixedPrompt: isSummarize,
       seen: new Set(retrieved?.map((r) => r.id)),
       study: studyActions ? onStudioCommand : undefined,
+      request: text,
     });
     const agentRun: AgentRun | null =
       agentTools.length > 0

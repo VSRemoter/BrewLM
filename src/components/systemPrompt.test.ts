@@ -31,6 +31,25 @@ describe("system prompt role", () => {
   });
 });
 
+describe("system prompt with notes on every source", () => {
+  const chunk = { id: "c", sourceId: "a", sourceTitle: "Alpha", sourceType: "text", page: null, text: "alpha passage", score: 1 } as RetrievedChunk;
+
+  it("puts the notes before the excerpts and says every source is covered", () => {
+    const prompt = buildSystemPrompt([a, b], [], [chunk], { notes: "### Alpha\nnote A\n\n### Beta\nnote B" });
+    expect(prompt.indexOf("# Notes on every source")).toBeLessThan(prompt.indexOf("alpha passage"));
+    expect(prompt).toContain("note B");
+    expect(prompt).toContain("Every source is covered by the notes above");
+    expect(prompt).not.toContain("Not covered here");
+  });
+
+  it("leaves out an empty Sources section when the notes take the whole budget", () => {
+    const budget = { sources: 0, perSource: 0, constitution: 100, mentions: 100, history: 100, condenseGroup: 100, maxOutput: 100 };
+    const prompt = buildSystemPrompt([a, b], [], undefined, { notes: "### Alpha\nnote A", budget });
+    expect(prompt).not.toContain("# Sources");
+    expect(prompt).not.toContain("[Coverage: only");
+  });
+});
+
 describe("system prompt for caching", () => {
   it("whole notebook: every source, oldest first, whatever order the UI passes", () => {
     const one = buildSystemParts([b, a], [], undefined, { whole: true });

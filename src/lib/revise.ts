@@ -170,3 +170,13 @@ export async function reviseOutput(opts: {
   }
   return data;
 }
+
+/** An audio overview revised with "re-voice" came back with a sound file: the voices were paid for again. */
+export function revoiced(a: Artifact, data: string): boolean {
+  if (a.kind !== "audio") return false;
+  try {
+    return typeof (JSON.parse(data) as { audio?: unknown }).audio === "string";
+  } catch {
+    return false;
+  }
+}

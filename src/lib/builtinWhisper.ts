@@ -95,10 +95,6 @@ export async function transcribeBuiltin(wav: Uint8Array, id: BuiltinWhisperModel
   }
 }
 
-export function cancelBuiltinTranscription(): Promise<void> {
-  return invoke("whisper_cancel");
-}
-
 /** "574 MB" */
 export function megabytes(bytes: number): string {
   return `${Math.round(bytes / 1_000_000)} MB`;

@@ -157,9 +157,9 @@ vi.mock("./genImage", () => ({}));
 vi.mock("./rag", () => ({
   ensureIndexed: async () => {},
   isRetrievable: () => true,
-  MAP_REDUCE_THRESHOLD: 1e9,
   rankChunks: async () => [],
 }));
+vi.mock("./studioGrounding", () => ({ studioSystemPrompt: async () => "system" }));
 vi.mock("./media", () => ({}));
 vi.mock("./source", () => ({}));
 vi.mock("./research", () => ({}));
@@ -189,8 +189,11 @@ vi.mock("./shareLinks", () => ({ cleanUpShares: async () => {} }));
 vi.mock("./revise", () => ({}));
 vi.mock("./studioCommands", () => ({}));
 vi.mock("./usage", () => ({
+  meterModel: () => {},
+  meterPrompt: () => {},
   meterTotal: () => null,
   meterUsage: () => {},
+  meterVoice: () => {},
   newUsageMeter: () => ({}),
   recordUsage: async () => {},
 }));

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{Emitter, Manager};
 
@@ -227,11 +227,6 @@ pub fn whisper_cancel_download(id: String) {
 
 /* -------------------------------- transcribe -------------------------------- */
 
-fn running() -> &'static Mutex<Option<Arc<Mutex<Child>>>> {
-    static R: OnceLock<Mutex<Option<Arc<Mutex<Child>>>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(None))
-}
-
 /// One transcription at a time: the model fills memory and all cores.
 fn one_at_a_time() -> &'static tokio::sync::Mutex<()> {
     static L: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -314,8 +309,6 @@ fn run(app: &tauri::AppHandle, bin: &Path, model: &Path, wav: &Path, stem: &Path
     }
     let mut child = cmd.spawn().map_err(|e| format!("Couldn't start built-in transcription: {e}"))?;
     let stderr = child.stderr.take();
-    let child = Arc::new(Mutex::new(child));
-    *running().lock().unwrap() = Some(child.clone());
 
     // Progress and the tail of the log (for a readable error) from stderr.
     let tail = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -336,13 +329,7 @@ fn run(app: &tauri::AppHandle, bin: &Path, model: &Path, wav: &Path, stem: &Path
         })
     });
 
-    let status = loop {
-        if let Some(st) = child.lock().unwrap().try_wait().map_err(|e| e.to_string())? {
-            break st;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(150));
-    };
-    *running().lock().unwrap() = None;
+    let status = child.wait().map_err(|e| e.to_string())?;
     if let Some(r) = reader {
         let _ = r.join();
     }
@@ -359,14 +346,6 @@ fn run(app: &tauri::AppHandle, bin: &Path, model: &Path, wav: &Path, stem: &Path
     }
     let text = std::fs::read_to_string(stem.with_extension("txt")).map_err(|e| format!("No transcript came back: {e}"))?;
     Ok(text.trim().to_string())
-}
-
-/// Stop the transcription that's running, if any.
-#[tauri::command]
-pub fn whisper_cancel() {
-    if let Some(child) = running().lock().unwrap().as_ref() {
-        let _ = child.lock().unwrap().kill();
-    }
 }
 
 #[cfg(test)]
