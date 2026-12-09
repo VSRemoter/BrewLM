@@ -35,6 +35,8 @@ import { aiConfigNow, brewlmSession, openRouterApi, planHasAi } from "./brewlmAi
 import type { ChunkRow } from "./db";
 import type { Settings, Source, SourceChunk } from "./types";
 import { addUsage, newUsageAccumulator, recordAccumulated } from "./usage";
+import { withRetry } from "./retry";
+import { setSourceStatus, sourceStatus } from "./sourceStatus";
 
 const CHUNK_SIZE = 1200;
 const CHUNK_OVERLAP = 150;
@@ -171,8 +173,13 @@ export function embedTargets(s: Settings): EmbedTarget[] {
   return targets;
 }
 
-/** Embed a batch of texts; null → caller should use the BM25 fallback. */
-async function embedBatch(texts: string[], targets: EmbedTarget[]): Promise<number[][] | null> {
+/**
+ * Embed a batch of texts with the first target that answers. Throws the last
+ * failure ("HTTP 429", a network error…) when none does, so the caller can
+ * tell a blip worth retrying from a key that will never work.
+ */
+async function embedBatch(texts: string[], targets: EmbedTarget[]): Promise<number[][]> {
+  let last: unknown = null;
   for (const t of targets) {
     try {
       const url = t.url;
@@ -184,7 +191,10 @@ async function embedBatch(texts: string[], targets: EmbedTarget[]): Promise<numb
         ),
         connectTimeout: 30000,
       });
-      if (!res.ok) continue;
+      if (!res.ok) {
+        last = new Error(`HTTP ${res.status}`);
+        continue;
+      }
       const json = (await res.json()) as { data?: { embedding?: unknown }[] };
       if (
         Array.isArray(json.data) &&
@@ -193,22 +203,60 @@ async function embedBatch(texts: string[], targets: EmbedTarget[]): Promise<numb
       ) {
         return json.data.map((d) => d.embedding as number[]);
       }
-    } catch {
-      /* try the next target */
+      last = new Error("the embeddings service sent an unexpected answer");
+    } catch (e) {
+      last = e; // try the next target
     }
   }
-  return null;
+  throw last ?? new Error("no embeddings service is set up");
 }
 
-async function embedAll(texts: string[], settings: Settings): Promise<number[][] | null> {
+/**
+ * Batches embedded by an attempt that later failed, so the next attempt for
+ * the same text (a retry, the next launch's backfill) picks up where it
+ * stopped instead of paying for them again. Bounded: about one big book.
+ */
+const finishedBatches = new Map<string, number[][]>();
+const FINISHED_BATCHES_KEPT = 100;
+
+function keepBatch(key: string, vectors: number[][]) {
+  finishedBatches.set(key, vectors);
+  for (const old of finishedBatches.keys()) {
+    if (finishedBatches.size <= FINISHED_BATCHES_KEPT) break;
+    finishedBatches.delete(old);
+  }
+}
+
+/**
+ * Embed every text, a batch at a time, each batch retried through rate limits
+ * and dropped connections. null → the caller uses BM25 (partial embeddings
+ * are worse than none). `onProgress` hears the share done (0–1).
+ */
+async function embedAll(
+  texts: string[],
+  settings: Settings,
+  opts: { onProgress?: (done: number) => void; delays?: number[] } = {}
+): Promise<number[][] | null> {
   const targets = embedTargets(settings);
   if (targets.length === 0) return null;
+  const fingerprint = targets.map((t) => t.model).join(",");
   const out: number[][] = [];
+  const keys: string[] = [];
   for (let i = 0; i < texts.length; i += EMBED_BATCH) {
-    const batch = await embedBatch(texts.slice(i, i + EMBED_BATCH), targets);
-    if (!batch) return null; // partial embeddings are worse than none — go full BM25
+    const slice = texts.slice(i, i + EMBED_BATCH);
+    const key = `${fingerprint}:${textSig(slice.join("\u0000"))}`;
+    let batch = finishedBatches.get(key);
+    if (!batch) {
+      batch = (await withRetry(() => embedBatch(slice, targets), { delays: opts.delays }).catch(() => null)) ?? undefined;
+      if (!batch) return null;
+      if (texts.length > EMBED_BATCH) keepBatch(key, batch);
+    }
+    keys.push(key);
     out.push(...batch);
+    opts.onProgress?.(Math.min(1, (i + EMBED_BATCH) / texts.length));
   }
+  // Done: the whole set is about to be stored, so the kept pieces aren't needed.
+  for (const k of keys) finishedBatches.delete(k);
   return out;
 }
 
@@ -349,17 +397,32 @@ export function indexSource(
   return job;
 }
 
+/** Sources this long show their indexing progress in the Sources list (shorter ones finish in a moment). */
+const SHOW_INDEXING_CHUNKS = EMBED_BATCH * 3;
+
+const KEYWORD_ONLY =
+  "Keyword search only: the search service didn't answer, so questions worded differently from the text may miss it. BrewLM tries again next launch.";
+
 async function indexNow(source: Source, settings: Settings | undefined, opts: { onlyIfEmbeddable?: boolean }): Promise<void> {
   const s = settings ?? (await loadSettings());
+  const canEmbed = embedTargets(s).length > 0;
   // Backfill is pointless with no provider — and a storm guard relies on it.
-  if (opts.onlyIfEmbeddable && embedTargets(s).length === 0) return;
+  if (opts.onlyIfEmbeddable && !canEmbed) return;
   try {
     const raw = chunkText(sourceText(source));
     if (raw.length === 0) return;
+    const showProgress = raw.length >= SHOW_INDEXING_CHUNKS && canEmbed;
+    if (showProgress) setSourceStatus(source.id, { kind: "working", label: "Indexing for search", progress: 0 });
     const embeddings = await embedAll(
       raw.map((c) => c.text),
-      s
+      s,
+      {
+        onProgress: showProgress
+          ? (done) => setSourceStatus(source.id, { kind: "working", label: "Indexing for search", progress: done })
+          : undefined,
+      }
     );
+    setSourceStatus(source.id, canEmbed && !embeddings ? { kind: "note", message: KEYWORD_ONLY, retry: "index" } : null);
     // Backfill with a still-broken provider: keep today's BM25 rows as-is.
     if (opts.onlyIfEmbeddable && !embeddings) return;
     const chunks: SourceChunk[] = raw.map((c, i) => ({
@@ -374,7 +437,25 @@ async function indexNow(source: Source, settings: Settings | undefined, opts: { 
     await replaceChunks(chunks);
   } catch (e) {
     console.warn("rag: failed to index", source.title, e);
+    setSourceStatus(source.id, {
+      kind: "failed",
+      message: `Couldn't index it for search (${e instanceof Error ? e.message : String(e)}).`,
+      retry: "index",
+    });
   }
+}
+
+/**
+ * The Sources list's Retry: index this source again now, embeddings and all
+ * (also lifts the once-per-session limit on its backfill).
+ */
+export function retryIndex(source: Source): Promise<void> {
+  for (const k of backfillAttempts) if (k.startsWith(`${source.id}:`)) backfillAttempts.delete(k);
+  setSourceStatus(source.id, { kind: "working", label: "Indexing for search", progress: 0 });
+  return indexSource(source).finally(() => {
+    // indexNow sets its own outcome; a source too short to show progress just clears.
+    if (sourceStatus(source.id)?.kind === "working") setSourceStatus(source.id, null);
+  });
 }
 
 /** New sources waiting to be indexed, one after another. */
@@ -649,7 +730,8 @@ export async function rankChunks(
   let vectorScores: (number | null)[] | null = null;
   if (live.some((c) => c.has_embedding)) {
     const [qv, vectors] = await Promise.all([
-      embedAll([query.slice(0, 2000)], s).then((v) => v?.[0]),
+      // One quick retry: a message shouldn't wait long on a blip (BM25 still answers).
+      embedAll([query.slice(0, 2000)], s, { delays: [600] }).then((v) => v?.[0]),
       vectorsFor(notebookId, live),
     ]);
     if (qv) {
@@ -757,6 +839,22 @@ function textSig(text: string): string {
 }
 
 /**
+ * Notes already written for a group of text, by model, length and content.
+ * A note pass that fails part-way (one call out of sixty) keeps the rest:
+ * the next try writes only what's missing. Bounded; notes are small.
+ */
+const finishedNotes = new Map<string, string>();
+const FINISHED_NOTES_KEPT = 2000;
+
+function keepNote(key: string, note: string) {
+  finishedNotes.set(key, note);
+  for (const old of finishedNotes.keys()) {
+    if (finishedNotes.size <= FINISHED_NOTES_KEPT) break;
+    finishedNotes.delete(old);
+  }
+}
+
+/**
  * Reduce `items` to ≤ targetChars of dense notes via repeated LLM passes.
  * Each pass groups items up to the budget's condenseGroup and condenses each
  * group, asking for its share of the target, so large material converges
@@ -771,63 +869,78 @@ async function condenseTo(
 ): Promise<string> {
   let notes = items;
   const joinNotes = (list: CondenseItem[]) => list.map((n) => n.text).join("\n\n");
-  for (let pass = 0; pass < 4; pass++) {
-    throwIfAborted(signal);
-    const joined = joinNotes(notes);
-    if (joined.length <= targetChars) return joined;
+  // Notes this run wrote: kept only while the run might fail, dropped when it's done.
+  const memos: string[] = [];
+  try {
+    for (let pass = 0; pass < 4; pass++) {
+      throwIfAborted(signal);
+      const joined = joinNotes(notes);
+      if (joined.length <= targetChars) return joined;
 
-    // Huge material gets bigger groups rather than a dropped tail: every
-    // pass covers ALL of the text in roughly MAX_GROUPS_PER_LEVEL calls.
-    const total = notes.reduce((n, item) => n + item.text.length, 0);
-    // Local models: groups must fit the window, even if that means more calls.
-    const groupCap = contextBudget(settings).condenseGroup;
-    const groupChars =
-      settings.provider === "local" ? groupCap : Math.max(groupCap, Math.ceil(total / MAX_GROUPS_PER_LEVEL));
-    const groups: CondenseItem[] = [];
-    let cur: CondenseItem | null = null;
-    for (const item of notes) {
-      if (cur && cur.text.length + item.text.length > groupChars) {
-        groups.push(cur);
-        cur = { label: item.label, text: item.text };
-      } else if (cur) {
-        cur = { label: cur.label, text: `${cur.text}\n\n${item.text}` };
-      } else {
-        cur = { label: item.label, text: item.text };
+      // Huge material gets bigger groups rather than a dropped tail: every
+      // pass covers ALL of the text in roughly MAX_GROUPS_PER_LEVEL calls.
+      const total = notes.reduce((n, item) => n + item.text.length, 0);
+      // Local models: groups must fit the window, even if that means more calls.
+      const groupCap = contextBudget(settings).condenseGroup;
+      const groupChars =
+        settings.provider === "local" ? groupCap : Math.max(groupCap, Math.ceil(total / MAX_GROUPS_PER_LEVEL));
+      const groups: CondenseItem[] = [];
+      let cur: CondenseItem | null = null;
+      for (const item of notes) {
+        if (cur && cur.text.length + item.text.length > groupChars) {
+          groups.push(cur);
+          cur = { label: item.label, text: item.text };
+        } else if (cur) {
+          cur = { label: cur.label, text: `${cur.text}\n\n${item.text}` };
+        } else {
+          cur = { label: item.label, text: item.text };
+        }
       }
-    }
-    if (cur) groups.push(cur);
-    // ~6.5 characters a word: each note gets its share of the target.
-    const words = Math.max(MIN_NOTE_WORDS, Math.min(1200, Math.floor(targetChars / groups.length / 6.5)));
+      if (cur) groups.push(cur);
+      // ~6.5 characters a word: each note gets its share of the target.
+      const words = Math.max(MIN_NOTE_WORDS, Math.min(1200, Math.floor(targetChars / groups.length / 6.5)));
 
-    const next = await mapPool(groups, condensePool(settings), async (g) => {
-      const note = (
-        await complete({
-          provider: settings.provider,
-          apiKey: activeKey(settings),
-          model: noteModel(settings),
-          thinking: settings.thinking,
-          thinkingBudget: NOTE_THINKING_BUDGET,
-          maxOutput: settings.maxOutput,
-          maxTokens: NOTE_MAX_TOKENS,
-          signal,
-          onUsage: (u) => addUsage(acc, u),
-          messages: [
-            {
-              role: "user",
-              content:
-                `Below is an excerpt from "${g.label}". Write dense bullet notes on everything in it ` +
-                `(max ${words} words): key facts, arguments, figures, dates, names, definitions, ` +
-                `formulas, examples and caveats. Quote specifics exactly; write nothing that isn't in the excerpt.\n\n${g.text}`,
-            },
-          ],
-        })
-      ).trim();
-      return { label: g.label, text: note };
-    });
-    if (next.length === 0) return joined.slice(0, targetChars);
-    notes = next;
+      const next = await mapPool(groups, condensePool(settings), async (g) => {
+        // A note written by an attempt that failed elsewhere: kept, not paid for twice.
+        const memo = `${noteModel(settings)}:${words}:${textSig(`${g.label}\n${g.text}`)}`;
+        memos.push(memo);
+        const done = finishedNotes.get(memo);
+        if (done !== undefined) return { label: g.label, text: done };
+        const note = (
+          await withRetry(() => complete({
+            provider: settings.provider,
+            apiKey: activeKey(settings),
+            model: noteModel(settings),
+            thinking: settings.thinking,
+            thinkingBudget: NOTE_THINKING_BUDGET,
+            maxOutput: settings.maxOutput,
+            maxTokens: NOTE_MAX_TOKENS,
+            signal,
+            onUsage: (u) => addUsage(acc, u),
+            messages: [
+              {
+                role: "user",
+                content:
+                  `Below is an excerpt from "${g.label}". Write dense bullet notes on everything in it ` +
+                  `(max ${words} words): key facts, arguments, figures, dates, names, definitions, ` +
+                  `formulas, examples and caveats. Quote specifics exactly; write nothing that isn't in the excerpt.\n\n${g.text}`,
+              },
+            ],
+          }), { signal })
+        ).trim();
+        keepNote(memo, note);
+        return { label: g.label, text: note };
+      });
+      if (next.length === 0) return joined.slice(0, targetChars);
+      notes = next;
+    }
+    return joinNotes(notes).slice(0, targetChars);
+  } catch (e) {
+    memos.length = 0; // failed or cancelled: keep what was written for the next try
+    throw e;
+  } finally {
+    for (const m of memos) finishedNotes.delete(m);
   }
-  return joinNotes(notes).slice(0, targetChars);
 }
 
 /** The source's text in pieces of about `cap` characters, from its index when it has one. */

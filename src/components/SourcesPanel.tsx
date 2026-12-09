@@ -14,11 +14,17 @@ import {
   X,
 } from "lucide-react";
 import { useRef, useState } from "react";
+import { builtinModelReady, refreshWhisperStatus } from "../lib/builtinWhisper";
+import { platform } from "../platform";
+import { retryIndex } from "../lib/rag";
+import { loadSettings } from "../lib/settings";
+import { openSettingsAt } from "../lib/settingsNav";
+import { type SourceStatus, useSourceStatuses } from "../lib/sourceStatus";
 import { isMediaValue, mediaSrc } from "../lib/blobs";
 import { CONSTITUTION_TITLE } from "../lib/constitution";
 import { ConstitutionPickerModal } from "./ConstitutionPicker";
 import { addSource, deleteSource, setSourcePinned, updateSource } from "../lib/db";
-import { ingestFiles } from "../lib/ingest";
+import { ingestFiles, RECORDING_PENDING, recordingQueued, retryTranscription } from "../lib/ingest";
 import { parseLinkList } from "../lib/linkList";
 import { ACCEPT_STRING, fetchLinkContent, sourcePreview } from "../lib/source";
 import type { Source } from "../lib/types";
@@ -37,6 +43,7 @@ export default function SourcesPanel({
   onChanged,
   showDetails = false,
   readOnly = false,
+  onOpenSettings,
 }: {
   notebookId: string;
   sources: Source[];
@@ -47,7 +54,11 @@ export default function SourcesPanel({
   showDetails?: boolean;
   /** A notebook shared with you: view only (no adding, renaming or removing). */
   readOnly?: boolean;
+  /** Opens Settings (the built-in transcription tip links there). */
+  onOpenSettings?: () => void;
 }) {
+  const statuses = useSourceStatuses();
+  const [whisperTip, setWhisperTip] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const localOnly = useLocalOnly();
   const dragDepth = useRef(0);
@@ -84,9 +95,23 @@ export default function SourcesPanel({
   const ingest = async (files: FileList | File[]) => {
     setError(null);
     setMenuOpen(false);
-    const { errors } = await ingestFiles(notebookId, files, setBusy);
+    const { added, errors } = await ingestFiles(notebookId, files, setBusy);
     if (errors.length) setError(errors.join("\n"));
     onChanged();
+    if (added.filter((s) => s.type === "audio").length >= 2) void offerBuiltinTranscription();
+  };
+
+  /**
+   * Several recordings at once, transcribed in the cloud: suggest the built-in
+   * speech model, which does it free on this computer (media.ts prefers it once
+   * it's downloaded). Once, until dismissed.
+   */
+  const offerBuiltinTranscription = async () => {
+    if (platform.kind !== "desktop" || tipDismissed()) return;
+    const s = await loadSettings();
+    if (s.provider === "local" || s.transcribeRunsOn !== "auto") return;
+    const status = await refreshWhisperStatus();
+    if (status.available && builtinModelReady(s.builtinWhisperModel) !== true) setWhisperTip(true);
   };
 
   const hasDraggedFiles = (e: React.DragEvent) =>
@@ -202,6 +227,8 @@ export default function SourcesPanel({
           const isImage = s.type === "image" && isMediaValue(s.content);
           const isConstitution = s.type === "context";
           const isRenaming = renamingId === s.id;
+          const status = rowStatus(s, statuses.get(s.id));
+          const retry = status && status.kind !== "working" ? status.retry : undefined;
           return (
             <div
               key={s.id}
@@ -260,6 +287,9 @@ export default function SourcesPanel({
                       {s.title}
                     </span>
                   </span>
+                  {status ? (
+                    <SourceStatusLine status={status} />
+                  ) : (
                   <span className="mt-0.5 line-clamp-1 block text-[11px] text-ink-3">
                     {isConstitution
                       ? constitutionOn
@@ -269,10 +299,20 @@ export default function SourcesPanel({
                         ? s.mime ?? s.type
                         : sourcePreview(s.content)}
                   </span>
+                  )}
                 </button>
               )}
               {!isRenaming && !readOnly && (
                 <LocalOnlyToggle state={localOnly} tbl="sources" id={s.id} title={s.title} notebookId={s.notebook_id} />
+              )}
+              {!isRenaming && !readOnly && retry && (
+                <button
+                  onClick={() => void (retry === "transcribe" ? retryTranscription(s) : retryIndex(s))}
+                  className="shrink-0 rounded-full border border-edge px-2 py-0.5 text-[11px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+                  title={retry === "transcribe" ? "Transcribe again (parts already done are kept)" : "Index for search again"}
+                >
+                  Retry
+                </button>
               )}
               {!isRenaming && (
                 <button
@@ -331,6 +371,38 @@ export default function SourcesPanel({
           </div>
         )}
       </div>
+
+      {whisperTip && (
+        <div className="border-t border-edge-soft px-3.5 py-2.5 text-[11.5px] leading-snug text-ink-2">
+          <p>
+            Transcribe lectures free on this computer: download the built-in speech model. Recordings stay on your computer and
+            don't use your AI allowance.
+          </p>
+          <div className="mt-1.5 flex gap-3">
+            {onOpenSettings && (
+              <button
+                onClick={() => {
+                  setWhisperTip(false);
+                  openSettingsAt("local");
+                  onOpenSettings();
+                }}
+                className="font-medium text-accent hover:underline"
+              >
+                Set it up
+              </button>
+            )}
+            <button
+              onClick={() => {
+                setWhisperTip(false);
+                dismissTip();
+              }}
+              className="text-ink-3 hover:text-ink"
+            >
+              Not now
+            </button>
+          </div>
+        </div>
+      )}
 
       {error && (
         <div className="border-t border-edge-soft px-3.5 py-2.5 text-[11.5px] leading-snug text-danger">
@@ -551,5 +623,70 @@ function LinkModal({
         </div>
       </form>
     </Modal>
+  );
+}
+
+/* ------------------------------ source status ------------------------------ */
+
+const TIP_KEY = "brewlm.tip.builtinTranscription";
+
+function tipDismissed(): boolean {
+  try {
+    return localStorage.getItem(TIP_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function dismissTip() {
+  try {
+    localStorage.setItem(TIP_KEY, "1");
+  } catch {
+    /* shown again next time: harmless */
+  }
+}
+
+/**
+ * What a source row says about its state: live work and failures from this
+ * session (sourceStatus.ts), else what its stored state shows — a recording
+ * cut off by a quit before it was saved, or one not transcribed yet.
+ */
+function rowStatus(s: Source, live: SourceStatus | undefined): SourceStatus | null {
+  if (live) return live;
+  if (s.type !== "audio" || s.text) return null;
+  if (s.content === RECORDING_PENDING && !recordingQueued(s.id))
+    return { kind: "failed", message: "BrewLM closed before this recording was saved. Remove it and add the file again." };
+  if (isMediaValue(s.content)) return { kind: "failed", message: "Not transcribed yet, so the AI can't read it.", retry: "transcribe" };
+  return null;
+}
+
+function SourceStatusLine({ status }: { status: SourceStatus }) {
+  if (status.kind === "working") {
+    const pct = status.progress !== undefined ? Math.round(status.progress * 100) : null;
+    return (
+      <span className="mt-1 block">
+        <span className="flex items-center gap-1.5 text-[11px] text-ink-2">
+          <Loader2 size={11} className="shrink-0 animate-spin" />
+          <span className="truncate">
+            {status.label}
+            {pct !== null ? ` · ${pct}%` : "…"}
+          </span>
+        </span>
+        {pct !== null && (
+          <span className="mt-1 block h-[3px] w-full overflow-hidden rounded-full bg-hover">
+            <span className="block h-full rounded-full bg-accent transition-[width] duration-300" style={{ width: `${pct}%` }} />
+          </span>
+        )}
+      </span>
+    );
+  }
+  return (
+    <span
+      className={`mt-0.5 flex items-start gap-1 text-[11px] leading-snug ${status.kind === "failed" ? "text-danger" : "text-ink-3"}`}
+      title={status.message}
+    >
+      <CircleAlert size={11} className="mt-[1px] shrink-0" />
+      <span className="line-clamp-2">{status.message}</span>
+    </span>
   );
 }

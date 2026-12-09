@@ -12,7 +12,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "postinstall": "node scripts/copy-excalidraw-fonts.mjs && node scripts/build-phone-render.mjs",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test-notebooks": "MAKE_TEST_NOTEBOOKS=test-notebooks vitest run src/lib/fixtures/writeTestNotebooks.test.ts"
   },
   "dependencies": {
     "@excalidraw/excalidraw": "^0.18.1",

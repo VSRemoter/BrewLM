@@ -1,13 +1,15 @@
 /** Shared file ingestion: turns dropped/picked files into notebook sources. */
 
+import { compressRecording } from "./audioEncode";
 import { MAX_SYNC_FILE_BYTES, putBlob } from "./blobs";
-import { addSource } from "./db";
+import { addSource, setSourceContent, setSourceText, sourceExists } from "./db";
 import { extractFileText } from "./extractors";
-import { describeImage, TRANSCRIPT_ONLY, transcribeAudio } from "./media";
+import { describeImage, transcribeAudio, transcribeSource } from "./media";
 import { indexInBackground } from "./rag";
 import { loadSettings } from "./settings";
 import { classifyFile, extractPdfText, readFileAsDataUrl } from "./source";
-import type { Source } from "./types";
+import { announceSourcesChanged, setSourceStatus, sourceStatus } from "./sourceStatus";
+import type { Settings, Source } from "./types";
 
 const MB = 1024 * 1024;
 const MAX_BINARY_BYTES = 8 * MB; // 8 MB for originals kept as-is (images, audio that couldn't be compressed)
@@ -43,6 +45,119 @@ function hoursMinutes(seconds: number): string {
 export interface IngestResult {
   added: Source[];
   errors: string[];
+  /**
+   * Recordings are prepared and transcribed in the background, one after
+   * another, so adding a semester of lectures doesn't hold the app. This
+   * settles when this batch's are done, with any warnings; callers that need
+   * the transcript right away (a file dropped into chat) wait for it.
+   */
+  pending: Promise<string[]>;
+}
+
+/* ---------------------------- recordings queue ---------------------------- */
+
+/**
+ * Content of a recording added but not yet stored: it's compressed and saved
+ * in the background. Should BrewLM quit before that, the source keeps this,
+ * and the Sources list asks for the file again.
+ */
+export const RECORDING_PENDING = "[recording being added]";
+
+/** Recordings waiting or under way, one at a time: transcription is the slow, metered step. */
+let recordingQueue: Promise<unknown> = Promise.resolve();
+/** Sources of recordings in the queue (a pending one not here was cut off by a quit). */
+const queuedRecordings = new Set<string>();
+
+export function recordingQueued(id: string): boolean {
+  return queuedRecordings.has(id);
+}
+
+function enqueue<T>(id: string, job: () => Promise<T>, fallback: T): Promise<T> {
+  queuedRecordings.add(id);
+  const run = recordingQueue.then(job).catch((e) => {
+    console.warn("ingest: recording job failed", e);
+    return fallback;
+  });
+  recordingQueue = run.finally(() => queuedRecordings.delete(id));
+  return run;
+}
+
+/**
+ * Store a just-added recording (compressed to speech audio when this device
+ * can), then transcribe it, then index it. Each step is visible in the
+ * Sources list; once the recording is stored, a failure can be retried there.
+ */
+async function prepareRecording(src: Source, file: File, settings: Settings): Promise<string[]> {
+  const warnings: string[] = [];
+  // Removed while it waited: nothing to do, and nothing to pay for.
+  if (!(await sourceExists(src.id))) return gone(src);
+  setSourceStatus(src.id, { kind: "working", label: "Preparing audio" });
+  const recording = await compressRecording(file).catch(() => null);
+  if (recording) {
+    src.content = await putBlob(recording.bytes, "m4a");
+    src.mime = "audio/mp4";
+  } else if (file.size <= MAX_BINARY_BYTES) {
+    src.content = await readFileAsDataUrl(file);
+  }
+  if (recording || file.size <= MAX_BINARY_BYTES) {
+    if (!(await sourceExists(src.id))) return gone(src);
+    await setSourceContent(src.id, src.content, src.mime);
+    announceSourcesChanged(src.notebook_id);
+    // Stored: from here a failure is retried from the kept recording.
+    if (await transcribeSource(src, settings)) indexInBackground([src]);
+    else {
+      const st = sourceStatus(src.id);
+      if (st?.kind === "failed") warnings.push(`${file.name}: added, but the AI can't read it yet — ${st.message}`);
+    }
+  } else {
+    // This device couldn't extract the audio and the file is too big to keep: one go, from the file itself.
+    const media = await transcribeAudio(file, file.name, settings, {
+      key: src.id,
+      onProgress: (label, progress) => setSourceStatus(src.id, { kind: "working", label, progress }),
+    });
+    src.content = `[audio attached but too large to embed: ${(file.size / MB).toFixed(1)} MB]`;
+    await setSourceContent(src.id, src.content);
+    if (media.text) {
+      await setSourceText(src.id, media.text);
+      src.text = media.text;
+      setSourceStatus(src.id, null);
+      indexInBackground([src]);
+    } else {
+      const why = media.warning ?? "couldn't transcribe it.";
+      setSourceStatus(src.id, { kind: "failed", message: why.charAt(0).toUpperCase() + why.slice(1) });
+      warnings.push(`${file.name}: added, but the AI can't read it — ${why}`);
+    }
+  }
+  // Over about 4½ hours the compressed recording passes Sync's file limit: it stays here (sync.ts skips it).
+  if (recording && recording.bytes.length > MAX_SYNC_FILE_BYTES) {
+    const note = `Its recording is ${hoursMinutes(recording.duration)} (${Math.round(recording.bytes.length / MB)} MB), over Sync's 100 MB limit, so it plays only on this device. The transcript syncs as usual.`;
+    warnings.push(`${file.name}: added. ${note}`);
+    if (src.text) setSourceStatus(src.id, { kind: "note", message: note });
+  }
+  announceSourcesChanged(src.notebook_id);
+  return warnings;
+}
+
+/** A source removed while its recording waited or was being prepared. */
+function gone(src: Source): string[] {
+  setSourceStatus(src.id, null);
+  return [];
+}
+
+/** The Sources list's Retry on a recording whose transcription failed: only the failed pieces are redone. */
+export function retryTranscription(src: Source): Promise<boolean> {
+  setSourceStatus(src.id, { kind: "working", label: "Waiting to transcribe" });
+  return enqueue(
+    src.id,
+    async () => {
+      if (!(await sourceExists(src.id))) return !gone(src);
+      const ok = await transcribeSource(src);
+      if (ok) indexInBackground([src]);
+      announceSourcesChanged(src.notebook_id);
+      return ok;
+    },
+    false
+  );
 }
 
 export async function ingestFiles(
@@ -52,6 +167,7 @@ export async function ingestFiles(
 ): Promise<IngestResult> {
   const added: Source[] = [];
   const errors: string[] = [];
+  const recordings: Promise<string[]>[] = [];
   const settings = await loadSettings();
   for (const file of Array.from(files)) {
     const type = classifyFile(file);
@@ -97,30 +213,14 @@ export async function ingestFiles(
             : await readFileAsDataUrl(file);
         added.push(await addSource(notebookId, type, file.name, content, file.type, media.text));
       } else {
-        // Audio / video: transcribed for the model. For playback the compressed
-        // soundtrack is kept (video dropped) — unless the user chose transcript
-        // only, in which case it's kept only until a transcript exists to retry from.
-        const media = await transcribeAudio(file, file.name, settings);
-        if (media.warning) errors.push(`${file.name}: added, but the AI can't read it yet — ${media.warning}`);
-        const keep = settings.keepRecordings || !media.text;
-        let content: string;
-        let mime: string | null = file.type;
-        if (keep && media.recording) {
-          content = await putBlob(media.recording.bytes, "m4a");
-          mime = "audio/mp4";
-          // Over about 4½ hours the compressed recording passes Sync's file limit: it stays here (sync.ts skips it).
-          if (media.recording.bytes.length > MAX_SYNC_FILE_BYTES)
-            errors.push(
-              `${file.name}: added. Its recording is ${hoursMinutes(media.recording.duration)} (${Math.round(media.recording.bytes.length / MB)} MB), over Sync's 100 MB limit, so it plays only on this device. The transcript syncs as usual.`
-            );
-        } else if (keep && file.size <= MAX_BINARY_BYTES) {
-          content = await readFileAsDataUrl(file);
-        } else if (keep) {
-          content = `[audio attached but too large to embed: ${(file.size / 1024 / 1024).toFixed(1)} MB]`;
-        } else {
-          content = TRANSCRIPT_ONLY;
-        }
-        added.push(await addSource(notebookId, type, file.name, content, mime, media.text));
+        // Audio / video: listed at once, then compressed (video dropped),
+        // stored and transcribed in the background, one recording at a time.
+        // Without a recording kept (transcript only), it's dropped once the
+        // transcript exists (media.ts transcribeSource).
+        const src = await addSource(notebookId, type, file.name, RECORDING_PENDING, file.type || null);
+        setSourceStatus(src.id, { kind: "working", label: "Waiting to transcribe" });
+        added.push(src);
+        recordings.push(enqueue(src.id, () => prepareRecording(src, file, settings), [`${file.name}: couldn't be added.`]));
       }
     } catch (e) {
       errors.push(`Failed to add ${file.name}: ${e instanceof Error ? e.message : String(e)}`);
@@ -128,8 +228,9 @@ export async function ingestFiles(
   }
   onBusy?.(null);
   // Chunk + embed new sources in the background, one at a time, so their
-  // content is searchable by the time the first question lands (failures are
-  // silent — the lazy ensureIndexed path retries before the next prompt).
-  indexInBackground(added);
-  return { added, errors };
+  // content is searchable by the time the first question lands (failures
+  // show in the Sources list, and the lazy ensureIndexed path retries before
+  // the next prompt). Recordings index once transcribed.
+  indexInBackground(added.filter((s) => s.type !== "audio"));
+  return { added, errors, pending: Promise.all(recordings).then((w) => w.flat()) };
 }

@@ -1,10 +1,12 @@
-import { Landmark, Link2, Trash2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, Landmark, Link2, Trash2 } from "lucide-react";
 import { useDeferredValue, useMemo, useState } from "react";
 import { isMediaValue, mediaSrc } from "../lib/blobs";
 import { MEDIA_NOT_SHARED } from "../lib/share";
 import { deleteSource, updateSource } from "../lib/db";
+import { RECORDING_PENDING, recordingQueued } from "../lib/ingest";
 import { fmtItemStorage, useItemStorage } from "../lib/storage";
 import type { Source } from "../lib/types";
+import { textSections } from "../lib/textSections";
 import { GhostButton, Modal, PrimaryButton } from "./ui";
 
 /** Words in `text`, counted without splitting it (a textbook is a million characters). */
@@ -22,6 +24,76 @@ function countWords(text: string): number {
     }
   }
   return words;
+}
+
+/**
+ * Text longer than this opens read-only, a section at a time: a whole
+ * textbook in one editable box freezes the window.
+ */
+const PAGED_VIEW_CHARS = 200_000;
+/** Read-only, one section at a time, with a box to jump to any section. */
+function PagedText({ text, tall = false }: { text: string; tall?: boolean }) {
+  const sections = useMemo(() => textSections(text), [text]);
+  const [at, setAt] = useState(0);
+  const [jump, setJump] = useState("");
+  const i = Math.min(at, sections.length - 1);
+  const cur = sections[i];
+  const go = (n: number) => setAt(Math.max(0, Math.min(sections.length - 1, n)));
+  const byPage = cur.label.startsWith("Page");
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-center gap-2 text-[11.5px] text-ink-3">
+        <button
+          onClick={() => go(i - 1)}
+          disabled={i === 0}
+          className="rounded p-0.5 hover:bg-hover hover:text-ink disabled:opacity-40"
+          aria-label="Previous"
+        >
+          <ChevronLeft size={14} />
+        </button>
+        <span>
+          {cur.label} · {i + 1} of {sections.length.toLocaleString()}
+        </span>
+        <button
+          onClick={() => go(i + 1)}
+          disabled={i === sections.length - 1}
+          className="rounded p-0.5 hover:bg-hover hover:text-ink disabled:opacity-40"
+          aria-label="Next"
+        >
+          <ChevronRight size={14} />
+        </button>
+        <form
+          className="ml-auto flex items-center gap-1.5"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const n = Number(jump);
+            if (!Number.isFinite(n) || n < 1) return;
+            // A page number finds that page; otherwise it's the section's position.
+            const hit = byPage ? sections.findIndex((x) => x.label === `Page ${n}`) : n - 1;
+            if (hit >= 0) go(hit);
+            setJump("");
+          }}
+        >
+          <input
+            value={jump}
+            onChange={(e) => setJump(e.target.value.replace(/\D/g, ""))}
+            placeholder={byPage ? "Page" : "Section"}
+            inputMode="numeric"
+            className="w-16 rounded-md border border-edge bg-panel px-2 py-0.5 text-[11.5px] outline-none focus:border-ink-3"
+            aria-label={byPage ? "Go to page" : "Go to section"}
+          />
+          <button type="submit" className="rounded-md px-1.5 py-0.5 font-medium text-ink-2 hover:bg-hover hover:text-ink">
+            Go
+          </button>
+        </form>
+      </div>
+      <div
+        className={`${tall ? "h-[340px]" : "max-h-56"} overflow-y-auto whitespace-pre-wrap rounded-lg border border-edge bg-canvas px-3 py-2 font-mono text-[12px] leading-relaxed text-ink-2`}
+      >
+        {text.slice(cur.start, cur.end)}
+      </div>
+    </div>
+  );
 }
 
 export default function SourceViewModal({
@@ -51,6 +123,8 @@ export default function SourceViewModal({
   const isAudio = source.type === "audio" && isMediaValue(source.content);
   const isMedia = source.type === "image" || source.type === "audio";
   const isTextLike = !isImage && !isAudio;
+  // Too long to edit here: shown read-only in sections (the title can still change).
+  const paged = isTextLike && !isMedia && source.content.length > PAGED_VIEW_CHARS;
   const dirty =
     title.trim() !== source.title || content !== source.content;
 
@@ -140,11 +214,19 @@ export default function SourceViewModal({
             <span className="text-[11px] font-medium uppercase tracking-wide text-ink-3">
               What the AI sees
             </span>
-            {source.text ? (
+            {source.text && source.text.length > PAGED_VIEW_CHARS ? (
+              <PagedText text={source.text} />
+            ) : source.text ? (
               <div className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-lg border border-edge bg-canvas px-3 py-2 text-[12px] leading-relaxed text-ink-2">
                 {source.text}
               </div>
-            ) : source.content === MEDIA_NOT_SHARED ? null : !isMediaValue(source.content) ? (
+            ) : source.content === MEDIA_NOT_SHARED ? null : source.content === RECORDING_PENDING ? (
+              <p className="rounded-lg border border-edge bg-canvas px-3 py-2 text-[12px] leading-relaxed text-ink-3">
+                {recordingQueued(source.id)
+                  ? "Nothing yet — it's being transcribed in the background. The Sources list shows how far along it is."
+                  : "Nothing — BrewLM closed before this recording was saved. Delete it and add the file again."}
+              </p>
+            ) : !isMediaValue(source.content) ? (
               <p className="rounded-lg border border-edge bg-canvas px-3 py-2 text-[12px] leading-relaxed text-ink-3">
                 Nothing — this file was too large to {source.type === "image" ? "analyze" : "transcribe"}. Split or
                 compress it and add it again.
@@ -159,7 +241,14 @@ export default function SourceViewModal({
           </div>
         )}
 
-        {isTextLike && !isMedia && (
+        {paged && (
+          <>
+            <PagedText text={source.content} tall />
+            <p className="text-[11px] text-ink-3">Too long to edit here, so it opens read-only. You can still rename it.</p>
+          </>
+        )}
+
+        {isTextLike && !isMedia && !paged && (
           <textarea
             value={content}
             onChange={(e) => setContent(e.target.value)}

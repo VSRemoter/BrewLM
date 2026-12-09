@@ -19,7 +19,8 @@ const BROWSER_UA =
 const ANDROID_CLIENT = { clientName: "ANDROID", clientVersion: "20.10.38", hl: "en" };
 /** YouTube's public web Innertube key — used when the page doesn't expose one. */
 const FALLBACK_INNERTUBE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
-const MAX_CHARS = 200_000;
+/** Longest transcript kept: the same as any source (extractors.ts MAX_SOURCE_CHARS), so a 10-hour review stays whole. */
+const MAX_CHARS = 5_000_000;
 /** Start a new timestamped paragraph at least this often (seconds). */
 const PARAGRAPH_SECONDS = 30;
 

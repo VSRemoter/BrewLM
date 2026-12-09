@@ -762,10 +762,14 @@ export async function updateSource(
   await d.execute("DELETE FROM source_chunks WHERE source_id = $1", [id]);
 }
 
-/** Replace a media source's file (e.g. drop it for a placeholder); its text and chunks stay. */
-export async function setSourceContent(id: string, content: string): Promise<void> {
+/** Replace a media source's file (e.g. drop it for a placeholder), and its type when given; its text and chunks stay. */
+export async function setSourceContent(id: string, content: string, mime?: string | null): Promise<void> {
   const d = await getDb();
-  await d.execute("UPDATE sources SET content = $1 WHERE id = $2", [await storeMedia(content), id]);
+  if (mime === undefined) {
+    await d.execute("UPDATE sources SET content = $1 WHERE id = $2", [await storeMedia(content), id]);
+  } else {
+    await d.execute("UPDATE sources SET content = $1, mime = $2 WHERE id = $3", [await storeMedia(content), mime, id]);
+  }
 }
 
 /** Store the model-readable text of a media source (and drop stale chunks). */
@@ -807,6 +811,12 @@ export async function repairBinarySources(): Promise<number> {
 export async function setSourcePinned(id: string, pinned: boolean): Promise<void> {
   const d = await getDb();
   await d.execute("UPDATE sources SET pinned = $1 WHERE id = $2", [pinned ? 1 : 0, id]);
+}
+
+/** Whether a source is still there (a background job checks before its next costly step). */
+export async function sourceExists(id: string): Promise<boolean> {
+  const d = await getDb();
+  return (await d.select<unknown[]>("SELECT 1 FROM sources WHERE id = $1", [id])).length > 0;
 }
 
 export async function deleteSource(id: string): Promise<void> {

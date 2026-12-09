@@ -433,7 +433,10 @@ async function runNotebookEdit(p: EditJob): Promise<string> {
       return JSON.stringify({ ok: true, title: CONSTITUTION_TITLE });
     }
     case "ingest": {
-      const { added, errors } = await ingestFiles(p.notebook_id, [await sentFile(p)]);
+      const result = await ingestFiles(p.notebook_id, [await sentFile(p)]);
+      // The phone hears back once a recording is transcribed, as before.
+      const added = result.added;
+      const errors = [...result.errors, ...(await result.pending)];
       await touchNotebook(p.notebook_id);
       announce(["sources", "notebooks"], p.notebook_id);
       if (added.length === 0) throw new Error(errors[0] || "Couldn't read that file.");

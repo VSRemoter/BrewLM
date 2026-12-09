@@ -30,6 +30,7 @@ import {
 } from "../lib/db";
 import { cloneNotebook } from "../lib/share";
 import { ingestFiles } from "../lib/ingest";
+import { onSourcesChanged } from "../lib/sourceStatus";
 import { fetchLinkContent } from "../lib/source";
 import type { Artifact, ArtifactKind, Chat, Notebook, Provider, Settings, Source, SourceType } from "../lib/types";
 import { MiniPlayerDock } from "./AudioPlayer";
@@ -305,12 +306,19 @@ export default function NotebookView({
     [refreshSources, refreshArtifacts, refreshChats, prunePanes]
   );
 
+  // Recordings stored or transcribed in the background (ingest.ts).
+  useEffect(() => onSourcesChanged((id) => id === notebook.id && void refreshSources()), [notebook.id, refreshSources]);
+
   /** Files dropped/picked in chat become notebook sources (+ auto-@mention). */
   const handleChatFiles = useCallback(
     async (files: FileList | File[]) => {
       const result = await ingestFiles(notebook.id, files);
       refreshSources();
-      return result;
+      // A recording dropped into chat is about to be asked about: wait for its
+      // transcript (the Sources list shows the progress meanwhile).
+      const later = await result.pending;
+      if (later.length) refreshSources();
+      return { ...result, errors: [...result.errors, ...later] };
     },
     [notebook.id, refreshSources]
   );
@@ -596,6 +604,7 @@ export default function NotebookView({
       onChanged={refreshSources}
       showDetails={settings.showDetails}
       readOnly={readOnly}
+      onOpenSettings={onOpenSettings}
     />
   );
   // Studio never sees the constitution — it governs chat only; Studio tools

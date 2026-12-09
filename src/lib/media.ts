@@ -20,7 +20,7 @@ import { setSourceContent, setSourceText, sourceText, updateSource } from "./db"
 import type { StreamUsage } from "./llm";
 import { openRouterPrefs, routingError } from "./routing";
 import { aiConfigNow, brewlmSession, openRouterApi, planHasAi, speaksOpenRouter } from "./brewlmAi";
-import { cloudJobsWhileLocal, featureProviders, type MediaFeature, staysLocal } from "./featureRoute";
+import { cloudJobsWhileLocal, featureProviders, type MediaFeature, runsOn, staysLocal } from "./featureRoute";
 import { encodeWav } from "./audioClips";
 import { builtinModelReady, refreshWhisperStatus, transcribeBuiltin } from "./builtinWhisper";
 import { localHeaders, normalizeBaseUrl } from "./local";
@@ -28,6 +28,8 @@ import { loadOpenRouterCatalog } from "./modelLimits";
 import { loadSettings } from "./settings";
 import type { Provider, Settings, Source } from "./types";
 import { recordUsage } from "./usage";
+import { isRetryable, withRetry } from "./retry";
+import { setSourceStatus, sourceStatus } from "./sourceStatus";
 import { fetchYouTubeTranscript, isYouTubeUrl, YOUTUBE_PENDING } from "./youtube";
 
 const VISION_MODELS: Record<Provider, string> = {
@@ -72,7 +74,14 @@ export const AUTO_TRANSCRIBE_MODEL: Partial<Record<Provider, string>> = {
 const MAX_TRANSCRIBE_BYTES = 25 * 1024 * 1024;
 /** Long recordings are transcribed in pieces this long (~7 MB each once compressed). */
 const CHUNK_SECONDS = 20 * 60;
-const MAX_TEXT_CHARS = 200_000;
+/**
+ * Longest description or transcript kept: the same as any other source
+ * (extractors.ts MAX_SOURCE_CHARS), about 90 hours of speech, so a full-day
+ * review course is kept whole rather than cut after its first few hours.
+ */
+const MAX_TEXT_CHARS = 5_000_000;
+/** Pieces of one recording sent to a cloud service at once (the built-in model takes one at a time). */
+const CLOUD_PIECES_AT_ONCE = 3;
 
 const IMAGE_PROMPT = `You are preparing an image so a study assistant that cannot see it can answer any question about it.
 1. "Text in image": transcribe ALL visible text verbatim (printed, handwritten, labels, captions, code), preserving structure — headings, lists, and tables as markdown. Write "none" if there is no text.
@@ -112,12 +121,29 @@ function keyFor(s: Settings, p: Provider): string {
 
 const hasKeyIn = (s: Settings) => (p: Provider) => p !== "local" && !!keyFor(s, p);
 
+/**
+ * Automatic transcription with a cloud chat model, on the desktop, once the
+ * built-in speech model is downloaded: that model goes first. It's free
+ * (a semester of lectures doesn't use up BrewLM AI or a key's credit) and the
+ * recording never leaves this computer; the cloud is the backup.
+ */
+export function prefersBuiltinTranscription(s: Settings): boolean {
+  return (
+    platform.kind === "desktop" &&
+    runsOn(s, "transcribe") === "auto" &&
+    !staysLocal(s, "transcribe") &&
+    s.localSttEngine === "builtin" &&
+    builtinModelReady(s.builtinWhisperModel) === true
+  );
+}
+
 /** Providers to try for a job, in order, per its "Runs on" choice ([] = nothing set up). */
 export function mediaProviders(s: Settings, f: MediaFeature): Provider[] {
   const out = featureProviders(s, f, hasKeyIn(s));
   // Built-in transcription waits until its model is downloaded (unknown until the first check: try it).
   if (f === "transcribe" && out[0] === "local" && s.localSttEngine === "builtin" && builtinModelReady(s.builtinWhisperModel) === false)
     return [];
+  if (f === "transcribe" && prefersBuiltinTranscription(s)) return ["local", ...out.filter((p) => p !== "local")];
   return out;
 }
 
@@ -569,6 +595,29 @@ function clock(seconds: number): string {
 }
 
 /**
+ * Pieces of recordings already transcribed by an attempt that failed on
+ * another piece, by recording and piece: the retry sends only what's
+ * missing. Bounded; transcripts are small next to the audio.
+ */
+const finishedPieces = new Map<string, string>();
+const FINISHED_PIECES_KEPT = 600;
+
+function keepPiece(key: string, text: string) {
+  finishedPieces.set(key, text);
+  for (const old of finishedPieces.keys()) {
+    if (finishedPieces.size <= FINISHED_PIECES_KEPT) break;
+    finishedPieces.delete(old);
+  }
+}
+
+export interface TranscribeOptions {
+  /** Names the recording across attempts (its source id), so finished pieces are kept for a retry. */
+  key?: string;
+  /** What's happening, for the Sources list: a label and the share done (0–1) when known. */
+  onProgress?: (label: string, progress?: number) => void;
+}
+
+/**
  * Audio/video (File or data URL) → transcript. Never throws.
  *
  * The soundtrack is first compressed to mono speech audio (audioEncode.ts),
@@ -576,23 +625,28 @@ function clock(seconds: number): string {
  * ~18 MB; that copy is returned as `recording` for the caller to keep. Long
  * recordings are transcribed in CHUNK_SECONDS pieces, which keeps each upload
  * small, within gpt-4o-mini-transcribe's duration cap, and within the
- * OpenRouter model's output limit.
+ * OpenRouter model's output limit. Cloud pieces go a few at a time; each is
+ * retried through rate limits and dropped connections, and pieces finished
+ * before a failure are kept for the next attempt.
  */
 export async function transcribeAudio(
   src: Blob | string,
   filename: string,
-  settings?: Settings
+  settings?: Settings,
+  opts: TranscribeOptions = {}
 ): Promise<MediaResult & { recording?: Recording }> {
   const s = settings ?? (await loadSettings());
   const blob = typeof src === "string" ? await (await fetch(src)).blob() : src;
+  opts.onProgress?.("Preparing audio");
   const recording = (await compressRecording(blob).catch(() => null)) ?? undefined;
   const base = filename.replace(/\.[a-z0-9]+$/i, "") || "recording";
   if (!recording && blob.size > MAX_TRANSCRIBE_BYTES)
     return {
       text: "",
-      warning: `too large to transcribe (${(blob.size / 1024 / 1024).toFixed(1)} MB; the limit is 25 MB) and its audio couldn't be extracted on this device — split or compress it, then re-add.`,
+      warning: `too large to transcribe (${(blob.size / 1024 / 1024).toFixed(1)} MB; the limit is 25 MB) and its audio couldn't be extracted on this device — convert it to MP3 or M4A, then re-add.`,
     };
-  if (s.localSttEngine === "builtin" && staysLocal(s, "transcribe")) await refreshWhisperStatus();
+  // Whether the built-in model is on disk decides where this runs (and whether it can).
+  if (s.localSttEngine === "builtin" && platform.kind === "desktop") await refreshWhisperStatus();
   const providers = transcribeProviders(s);
   if (providers.length === 0)
     return {
@@ -604,7 +658,7 @@ export async function transcribeAudio(
           : "set up a transcription server in Settings → Local Models so it can be transcribed on this computer — it will be transcribed automatically before your next question. Nothing is sent to the cloud while you use a local model."
         : s.transcribeRunsOn !== "auto"
           ? "the provider chosen for transcription in Settings → Local Models has no key yet. Add one, or switch transcription back to Automatic."
-          : "transcribing audio needs an OpenAI or OpenRouter key (Anthropic models can't hear audio). Add one in Settings and it will be transcribed automatically before your next question.",
+          : "transcribing audio needs an OpenAI or OpenRouter key (Anthropic models can't hear audio), or the built-in speech model in Settings → Local Models. Add one and it will be transcribed automatically before your next question.",
     };
   let pieces: Blob[];
   let ext: string;
@@ -622,25 +676,64 @@ export async function transcribeAudio(
     ext = extOf(filename, blob.type);
     name = filename.includes(".") ? filename : `${filename}.${ext}`;
   }
-  const parts: string[] = [];
-  for (let i = 0; i < pieces.length; i++) {
+  const n = pieces.length;
+  const pieceKey = (i: number) => `${opts.key ?? `${filename}:${recording?.bytes.length ?? blob.size}`}#${n}#${i}`;
+  const progress = (done: number) =>
+    opts.onProgress?.(n > 1 ? `Transcribing · part ${Math.min(done + 1, n)} of ${n}` : "Transcribing", n > 1 ? done / n : undefined);
+
+  /** One piece's transcript ("" = no speech), or the reason it couldn't be read. */
+  const transcribePiece = async (i: number): Promise<{ text: string } | { error: string }> => {
+    const kept = finishedPieces.get(pieceKey(i));
+    if (kept !== undefined) return { text: kept };
     let lastErr = "";
-    let text = "";
     for (const p of providers) {
       try {
-        text = (await transcribeOnce(s, p, pieces[i], name, ext)).trim();
-        if (text) break;
+        // The built-in model fails the same way twice; a cloud service often doesn't.
+        const text = (
+          await withRetry(() => transcribeOnce(s, p, pieces[i], name, ext), { retryable: (e) => p !== "local" && isRetryable(e) })
+        ).trim();
+        if (text) {
+          keepPiece(pieceKey(i), text);
+          return { text };
+        }
         lastErr = "no speech detected";
       } catch (e) {
         lastErr = e instanceof Error ? e.message : String(e);
       }
     }
-    // A partial transcript would read as the whole recording; fail it and retry later instead.
-    if (!text && pieces.length > 1 && lastErr !== "no speech detected")
-      return { text: "", recording, warning: `couldn't transcribe part ${i + 1} of ${pieces.length} (${lastErr}).` };
-    if (!text && pieces.length === 1) return { text: "", recording, warning: `couldn't transcribe it (${lastErr}).` };
-    if (text) parts.push(pieces.length > 1 ? `[${clock(i * CHUNK_SECONDS)}]\n${text}` : text);
+    return lastErr === "no speech detected" ? { text: "" } : { error: lastErr };
+  };
+
+  const results = new Array<{ text: string } | { error: string }>(n);
+  let next = 0;
+  let done = 0;
+  progress(0);
+  const lanes = providers[0] === "local" ? 1 : Math.min(CLOUD_PIECES_AT_ONCE, n);
+  await Promise.all(
+    Array.from({ length: lanes }, async () => {
+      while (next < n) {
+        const i = next++;
+        results[i] = await transcribePiece(i);
+        progress(++done);
+      }
+    })
+  );
+  // A partial transcript would read as the whole recording; fail it and retry later instead (finished pieces are kept).
+  const failed = results.findIndex((r) => "error" in r);
+  if (failed >= 0) {
+    const why = (results[failed] as { error: string }).error;
+    const parts = results.filter((r) => "error" in r).length;
+    return {
+      text: "",
+      recording,
+      warning:
+        n > 1
+          ? `couldn't transcribe ${parts === 1 ? `part ${failed + 1}` : `${parts} parts`} of ${n} (${why}). The other parts are kept, so a retry only redoes ${parts === 1 ? "that one" : "those"}.`
+          : `couldn't transcribe it (${why}).`,
+    };
   }
+  for (let i = 0; i < n; i++) finishedPieces.delete(pieceKey(i));
+  const parts = results.map((r, i) => ((r as { text: string }).text ? (n > 1 ? `[${clock(i * CHUNK_SECONDS)}]\n${(r as { text: string }).text}` : (r as { text: string }).text) : "")).filter(Boolean);
   const text = cap(parts.join("\n\n"));
   return text ? { text: `[Transcript]\n\n${text}`, recording } : { text: "", recording, warning: "couldn't transcribe it (no speech detected)." };
 }
@@ -660,6 +753,8 @@ export async function ensureMediaText(sources: Source[], settings?: Settings): P
   const pending = sources.filter(
     (s) =>
       !attempted.has(s.id) &&
+      // Being added or transcribed in the background right now: that run finishes it.
+      sourceStatus(s.id)?.kind !== "working" &&
       (((s.type === "image" || s.type === "audio") &&
         !sourceText(s) &&
         isMediaValue(s.content)) ||
@@ -681,21 +776,58 @@ export async function ensureMediaText(sources: Source[], settings?: Settings): P
         src.content = text;
         continue;
       }
+      if (src.type === "audio") {
+        await transcribeSource(src, st);
+        continue;
+      }
       const media = isBlobRef(src.content) ? await mediaBlob(src.content) : src.content;
-      const r =
-        src.type === "image"
-          ? await describeImage(media, st)
-          : await transcribeAudio(media, src.title, st);
+      const r = await describeImage(media, st);
       if (!r.text) continue;
       await setSourceText(src.id, r.text);
       src.text = r.text;
-      // Kept only so this could be retried; the user asked for transcripts alone.
-      if (src.type === "audio" && !st.keepRecordings) {
-        await setSourceContent(src.id, TRANSCRIPT_ONLY);
-        src.content = TRANSCRIPT_ONLY;
-      }
     } catch (e) {
       console.warn("media: couldn't extract", src.title, e);
     }
+  }
+}
+
+/** "Couldn't…" from "couldn't…" (warnings are written to follow "added, but…"). */
+const sentence = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
+
+/**
+ * Transcribe an audio source whose recording is stored, and save the
+ * transcript (dropping the recording when the user keeps transcripts only).
+ * The Sources list sees each step and, on failure, why — with a Retry that
+ * redoes only the pieces that failed. Mutates `src` so a caller's prompt sees
+ * the text. Returns whether a transcript was saved. Never throws.
+ */
+export async function transcribeSource(src: Source, settings?: Settings): Promise<boolean> {
+  const st = settings ?? (await loadSettings());
+  const working = (label: string, progress?: number) => setSourceStatus(src.id, { kind: "working", label, progress });
+  working("Preparing audio");
+  try {
+    const media = isBlobRef(src.content) ? await mediaBlob(src.content) : src.content;
+    const r = await transcribeAudio(media, src.title, st, { key: src.id, onProgress: working });
+    if (!r.text) {
+      setSourceStatus(src.id, { kind: "failed", message: sentence(r.warning ?? "couldn't transcribe it."), retry: "transcribe" });
+      return false;
+    }
+    await setSourceText(src.id, r.text);
+    src.text = r.text;
+    // Kept only so this could be retried; the user asked for transcripts alone.
+    if (!st.keepRecordings) {
+      await setSourceContent(src.id, TRANSCRIPT_ONLY);
+      src.content = TRANSCRIPT_ONLY;
+    }
+    setSourceStatus(src.id, null);
+    return true;
+  } catch (e) {
+    console.warn("media: couldn't transcribe", src.title, e);
+    setSourceStatus(src.id, {
+      kind: "failed",
+      message: `Couldn't transcribe it (${e instanceof Error ? e.message : String(e)}).`,
+      retry: "transcribe",
+    });
+    return false;
   }
 }

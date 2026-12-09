@@ -308,7 +308,9 @@ export function decodeHtml(bytes: Uint8Array, contentType: string): string {
 }
 
 export function sourcePreview(content: string, max = 90): string {
-  const t = content.replace(/\s+/g, " ").trim();
+  // Only the opening is shown, so only the opening is cleaned up: the Sources
+  // list renders often, and a textbook is millions of characters.
+  const t = content.slice(0, max * 8).replace(/\s+/g, " ").trim();
   return t.length > max ? t.slice(0, max) + "…" : t;
 }
 

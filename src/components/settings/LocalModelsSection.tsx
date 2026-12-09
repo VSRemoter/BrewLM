@@ -308,7 +308,11 @@ function RouteStatus({ feature, settings }: { feature: MediaFeature; settings: S
       feature === "vision"
         ? `Runs on this computer with ${settings.localVisionModel}.`
         : builtin
-          ? `Runs on this computer with the built-in ${BUILTIN_MODEL_INFO[settings.builtinWhisperModel].label.toLowerCase()} model.`
+          ? `Runs on this computer with the built-in ${BUILTIN_MODEL_INFO[settings.builtinWhisperModel].label.toLowerCase()} model${
+              providers.length > 1
+                ? `, free, with ${providers.slice(1).map((p) => PROVIDER_LABELS[p]).join(" and ")} as backup`
+                : ""
+            }.`
           : `Runs on this computer with ${settings.localSttModel || LOCAL_STT_DEFAULT_MODEL}.`;
   } else if (providers.length) {
     text =

@@ -38,3 +38,6 @@ web/.wrangler/
 
 # whisper.cpp source downloaded by scripts/build-whisper.sh
 src-tauri/whisper-src/
+
+# Heavy-user test notebooks written by `npm run test-notebooks`
+test-notebooks/
