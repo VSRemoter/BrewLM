@@ -6,7 +6,7 @@
  * Deep Research needs no customize modal: opening it already asks for input.
  */
 
-import { Check, Clock, Gauge, Layers, LayoutList, Mic, PenLine, Shapes } from "lucide-react";
+import { BookOpen, Check, Clock, Gauge, Hash, Layers, LayoutList, Mic, PenLine, Shapes } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import {
   AMOUNT_LABELS,
@@ -18,7 +18,10 @@ import {
   AUDIO_MODE_LABELS,
   DIFFICULTY_LABELS,
   FLASHCARD_COUNTS,
+  MAX_FLASHCARDS,
+  MAX_QUIZ_QUESTIONS,
   QUIZ_COUNTS,
+  clampCount,
   REPORT_TYPE_LABELS,
   type Amount,
   type AudioFormat,
@@ -35,6 +38,7 @@ import {
 import type { InteractiveOptions } from "../lib/interactive";
 import { DOC_FORMAT_INFO, DOC_FORMATS, DOC_PROMPT_MAX, type DocFormat } from "../lib/document";
 import { documentTitle } from "../lib/studioCommands";
+import { parseRange } from "../lib/sourceRange";
 import type { Source } from "../lib/types";
 import { DOC_COLOR, DOC_ICON } from "./docIcons";
 import { SOURCE_TYPE_ICON } from "./sourceIcons";
@@ -155,6 +159,8 @@ function CustomizeFrame({
   children,
   namePlaceholder,
   allowNoSources = false,
+  range,
+  onRangeChange,
 }: {
   title: string;
   /** Saved-artifact name (prefilled with the tool default). */
@@ -175,8 +181,12 @@ function CustomizeFrame({
   rows?: ReactNode;
   /** Long-form fields (descriptions, instructions), full width. */
   children?: ReactNode;
+  /** Pages, slides or times of each chosen source (sourceRange.ts); shown when given. */
+  range?: string;
+  onRangeChange?: (v: string) => void;
 }) {
   const none = selected.length === 0;
+  const badRange = !!range?.trim() && !parseRange(range);
   return (
     <Modal
       title={title}
@@ -192,7 +202,7 @@ function CustomizeFrame({
               : `From ${selected.length} ${selected.length === 1 ? "source" : "sources"}`}
           </span>
           <GhostButton onClick={onClose}>Cancel</GhostButton>
-          <PrimaryButton onClick={onGenerate} disabled={disabled || (none && !allowNoSources)}>
+          <PrimaryButton onClick={onGenerate} disabled={disabled || badRange || (none && !allowNoSources)}>
             {generateLabel}
           </PrimaryButton>
         </>
@@ -211,6 +221,29 @@ function CustomizeFrame({
             />
           </PropertyRow>
           {rows}
+          {onRangeChange && (
+            <PropertyRow
+              label="Pages or times"
+              icon={<BookOpen {...ICON} />}
+              hint={
+                badRange ? (
+                  <span className="text-warn">Try 400-460, slides 5-12, or 0:30-1:15 (hours:minutes).</span>
+                ) : range?.trim() ? (
+                  `Only ${parseRange(range)!.label} of each chosen source.`
+                ) : (
+                  "Optional: e.g. 400-460, slides 5-12, or 0:30-1:15 of a recording."
+                )
+              }
+            >
+              <input
+                value={range ?? ""}
+                onChange={(e) => onRangeChange(e.target.value)}
+                placeholder="All"
+                aria-label="Pages or times"
+                className={`${inputClass} h-8 py-0`}
+              />
+            </PropertyRow>
+          )}
         </div>
         {children}
         <Divider />
@@ -244,6 +277,45 @@ function DescriptionField({
   );
 }
 
+/** An exact number of cards or questions, overriding the preset; written in batches past BATCH_SIZE. */
+function CountRow({
+  value,
+  onChange,
+  max,
+  noun,
+  preset,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  max: number;
+  noun: string;
+  preset: number;
+}) {
+  const n = clampCount(value, max);
+  return (
+    <PropertyRow
+      label="Exact number"
+      icon={<Hash {...ICON} />}
+      hint={
+        n
+          ? n > 25
+            ? `${n} ${noun}, written in batches across all of the material, each checked against the sources.`
+            : `${n} ${noun}, checked against the sources.`
+          : `Optional: up to ${max}. Leave empty for ${preset}.`
+      }
+    >
+      <input
+        value={value}
+        onChange={(e) => onChange(e.target.value.replace(/\D/g, "").slice(0, 3))}
+        inputMode="numeric"
+        placeholder={String(preset)}
+        aria-label="Exact number"
+        className={`${inputClass} h-8 w-24 py-0`}
+      />
+    </PropertyRow>
+  );
+}
+
 function useSourceSelection(sources: Source[]) {
   return useState<string[]>(() => sources.map((s) => s.id));
 }
@@ -267,6 +339,8 @@ export function FlashcardsModal({
   const [sourceIds, setSourceIds] = useSourceSelection(sources);
   const [description, setDescription] = useState("");
   const [name, setName] = useState("Flashcards");
+  const [count, setCount] = useState("");
+  const [range, setRange] = useState("");
 
   return (
     <CustomizeFrame
@@ -278,18 +352,32 @@ export function FlashcardsModal({
       onSourcesChange={setSourceIds}
       onClose={onClose}
       onGenerate={() =>
-        onGenerate({ amount, difficulty, sourceIds, description: description.trim(), title: name.trim() || "Flashcards" })
+        onGenerate({
+          amount,
+          count: clampCount(count, MAX_FLASHCARDS) ?? undefined,
+          difficulty,
+          sourceIds,
+          range: range.trim() || undefined,
+          description: description.trim(),
+          title: name.trim() || "Flashcards",
+        })
       }
       generateLabel="Generate"
+      range={range}
+      onRangeChange={setRange}
       rows={
         <>
-          <PropertyRow label="Cards" icon={<Layers {...ICON} />} hint={`About ${FLASHCARD_COUNTS[amount]} cards`}>
+          <PropertyRow label="Cards" icon={<Layers {...ICON} />} hint={count ? undefined : `About ${FLASHCARD_COUNTS[amount]} cards`}>
             <Segmented
               options={AMOUNTS.map((id) => ({ id, label: AMOUNT_LABELS[id] }))}
               value={amount}
-              onChange={setAmount}
+              onChange={(a) => {
+                setAmount(a);
+                setCount("");
+              }}
             />
           </PropertyRow>
+          <CountRow value={count} onChange={setCount} max={MAX_FLASHCARDS} noun="cards" preset={FLASHCARD_COUNTS[amount]} />
           <PropertyRow label="Difficulty" icon={<Gauge {...ICON} />}>
             <Segmented
               options={DIFFICULTIES.map((id) => ({ id, label: DIFFICULTY_LABELS[id] }))}
@@ -328,6 +416,8 @@ export function QuizModal({
   const [sourceIds, setSourceIds] = useSourceSelection(sources);
   const [description, setDescription] = useState("");
   const [name, setName] = useState("Quiz");
+  const [count, setCount] = useState("");
+  const [range, setRange] = useState("");
 
   return (
     <CustomizeFrame
@@ -339,18 +429,32 @@ export function QuizModal({
       onSourcesChange={setSourceIds}
       onClose={onClose}
       onGenerate={() =>
-        onGenerate({ amount, difficulty, sourceIds, description: description.trim(), title: name.trim() || "Quiz" })
+        onGenerate({
+          amount,
+          count: clampCount(count, MAX_QUIZ_QUESTIONS) ?? undefined,
+          difficulty,
+          sourceIds,
+          range: range.trim() || undefined,
+          description: description.trim(),
+          title: name.trim() || "Quiz",
+        })
       }
       generateLabel="Generate"
+      range={range}
+      onRangeChange={setRange}
       rows={
         <>
-          <PropertyRow label="Questions" icon={<Layers {...ICON} />} hint={`About ${QUIZ_COUNTS[amount]} questions`}>
+          <PropertyRow label="Questions" icon={<Layers {...ICON} />} hint={count ? undefined : `About ${QUIZ_COUNTS[amount]} questions`}>
             <Segmented
               options={AMOUNTS.map((id) => ({ id, label: AMOUNT_LABELS[id] }))}
               value={amount}
-              onChange={setAmount}
+              onChange={(a) => {
+                setAmount(a);
+                setCount("");
+              }}
             />
           </PropertyRow>
+          <CountRow value={count} onChange={setCount} max={MAX_QUIZ_QUESTIONS} noun="questions" preset={QUIZ_COUNTS[amount]} />
           <PropertyRow label="Difficulty" icon={<Gauge {...ICON} />}>
             <Segmented
               options={DIFFICULTIES.map((id) => ({ id, label: DIFFICULTY_LABELS[id] }))}
@@ -384,6 +488,7 @@ export function MindmapModal({
   const [sourceIds, setSourceIds] = useSourceSelection(sources);
   const [description, setDescription] = useState("");
   const [name, setName] = useState("Mind map");
+  const [range, setRange] = useState("");
 
   return (
     <CustomizeFrame
@@ -394,8 +499,12 @@ export function MindmapModal({
       selected={sourceIds}
       onSourcesChange={setSourceIds}
       onClose={onClose}
-      onGenerate={() => onGenerate({ sourceIds, description: description.trim(), title: name.trim() || "Mind map" })}
+      onGenerate={() =>
+        onGenerate({ sourceIds, range: range.trim() || undefined, description: description.trim(), title: name.trim() || "Mind map" })
+      }
       generateLabel="Generate"
+      range={range}
+      onRangeChange={setRange}
     >
       <DescriptionField
         value={description}
@@ -426,6 +535,7 @@ export function AudioModal({
   const [sourceIds, setSourceIds] = useSourceSelection(sources);
   const [description, setDescription] = useState("");
   const [name, setName] = useState("Audio overview");
+  const [range, setRange] = useState("");
 
   return (
     <CustomizeFrame
@@ -436,8 +546,20 @@ export function AudioModal({
       selected={sourceIds}
       onSourcesChange={setSourceIds}
       onClose={onClose}
-      onGenerate={() => onGenerate({ format, length, mode, sourceIds, description: description.trim(), title: name.trim() || "Audio overview" })}
+      onGenerate={() =>
+        onGenerate({
+          format,
+          length,
+          mode,
+          sourceIds,
+          range: range.trim() || undefined,
+          description: description.trim(),
+          title: name.trim() || "Audio overview",
+        })
+      }
       generateLabel="Generate"
+      range={range}
+      onRangeChange={setRange}
       rows={
         <>
           <PropertyRow label="Hosts" icon={<Mic {...ICON} />} hint={AUDIO_MODE_DESCS[mode]}>
@@ -491,6 +613,7 @@ export function ReportModal({
   const [sourceIds, setSourceIds] = useSourceSelection(sources);
   const [customPrompt, setCustomPrompt] = useState("");
   const [name, setName] = useState(REPORT_TYPE_LABELS[defaults?.type ?? "study-guide"]);
+  const [range, setRange] = useState("");
 
   /** Switch report type; the saved name follows unless the user renamed it. */
   const changeType = (t: ReportType) => {
@@ -508,9 +631,17 @@ export function ReportModal({
       onSourcesChange={setSourceIds}
       onClose={onClose}
       onGenerate={() =>
-        onGenerate({ type, customPrompt: customPrompt.trim(), sourceIds, title: name.trim() || REPORT_TYPE_LABELS[type] })
+        onGenerate({
+          type,
+          customPrompt: customPrompt.trim(),
+          sourceIds,
+          range: range.trim() || undefined,
+          title: name.trim() || REPORT_TYPE_LABELS[type],
+        })
       }
       generateLabel="Generate"
+      range={range}
+      onRangeChange={setRange}
       disabled={type === "custom" && !customPrompt.trim()}
       rows={
         <PropertyRow label="Type" icon={<LayoutList {...ICON} />}>

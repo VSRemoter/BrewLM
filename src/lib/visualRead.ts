@@ -5,7 +5,7 @@
  * - scanned PDF pages (no text layer): their text, transcribed;
  * - figure pages of a PDF (slide decks, or every PDF if the user chose so):
  *   the diagrams, charts and pictures, described;
- * - pictures placed on PowerPoint slides: described.
+ * - pictures placed on PowerPoint slides and in Word documents: described.
  *
  * What it reads goes into the source's text right after the page or slide it
  * came from ("[Page 12]…(Scanned page, read by AI)…"), and the source is
@@ -24,7 +24,9 @@ import type { Settings, Source } from "./types";
 
 export type VisualTask =
   | { kind: "scan" | "figure"; page: number }
-  | { kind: "image"; slide: number; bytes: Uint8Array; mime: string };
+  | { kind: "image"; slide: number; bytes: Uint8Array; mime: string }
+  /** A picture in a Word document, at its "[Picture N]" marker (extractors.ts). */
+  | { kind: "docImage"; n: number; bytes: Uint8Array; mime: string };
 
 /** More pages than this aren't read until the user asks (Sources list button), with an estimate. */
 export const AUTO_VISUAL_LIMIT = 150;
@@ -39,12 +41,12 @@ const SCAN_PROMPT = `This is a scanned page from a document a student is studyin
 
 const FIGURE_PROMPT = `This is a page from a document a student is studying. Its text has already been extracted, so don't repeat ordinary body text. Describe only what text alone can't convey: each figure, diagram, chart, graph, table drawn as an image, chemical structure, anatomical or medical image, or photo — with every label, axis, unit, value, arrow and what it shows. Write equations as LaTeX. If the page has none of these, reply exactly NONE.`;
 
-const SLIDE_IMAGE_PROMPT = `This picture is on a lecture slide a student is studying. Describe it for someone who can't see it: transcribe any text and labels verbatim; for a diagram, every element, arrow and label; for a chart, its type, axes, units, values and trend; for a medical, scientific or other technical image, what it shows and its notable findings. If it's only decorative (a logo, a stock photo, a background, an icon), reply exactly NONE.`;
+const SLIDE_IMAGE_PROMPT = `This picture is in material a student is studying (a lecture slide or a document). Describe it for someone who can't see it: transcribe any text and labels verbatim; for a diagram, every element, arrow and label; for a chart, its type, axes, units, values and trend; for a medical, scientific or other technical image, what it shows and its notable findings. If it's only decorative (a logo, a stock photo, a background, an icon), reply exactly NONE.`;
 
 /* ----------------------------- merging results ----------------------------- */
 
 export interface VisualAddition {
-  marker: "Page" | "Slide";
+  marker: "Page" | "Slide" | "Picture";
   n: number;
   kind: VisualTask["kind"];
   text: string;
@@ -53,6 +55,7 @@ export interface VisualAddition {
 function block(a: VisualAddition): string {
   if (a.kind === "scan") return `(Scanned page, read by AI)\n${a.text}`;
   if (a.kind === "figure") return `[Figures on page ${a.n}, described by AI]\n${a.text}`;
+  if (a.kind === "docImage") return `[Picture ${a.n}, described by AI]\n${a.text}`;
   return `[Picture on slide ${a.n}, described by AI]\n${a.text}`;
 }
 
@@ -62,6 +65,16 @@ function block(a: VisualAddition): string {
  * (a slide with no text of its own) is added, in order.
  */
 export function mergeVisuals(text: string, adds: VisualAddition[]): string {
+  if (adds.length === 0) return text;
+  // Word pictures: the description takes the place of the picture's marker line
+  // (a decorative one, with nothing to say, just loses its marker).
+  const pictures = adds.filter((a) => a.marker === "Picture");
+  for (const a of pictures) {
+    const line = new RegExp(String.raw`^\[Picture ${a.n}\]$`, "m");
+    if (line.test(text)) text = text.replace(line, a.text ? block(a) : "").replace(/\n{3,}/g, "\n\n");
+    else if (a.text) text = `${text.replace(/\s+$/, "")}\n\n${block(a)}`;
+  }
+  adds = adds.filter((a) => a.marker !== "Picture");
   if (adds.length === 0) return text;
   const sections = text ? text.split(/\n\n(?=\[(?:Page|Slide) \d+\])/) : [];
   const keyOf = (s: string) => /^\[(Page|Slide) (\d+)\]/.exec(s);
@@ -108,8 +121,8 @@ const pages = (n: number) => `${n.toLocaleString()} ${n === 1 ? "page" : "pages"
 function describeWork(tasks: VisualTask[]): { verb: string; what: string } {
   const scans = tasks.filter((t) => t.kind === "scan").length;
   const figures = tasks.filter((t) => t.kind === "figure").length;
-  const images = tasks.length - scans - figures;
-  if (images) return { verb: "Describing slide pictures", what: `${images} slide ${images === 1 ? "picture" : "pictures"}` };
+  const images = tasks.length - scans - figures; // slide or Word pictures
+  if (images) return { verb: "Describing pictures", what: `${images} ${images === 1 ? "picture" : "pictures"}` };
   if (scans && figures) return { verb: "Reading scanned pages and figures", what: pages(scans + figures) };
   if (scans) return { verb: "Reading scanned pages", what: `${pages(scans)} scanned` };
   return { verb: "Describing figures", what: `${pages(figures)} with figures` };
@@ -185,7 +198,10 @@ async function runJob(id: string): Promise<string[]> {
   const todo = job.tasks.map((_, i) => i).filter((i) => !job.done.has(i));
   const total = job.tasks.length;
   const local = mediaProviders(settings, "vision")[0] === "local";
-  const doc = job.pdf && todo.some((i) => job.tasks[i].kind !== "image") ? await openPdf(new Uint8Array(await job.pdf.arrayBuffer())) : null;
+  const doc =
+    job.pdf && todo.some((i) => job.tasks[i].kind === "scan" || job.tasks[i].kind === "figure")
+      ? await openPdf(new Uint8Array(await job.pdf.arrayBuffer()))
+      : null;
   const failures: string[] = [];
   try {
     let next = 0;
@@ -204,9 +220,11 @@ async function runJob(id: string): Promise<string[]> {
           const t = job.tasks[i];
           try {
             const image =
-              t.kind === "image" ? new Blob([t.bytes as BlobPart], { type: t.mime }) : await doc!.render(t.page, PAGE_SIDE);
+              t.kind === "image" || t.kind === "docImage"
+                ? new Blob([t.bytes as BlobPart], { type: t.mime })
+                : await doc!.render(t.page, PAGE_SIDE);
             const prompt = t.kind === "scan" ? SCAN_PROMPT : t.kind === "figure" ? FIGURE_PROMPT : SLIDE_IMAGE_PROMPT;
-            const r = await describeImage(image, settings, { prompt, bare: true, maxSide: t.kind === "image" ? undefined : PAGE_SIDE });
+            const r = await describeImage(image, settings, { prompt, bare: true, maxSide: t.kind === "scan" || t.kind === "figure" ? PAGE_SIDE : undefined });
             if (r.text) job.done.set(i, /^\s*NONE\.?\s*$/i.test(r.text) ? "" : r.text.trim());
             else failures.push(r.warning ?? "no answer");
           } catch (e) {
@@ -226,9 +244,12 @@ async function runJob(id: string): Promise<string[]> {
   for (const [i, text] of job.done) {
     if (job.merged.has(i)) continue;
     job.merged.add(i);
-    if (!text) continue;
     const t = job.tasks[i];
-    adds.push(t.kind === "image" ? { marker: "Slide", n: t.slide, kind: "image", text } : { marker: "Page", n: t.page, kind: t.kind, text });
+    // A Word picture with nothing to say still goes through: its marker is removed.
+    if (t.kind === "docImage") adds.push({ marker: "Picture", n: t.n, kind: "docImage", text });
+    else if (!text) continue;
+    else if (t.kind === "image") adds.push({ marker: "Slide", n: t.slide, kind: "image", text });
+    else adds.push({ marker: "Page", n: t.page, kind: t.kind, text });
   }
   const row = await sourceTitleContent(id);
   if (!row) {
@@ -244,7 +265,7 @@ async function runJob(id: string): Promise<string[]> {
   }
   if (failures.length > 0) {
     const n = failures.length;
-    const noun = job.tasks[0].kind === "image" ? "pictures" : "pages";
+    const noun = job.tasks[0].kind === "image" || job.tasks[0].kind === "docImage" ? "pictures" : "pages";
     setSourceStatus(id, {
       kind: "failed",
       message: `Couldn't read ${n} of ${total} ${noun} (${failures[failures.length - 1]}). The rest are in; Retry reads only ${n === 1 ? "that one" : "those"}.`,

@@ -65,6 +65,14 @@ describe("mergeVisuals", () => {
     );
   });
 
+  it("puts a Word picture's description at its marker, and removes a decorative one's marker", () => {
+    const out = mergeVisuals("Intro\n[Picture 1]\nMiddle\n[Picture 2]\nEnd", [
+      { marker: "Picture", n: 1, kind: "docImage", text: "A nephron diagram" },
+      { marker: "Picture", n: 2, kind: "docImage", text: "" },
+    ]);
+    expect(out).toBe("Intro\n[Picture 1, described by AI]\nA nephron diagram\nMiddle\n\nEnd");
+  });
+
   it("marks a scanned page's text as read by AI", () => {
     expect(mergeVisuals("[Page 3]", [{ marker: "Page", n: 3, kind: "scan", text: "Holding: affirmed." }])).toBe(
       "[Page 3]\n(Scanned page, read by AI)\nHolding: affirmed."

@@ -218,7 +218,7 @@ describe("sourceNoteTarget", () => {
   it("stays within bounds", () => {
     expect(sourceNoteTarget(1000)).toBe(3000);
     expect(sourceNoteTarget(40_000)).toBe(6000);
-    expect(sourceNoteTarget(2_000_000)).toBe(8000);
+    expect(sourceNoteTarget(2_000_000)).toBe(40_000);
   });
 });
 

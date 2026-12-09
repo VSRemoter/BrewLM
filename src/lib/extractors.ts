@@ -21,11 +21,14 @@ class TooBigToUnpack extends Error {}
  * add up to more than MAX_UNZIPPED; fflate never unpacks a part past the size
  * its directory states, so a lying directory can't get around that.
  */
-function unzipText(bytes: Uint8Array): Record<string, Uint8Array> {
+function unzipText(bytes: Uint8Array, onSkipped?: (name: string, size: number) => void): Record<string, Uint8Array> {
   let total = 0;
   return unzipSync(bytes, {
     filter: (f) => {
-      if (!TEXT_PART.test(f.name)) return false;
+      if (!TEXT_PART.test(f.name)) {
+        onSkipped?.(f.name, f.originalSize);
+        return false;
+      }
       total += f.originalSize;
       if (total > MAX_UNZIPPED) throw new TooBigToUnpack("it unpacks to more than 300 MB of text, so it can't be read.");
       return true;
@@ -227,12 +230,89 @@ function extractPptxText(bytes: Uint8Array): string {
   return cap(parts.join("\n\n"));
 }
 
-/** .docx — body text lives at word/document.xml in <w:p>/<w:t>; tables come out a row per line. */
+/**
+ * The pictures in a Word document's body worth describing, numbered in
+ * reading order: their <a:blip r:embed> (or old-style <v:imagedata r:id>)
+ * elements and package paths. Same rules as slide pictures: no icons, no
+ * formats a browser can't draw, a picture used again counted once. Shared by
+ * the text (markers) and docxImages (bytes), so their numbers agree.
+ */
+function docxPictures(doc: Document, rels: Document | null, sizeOf: (path: string) => number): { n: number; path: string; el: Element }[] {
+  const targets = new Map<string, string>();
+  for (const rel of rels ? Array.from(rels.getElementsByTagNameNS("*", "Relationship")) : []) {
+    if (!/\/image$/.test(rel.getAttribute("Type") ?? "") || rel.getAttribute("TargetMode") === "External") continue;
+    const t = rel.getAttribute("Target") ?? "";
+    targets.set(rel.getAttribute("Id") ?? "", t.startsWith("/") ? t.slice(1) : new URL(t, "http://x/word/").pathname.slice(1));
+  }
+  const out: { n: number; path: string; el: Element }[] = [];
+  const seen = new Set<string>();
+  const refs = [...Array.from(doc.getElementsByTagNameNS("*", "blip")), ...Array.from(doc.getElementsByTagNameNS("*", "imagedata"))];
+  // Document order (the two lists are each in order; merge them by position).
+  refs.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+  for (const el of refs) {
+    const id = Array.from(el.attributes).find((a) => a.localName === "embed" || (el.localName === "imagedata" && a.localName === "id"))?.value ?? "";
+    const path = targets.get(id);
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    const mime = IMAGE_MIME[path.split(".").pop()?.toLowerCase() ?? ""];
+    if (!mime || sizeOf(path) < MIN_SLIDE_IMAGE_BYTES) continue;
+    out.push({ n: out.length + 1, path, el });
+    if (out.length >= MAX_SLIDE_IMAGES) break;
+  }
+  return out;
+}
+
+/**
+ * .docx — body text lives at word/document.xml in <w:p>/<w:t>; tables come
+ * out a row per line. Each picture worth describing leaves a "[Picture N]"
+ * line where it sits, which the image reader's description replaces later
+ * (visualRead.ts).
+ */
 function extractDocxText(bytes: Uint8Array): string {
-  const entries = unzipText(bytes);
+  const sizes = new Map<string, number>();
+  const entries = unzipText(bytes, (name, size) => sizes.set(name, size));
   if (!entries["word/document.xml"]) throw new Error("missing word/document.xml");
   const doc = parseXml(new TextDecoder().decode(entries["word/document.xml"]));
+  const relsXml = entries["word/_rels/document.xml.rels"];
+  const rels = relsXml ? parseXml(new TextDecoder().decode(relsXml)) : null;
+  for (const pic of docxPictures(doc, rels, (path) => sizes.get(path) ?? 0)) {
+    // A paragraph of its own after the one holding the picture.
+    let p: Element | null = pic.el;
+    while (p && p.localName !== "p") p = p.parentElement;
+    if (!p?.parentNode) continue;
+    const ns = p.namespaceURI;
+    const marker = doc.createElementNS(ns, "w:p");
+    const run = doc.createElementNS(ns, "w:r");
+    const t = doc.createElementNS(ns, "w:t");
+    t.textContent = `[Picture ${pic.n}]`;
+    run.appendChild(t);
+    marker.appendChild(run);
+    p.parentNode.insertBefore(marker, p.nextSibling);
+  }
   return cap(linesWithTables(doc).join("\n"));
+}
+
+/** A Word document's pictures worth describing, numbered as their "[Picture N]" markers. */
+export function docxImages(bytes: Uint8Array): { n: number; bytes: Uint8Array; mime: string }[] {
+  let total = 0;
+  // Numbered by the sizes the archive states, exactly as the text was (extractDocxText).
+  const sizes = new Map<string, number>();
+  const entries = unzipSync(bytes, {
+    filter: (f) => {
+      const wanted = f.name === "word/document.xml" || f.name === "word/_rels/document.xml.rels" || /^word\/media\//.test(f.name);
+      if (!wanted) return false;
+      sizes.set(f.name, f.originalSize);
+      total += f.originalSize;
+      return total <= MAX_SLIDE_IMAGE_BYTES;
+    },
+  });
+  if (!entries["word/document.xml"]) return [];
+  const decoder = new TextDecoder();
+  const doc = parseXml(decoder.decode(entries["word/document.xml"]));
+  const rels = entries["word/_rels/document.xml.rels"] ? parseXml(decoder.decode(entries["word/_rels/document.xml.rels"])) : null;
+  return docxPictures(doc, rels, (path) => sizes.get(path) ?? 0)
+    .filter((p) => entries[p.path])
+    .map((p) => ({ n: p.n, bytes: entries[p.path], mime: IMAGE_MIME[p.path.split(".").pop()!.toLowerCase()] }));
 }
 
 /** .xlsx — cells hold either inline text or an index into the shared-strings

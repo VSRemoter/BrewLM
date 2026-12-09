@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   FilePlus2,
+  GraduationCap,
   Loader2,
   Maximize2,
   Minimize2,
@@ -37,6 +38,7 @@ import { fmtUsageLine, parseOutputUsage } from "../lib/usage";
 import { PlayerControls, usePlayer, type ScriptTurn } from "./AudioPlayer";
 import MindmapView from "./MindmapView";
 import { platform } from "../platform";
+import { ankiText } from "../lib/anki";
 import { GhostButton, IconButton } from "./ui";
 
 /** Filesystem-safe name for downloads. */
@@ -119,6 +121,22 @@ export default function ArtifactView({
       setAdded(true);
     } catch (e) {
       setExportError(`Couldn't add to sources: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  /** Flashcards or a quiz as an Anki import file (anki.ts): File → Import in Anki. */
+  const exportAnki = async () => {
+    setExportError(null);
+    try {
+      const items = JSON.parse(artifact.data);
+      if (!Array.isArray(items) || items.length === 0) throw new Error("it has no cards");
+      await platform.saveFile({
+        defaultName: exportName(`${artifact.title} (Anki)`, "txt"),
+        filters: [{ name: "Anki import (text)", extensions: ["txt"] }],
+        data: ankiText(artifact.kind as "flashcards" | "quiz", items, artifact.title),
+      });
+    } catch (e) {
+      setExportError(`Couldn't export to Anki: ${e instanceof Error ? e.message : String(e)}`);
     }
   };
 
@@ -208,6 +226,11 @@ export default function ArtifactView({
             <FilePlus2 size={15} strokeWidth={1.8} />
           )}
         </IconButton>
+        {(artifact.kind === "flashcards" || artifact.kind === "quiz") && (
+          <IconButton onClick={exportAnki} label="Export to Anki…">
+            <GraduationCap size={15} strokeWidth={1.8} />
+          </IconButton>
+        )}
         <IconButton onClick={download} label={artifact.kind === "document" ? "Download file…" : "Download…"}>
           <Download size={15} strokeWidth={1.8} />
         </IconButton>
@@ -442,6 +465,7 @@ function FlashcardView({ data }: { data: string }) {
           <p className="mx-auto max-w-md text-[15px] leading-relaxed">
             {flipped ? card.back : card.front}
           </p>
+          {flipped && card.source && <p className="mx-auto mt-3 max-w-md text-[11.5px] text-ink-3">Source: {card.source}</p>}
         </div>
       </button>
       <div className="flex items-center gap-3">
@@ -570,9 +594,10 @@ function QuizView({ data }: { data: string }) {
       </div>
       {picked !== null && (
         <div className="anim-fade-up">
-          {q.explanation && (
+          {(q.explanation || q.source) && (
             <p className="mb-3 rounded-lg bg-canvas px-3.5 py-2.5 text-[12.5px] leading-relaxed text-ink-2">
               {q.explanation}
+              {q.source && <span className="mt-1 block text-[11.5px] text-ink-3">Source: {q.source}</span>}
             </p>
           )}
           <div className="flex justify-end">

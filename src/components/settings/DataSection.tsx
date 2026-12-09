@@ -99,12 +99,12 @@ export default function DataSection({
         <div>
           <Row
             label="Describe figures and diagrams"
-            desc="When you add a slide deck or PDF, BrewLM's image reader describes its pictures, diagrams and charts so the AI can use them. Scanned pages are always read."
+            desc="When you add a slide deck, Word document or PDF, BrewLM's image reader describes its pictures, diagrams and charts so the AI can use them. Scanned pages are always read."
             alignTop
           >
             <Segmented
               options={[
-                { id: "slides", label: "Slide decks" },
+                { id: "slides", label: "Slides & Word" },
                 { id: "all", label: "All PDFs" },
                 { id: "off", label: "Off" },
               ]}

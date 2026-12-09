@@ -62,7 +62,7 @@ import {
 } from "./document";
 import { artifactText, buildMentionCatalog, exportName, resolveMentions, type MentionItem } from "./mentions";
 import { mentionsForTurn, prepareMentions } from "./mentionLinks";
-import { complete, extractJson, isAbortError, type StreamOptions, type StreamUsage } from "./llm";
+import { complete, isAbortError, type StreamOptions, type StreamUsage } from "./llm";
 import { agentChat, agentInstructions, chatToolset, sumUsage, type AgentRun, type AgentStep } from "./agent";
 import {
   cloneReply,
@@ -84,7 +84,8 @@ import { buildPagePrompt, buildStoryboardPrompt, PAGE_SYSTEM, parseInteractive, 
 import { expectedPageChars, pageStatus, storyboardStatus, type PassProgress } from "./interactiveProgress";
 import { storeGeneratedImages, stripHistoryImages } from "./genImage";
 import { ensureIndexed, indexSource, isRetrievable, rankChunks, wholeNotebookFits } from "./rag";
-import { studioSystemPrompt } from "./studioGrounding";
+import { deckSystemPrompts, studioSystemPrompt } from "./studioGrounding";
+import { BATCH_SIZE, deckCheckNote, deckCount, type QuizQuestion, writeDeck } from "./studyDeck";
 import { ensureMediaText } from "./media";
 import { fetchLinkContent, fileToCoverDataUrl } from "./source";
 import { deepResearch } from "./research";
@@ -1106,24 +1107,54 @@ async function runGenerateJob(p: {
   let data: string;
   let done: string;
   switch (p.kind) {
-    case "flashcards": {
-      const base = o.prompt || buildFlashcardsPrompt({ amount: o.amount, difficulty: o.difficulty, sourceIds: [], description: o.focus });
-      const raw = await ask(vary("flashcards", base), { query: base });
-      const parsed = JSON.parse(extractJson(raw));
-      if (!Array.isArray(parsed) || parsed.length === 0) throw new Error("The model returned an unexpected format. Try again.");
-      title = "Flashcards";
-      data = JSON.stringify(parsed);
-      done = `Saved ${parsed.length} flashcards to Studio.`;
-      break;
-    }
+    case "flashcards":
     case "quiz": {
-      const base = o.prompt || buildQuizPrompt({ amount: o.amount, difficulty: o.difficulty, sourceIds: [], description: o.focus });
-      const raw = await ask(vary("quiz", base), { query: base });
-      const parsed = JSON.parse(extractJson(raw));
-      if (!Array.isArray(parsed) || parsed.length === 0) throw new Error("The model returned an unexpected format. Try again.");
-      title = "Quiz";
-      data = JSON.stringify(shuffleQuizOptions(parsed));
-      done = `Saved a ${parsed.length}-question quiz to Studio.`;
+      // Any size, in batches over the material, each checked against the sources (studyDeck.ts).
+      const kind = p.kind;
+      const base =
+        o.prompt ||
+        (kind === "flashcards"
+          ? buildFlashcardsPrompt({ amount: o.amount, difficulty: o.difficulty, sourceIds: [], description: o.focus })
+          : buildQuizPrompt({ amount: o.amount, difficulty: o.difficulty, sourceIds: [], description: o.focus }));
+      const prompt = vary(kind, base);
+      const want = deckCount(prompt) ?? 0;
+      const segments =
+        want > BATCH_SIZE[kind] ? await deckSystemPrompts(grounding, settings, Math.ceil(want / BATCH_SIZE[kind]), { onPhase: (ph) => void setJobProgress(ph) }) : null;
+      const deck = await writeDeck({
+        kind,
+        prompt,
+        system: (i) =>
+          segments ? segments(i) : studioSystemPrompt(grounding, settings, { query: base, onPhase: (ph) => void setJobProgress(ph), signal }),
+        ask: (system, user) => {
+          meterPrompt(meter, "Prompt", user);
+          return complete({
+            provider: settings.provider,
+            apiKey: key,
+            model: settings.model,
+            thinking: settings.thinking,
+            maxOutput: settings.maxOutput,
+            temperature: settings.temperature ?? undefined,
+            signal,
+            onUsage: tally,
+            messages: [
+              { role: "system", content: system },
+              { role: "user", content: user },
+            ],
+          });
+        },
+        onPhase: (ph) => void setJobProgress(ph),
+        signal,
+      });
+      const note = deckCheckNote(deck.fixed, deck.dropped);
+      if (kind === "flashcards") {
+        title = "Flashcards";
+        data = JSON.stringify(deck.items);
+        done = `Saved ${deck.items.length} flashcards to Studio.${note}`;
+      } else {
+        title = "Quiz";
+        data = JSON.stringify(shuffleQuizOptions(deck.items as QuizQuestion[]));
+        done = `Saved a ${deck.items.length}-question quiz to Studio.${note}`;
+      }
       break;
     }
     case "mindmap": {

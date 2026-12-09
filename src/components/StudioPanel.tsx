@@ -19,9 +19,11 @@ import {
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { mediaExt } from "../lib/blobs";
 import { addArtifact, addSource, deleteArtifact, renameArtifact, setArtifactPinned, updateArtifact } from "../lib/db";
-import { complete, extractJson, isAbortError, type StreamUsage } from "../lib/llm";
+import { complete, isAbortError, type StreamUsage } from "../lib/llm";
 import { indexSource, isRetrievable } from "../lib/rag";
-import { studioSystemPrompt } from "../lib/studioGrounding";
+import { deckSystemPrompts, studioSystemPrompt } from "../lib/studioGrounding";
+import { BATCH_SIZE, deckCheckNote, deckCount, type QuizQuestion, writeDeck } from "../lib/studyDeck";
+import { scopeSources } from "../lib/sourceRange";
 import {
   cancelStudioJob,
   dismissStudioFailure,
@@ -287,8 +289,14 @@ const StudioPanel = forwardRef<
    * source — one-click and slash-command runs pass [], and the modal can't
    * submit an empty pick.
    */
-  const scopedSources = (sourceIds?: string[]): Source[] =>
-    sourceIds?.length ? sources.filter((s) => sourceIds.includes(s.id)) : sources;
+  const scopedSources = (sourceIds?: string[], range?: string): Source[] => {
+    const picked = sourceIds?.length ? sources.filter((s) => sourceIds.includes(s.id)) : sources;
+    if (!range?.trim()) return picked;
+    // Just pages 400–460 (or 0:30–1:15…) of each chosen source.
+    const part = scopeSources(picked.filter(isRetrievable), range);
+    if (typeof part === "string") throw new Error(part);
+    return part;
+  };
 
   /** Small spinner on a tool card while any of its jobs is running. */
   const runningSpinner = (kind: ArtifactKind) =>
@@ -314,14 +322,21 @@ const StudioPanel = forwardRef<
 
   const generate = async (
     tool: (typeof TOOLS)[number],
-    opts?: { sourceIds?: string[]; prompt?: string; title?: string }
+    opts?: { sourceIds?: string[]; prompt?: string; title?: string; range?: string }
   ): Promise<string> => {
     setError(null);
     if (!activeKey(settings)) {
       onOpenSettings();
       return noKeyMessage(settings, true);
     }
-    const usedSources = scopedSources(opts?.sourceIds);
+    let usedSources: Source[];
+    try {
+      usedSources = scopedSources(opts?.sourceIds, opts?.range);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(msg);
+      return msg;
+    }
     if (!usedSources.some(isTextSource)) {
       const msg = "Select at least one text-based source (PDF, text, or link) first.";
       setError(msg);
@@ -339,17 +354,37 @@ const StudioPanel = forwardRef<
         varietyNote(tool.kind as "flashcards" | "quiz" | "mindmap", artifacts, { focused: hasFocus(base) })
       );
       meterPrompt(meter, "Prompt", prompt);
-      const raw = await complete({
-        ...llmRequest(job.signal, meter),
-        messages: [
-          { role: "system", content: await groundedSystem(usedSources, base, { onPhase: job.setPhase, signal: job.signal }) },
-          { role: "user", content: prompt },
-        ],
-      });
+      const ask = (system: string, user: string) =>
+        complete({
+          ...llmRequest(job.signal, meter),
+          messages: [
+            { role: "system", content: system },
+            { role: "user", content: user },
+          ],
+        });
 
       let data: string;
       let count = 0;
-      if (tool.kind === "mindmap") {
+      let checkNote = "";
+      if (tool.kind === "flashcards" || tool.kind === "quiz") {
+        // Any size, in batches over the whole material, each checked against the sources (studyDeck.ts).
+        const batched = (deckCount(prompt) ?? 0) > BATCH_SIZE[tool.kind];
+        const segments = batched
+          ? await deckSystemPrompts(usedSources, settings, Math.ceil(deckCount(prompt)! / BATCH_SIZE[tool.kind]), { onPhase: job.setPhase })
+          : null;
+        const deck = await writeDeck({
+          kind: tool.kind,
+          prompt,
+          system: (i) => (segments ? segments(i) : groundedSystem(usedSources, base, { onPhase: job.setPhase, signal: job.signal })),
+          ask,
+          onPhase: job.setPhase,
+          signal: job.signal,
+        });
+        data = JSON.stringify(tool.kind === "quiz" ? shuffleQuizOptions(deck.items as QuizQuestion[]) : deck.items);
+        count = deck.items.length;
+        checkNote = deckCheckNote(deck.fixed, deck.dropped);
+      } else if (tool.kind === "mindmap") {
+        const raw = await ask(await groundedSystem(usedSources, base, { onPhase: job.setPhase, signal: job.signal }), prompt);
         // strip code fences the model may add
         data = raw
           .replace(/```(?:markdown|md)?\s*\n?/g, "")
@@ -358,19 +393,15 @@ const StudioPanel = forwardRef<
         if (!/^\s*[-*]\s+\S/m.test(data))
           throw new Error("The mind map came back empty or without an outline — try again.");
       } else {
-        const parsed = JSON.parse(extractJson(raw));
-        if (!Array.isArray(parsed) || parsed.length === 0)
-          throw new Error("The model returned an unexpected format. Try again.");
-        data = JSON.stringify(tool.kind === "quiz" ? shuffleQuizOptions(parsed) : parsed);
-        count = parsed.length;
+        throw new Error(`${tool.name} can't be generated here.`);
       }
 
       throwIfCancelled(job.signal);
       await addArtifact(notebookId, tool.kind, title, data, meterTotal(meter));
       return tool.kind === "flashcards"
-        ? `Saved ${count} flashcards to Studio as “${title}”.`
+        ? `Saved ${count} flashcards to Studio as “${title}”.${checkNote}`
         : tool.kind === "quiz"
-          ? `Saved a ${count}-question quiz to Studio as “${title}”.`
+          ? `Saved a ${count}-question quiz to Studio as “${title}”.${checkNote}`
           : `Saved a mind map to Studio as “${title}”.`;
     } catch (e) {
       return failMsg(e, tool.name, job.signal);
@@ -398,11 +429,12 @@ const StudioPanel = forwardRef<
     return runReport(
       title,
       buildReportPrompt(opts.type, opts.customPrompt),
-      opts.sourceIds
+      opts.sourceIds,
+      opts.range
     );
   };
 
-  const runReport = async (label: string, prompt: string, sourceIds?: string[]): Promise<string> => {
+  const runReport = async (label: string, prompt: string, sourceIds?: string[], range?: string): Promise<string> => {
     setReportOpen(false);
     setError(null);
     const blocked = canGenerate();
@@ -416,7 +448,7 @@ const StudioPanel = forwardRef<
     const job = startStudioJob(notebookId, "report", label, `Writing ${label.toLowerCase()}…`);
     const meter = newUsageMeter();
     try {
-      const scoped = scopedSources(sourceIds);
+      const scoped = scopedSources(sourceIds, range);
       // Bigger than a context window: groundedSystem runs the cached
       // whole-notebook condensation so the report covers EVERY source.
       const system = await groundedSystem(scoped, prompt, { onPhase: job.setPhase, signal: job.signal });
@@ -641,7 +673,7 @@ const StudioPanel = forwardRef<
         ...picked,
         variety: varietyNote("audio", artifacts, { focused: picked.description.trim() !== "" }),
       };
-      const scoped = scopedSources(o.sourceIds);
+      const scoped = scopedSources(o.sourceIds, o.range);
       const turns = await writeAudioScript(
         o,
         async (prompt, focus) => {
@@ -1389,7 +1421,7 @@ const StudioPanel = forwardRef<
           onGenerate={(opts) => {
             setCustomizing(null);
             const tool = TOOLS.find((t) => t.kind === "flashcards");
-            if (tool) generate(tool, { sourceIds: opts.sourceIds, prompt: buildFlashcardsPrompt(opts) });
+            if (tool) generate(tool, { sourceIds: opts.sourceIds, prompt: buildFlashcardsPrompt(opts), range: opts.range, title: opts.title });
           }}
         />
       )}
@@ -1401,7 +1433,7 @@ const StudioPanel = forwardRef<
           onGenerate={(opts) => {
             setCustomizing(null);
             const tool = TOOLS.find((t) => t.kind === "quiz");
-            if (tool) generate(tool, { sourceIds: opts.sourceIds, prompt: buildQuizPrompt(opts) });
+            if (tool) generate(tool, { sourceIds: opts.sourceIds, prompt: buildQuizPrompt(opts), range: opts.range, title: opts.title });
           }}
         />
       )}
@@ -1413,7 +1445,7 @@ const StudioPanel = forwardRef<
             setCustomizing(null);
             const tool = TOOLS.find((t) => t.kind === "mindmap");
             if (tool)
-              generate(tool, { sourceIds: opts.sourceIds, prompt: buildMindmapPrompt(opts.description) });
+              generate(tool, { sourceIds: opts.sourceIds, prompt: buildMindmapPrompt(opts.description), range: opts.range, title: opts.title });
           }}
         />
       )}

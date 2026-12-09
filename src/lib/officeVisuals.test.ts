@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
-import { chartText, extractFileText, pptxSlideImages } from "./extractors";
+import { chartText, docxImages, extractFileText, pptxSlideImages } from "./extractors";
 
 const PML = 'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"';
 const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -68,5 +68,30 @@ describe("Word tables", () => {
     const xml = `<w:document ${W}><w:body><w:p><w:r><w:t>Holdings</w:t></w:r></w:p><w:tbl><w:tr>${wc("Case")}${wc("Rule")}</w:tr><w:tr>${wc("Palsgraf")}${wc("Foreseeability")}</w:tr></w:tbl></w:body></w:document>`;
     const file = new File([zipSync({ "word/document.xml": strToU8(xml) })], "cases.docx");
     expect((await extractFileText(file)).text).toBe("Holdings\nCase | Rule\nPalsgraf | Foreseeability");
+  });
+});
+
+describe("Word pictures", () => {
+  it("leave a numbered marker where they sit, and are listed with the same numbers", async () => {
+    const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+    const pic = (rid: string) => `<w:p><w:r><w:drawing><a:graphic><a:graphicData><a:blip r:embed="${rid}"/></a:graphicData></a:graphic></w:drawing></w:r></w:p>`;
+    const para = (t: string) => `<w:p><w:r><w:t>${t}</w:t></w:r></w:p>`;
+    const xml = `<w:document ${W}><w:body>${para("The nephron")}${pic("rId1")}${para("Icon next")}${pic("rId2")}${para("Then")}${pic("rId3")}</w:body></w:document>`;
+    const rel = (id: string, target: string) => `<Relationship Id="${id}" Type="${REL}/image" Target="${target}"/>`;
+    const zip = zipSync({
+      "word/document.xml": strToU8(xml),
+      "word/_rels/document.xml.rels": strToU8(
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rel("rId1", "media/nephron.png")}${rel("rId2", "media/icon.png")}${rel("rId3", "media/loop.jpg")}</Relationships>`
+      ),
+      "word/media/nephron.png": picture(3),
+      "word/media/icon.png": new Uint8Array(300),
+      "word/media/loop.jpg": picture(9),
+    });
+    const { text: out } = await extractFileText(new File([zip], "notes.docx"));
+    expect(out).toBe("The nephron\n[Picture 1]\nIcon next\nThen\n[Picture 2]");
+    expect(docxImages(zip).map((p) => [p.n, p.mime])).toEqual([
+      [1, "image/png"],
+      [2, "image/jpeg"],
+    ]);
   });
 });

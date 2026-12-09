@@ -60,6 +60,11 @@ export interface Source {
   /** 1 = pinned to the top of the sources list (below the constitution). */
   pinned: number;
   created_at: number;
+  /**
+   * In memory only: a copy holding just part of the source (a page or time
+   * range, sourceRange.ts). Never indexed or saved.
+   */
+  scoped?: boolean;
 }
 
 /** One retrievable slice of a source (see rag.ts). Embedding is a JSON number[]. */
@@ -290,8 +295,8 @@ export interface Settings {
   keepRecordings: boolean;
   /**
    * Which documents get their figures and diagrams described by the image
-   * reader when added: slide decks (the default), every PDF including books,
-   * or none. Scanned pages are always read.
+   * reader when added: slide decks and Word documents (the default), also
+   * every PDF including books, or none. Scanned pages are always read.
    */
   figureReading: "slides" | "all" | "off";
   /** Ease mouse-wheel scrolling instead of WebKit's hard per-notch jumps. */
@@ -321,6 +326,8 @@ export interface Settings {
 export interface Flashcard {
   front: string;
   back: string;
+  /** Where it comes from ("Robbins.pdf p. 412"), when the model said. */
+  source?: string;
 }
 
 export interface QuizQuestion {
@@ -328,4 +335,5 @@ export interface QuizQuestion {
   options: string[];
   answerIndex: number;
   explanation?: string;
+  source?: string;
 }

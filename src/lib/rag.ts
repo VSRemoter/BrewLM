@@ -794,8 +794,12 @@ const CONDENSE_POOL = 4;
 const SOURCE_POOL = 2;
 /** A source this short goes into the notes as it is: a summary would save nothing. */
 const VERBATIM_NOTE_CHARS = 3000;
-/** Longest one source's notes get, so a whole book still leaves room for the other sources. */
-const MAX_SOURCE_NOTES = 8000;
+/**
+ * Longest one source's notes get: about 6,000 words, so an 800-page book's
+ * notes carry its chapters' substance rather than a page of headlines, while
+ * a notebook of many sources still shares the room (shareNotes).
+ */
+const MAX_SOURCE_NOTES = 40_000;
 /** Output cap for one note call: notes are short, but a reasoning model thinks first. */
 const NOTE_MAX_TOKENS = 16_000;
 /** Thinking for one note call: it's transcription, not reasoning. */

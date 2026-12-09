@@ -3,14 +3,14 @@
 import { compressRecording } from "./audioEncode";
 import { MAX_SYNC_FILE_BYTES, putBlob } from "./blobs";
 import { addSource, setSourceContent, setSourceText, sourceExists } from "./db";
-import { extractFileText, pptxSlideImages } from "./extractors";
+import { docxImages, extractFileText, pptxSlideImages } from "./extractors";
 import { describeImage, transcribeAudio, transcribeSource } from "./media";
 import { indexInBackground } from "./rag";
 import { loadSettings } from "./settings";
 import { classifyFile, readFileAsDataUrl, readPdf } from "./source";
 import { announceSourcesChanged, setSourceStatus, sourceStatus } from "./sourceStatus";
 import type { Settings, Source } from "./types";
-import { queueVisuals } from "./visualRead";
+import { queueVisuals, type VisualTask } from "./visualRead";
 
 const MB = 1024 * 1024;
 const MAX_BINARY_BYTES = 8 * MB; // 8 MB for originals kept as-is (images, audio that couldn't be compressed)
@@ -197,11 +197,15 @@ export async function ingestFiles(
         // cleaned, plain text is decoded (UTF-8 → cp1252 fallback), and
         // unreadable binaries throw — so garbage bytes never become a source.
         const { text, warning } = await extractFileText(file);
-        // A deck's pictures are described in the background; an image-only deck is then readable after all.
-        const pictures =
-          settings.figureReading !== "off" && /\.pptx$/i.test(file.name)
-            ? pptxSlideImages(new Uint8Array(await file.arrayBuffer()))
-            : [];
+        // A deck's or Word document's pictures are described in the background;
+        // an image-only deck is then readable after all.
+        const describe = settings.figureReading !== "off";
+        const pictures: VisualTask[] =
+          describe && /\.pptx$/i.test(file.name)
+            ? pptxSlideImages(new Uint8Array(await file.arrayBuffer())).map((p) => ({ kind: "image" as const, slide: p.slide, bytes: p.bytes, mime: p.mime }))
+            : describe && /\.docx$/i.test(file.name)
+              ? docxImages(new Uint8Array(await file.arrayBuffer())).map((p) => ({ kind: "docImage" as const, n: p.n, bytes: p.bytes, mime: p.mime }))
+              : [];
         if (warning && pictures.length === 0) errors.push(warning);
         const src = await addSource(
           notebookId,
@@ -211,8 +215,7 @@ export async function ingestFiles(
           file.type || null
         );
         added.push(src);
-        if (pictures.length)
-          visualJobs.push(queueVisuals(src, pictures.map((p) => ({ kind: "image" as const, slide: p.slide, bytes: p.bytes, mime: p.mime }))));
+        if (pictures.length) visualJobs.push(queueVisuals(src, pictures));
       } else if (type === "image") {
         // The image is kept for preview, and described + OCR'd so the model can read it.
         const media = await describeImage(file);

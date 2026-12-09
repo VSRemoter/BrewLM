@@ -12,6 +12,7 @@ vi.mock("../components/ChatPanel", () => ({
     return "system";
   },
 }));
+vi.mock("./db", () => ({ chunksForSource: async () => [], sourceText: (s: Source) => s.content }));
 vi.mock("./local", () => ({
   contextBudget: () => ({ sources: 10_000 }),
   ensureServerContext: async () => {},

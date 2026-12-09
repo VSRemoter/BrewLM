@@ -13,8 +13,11 @@ import {
   AUDIO_FORMAT_LABELS,
   AUDIO_LENGTH_LABELS,
   FLASHCARD_COUNTS,
+  MAX_FLASHCARDS,
+  MAX_QUIZ_QUESTIONS,
   QUIZ_COUNTS,
   REPORT_FORMATS,
+  clampCount,
   REPORT_TYPE_LABELS,
   buildFlashcardsPrompt,
   buildMindmapPrompt,
@@ -82,29 +85,34 @@ const cardAmount = (t: string, counts: Record<Amount, number>): Amount | null =>
 const isDifficulty = (t: string): t is Difficulty =>
   t === "easy" || t === "medium" || t === "hard";
 
-/** amount + difficulty + focus from a token list, for flashcards/quiz. */
+/** amount (or an exact count) + difficulty + focus from a token list, for flashcards/quiz. */
 function splitCardArgs(
   args: string[],
   counts: Record<Amount, number>,
+  max: number,
   defAmount: Amount = "default",
   defDifficulty: Difficulty = "medium"
-): { amount: Amount; difficulty: Difficulty; focus: string } {
+): { amount: Amount; count?: number; difficulty: Difficulty; focus: string } {
   let amount: Amount = defAmount;
+  let count: number | undefined;
   let difficulty: Difficulty = defDifficulty;
   const focus: string[] = [];
   for (const tok of args) {
     const t = tok.toLowerCase();
     const a = cardAmount(t, counts);
-    if (a) amount = a;
+    if (a) {
+      amount = a;
+      count = undefined;
+    } else if (/^\d{1,3}$/.test(t) && count === undefined && focus.length === 0) count = clampCount(t, max) ?? undefined;
     else if (isDifficulty(t)) difficulty = t;
     else focus.push(tok);
   }
-  return { amount, difficulty, focus: focus.join(" ") };
+  return { amount, count, difficulty, focus: focus.join(" ") };
 }
 
 const USAGE: Record<string, string> = {
-  flashcards: "`/flashcards [8|12|24] [easy|medium|hard] [optional focus]`",
-  quiz: "`/quiz [4|8|15] [easy|medium|hard] [optional focus]`",
+  flashcards: "`/flashcards [number, up to 500] [easy|medium|hard] [optional focus]`",
+  quiz: "`/quiz [number, up to 200] [easy|medium|hard] [optional focus]`",
   mindmap: "`/mindmap [optional focus]`",
   audio: "`/audio [solo] [deep-dive|brief|debate|critique] [short|standard|long] [optional focus]`",
   report: "`/report [summary|study-guide|briefing|faq|timeline|analysis|custom <instructions>]`",
@@ -129,36 +137,38 @@ export function parseStudioCommand(raw: string, defs: StudioDefaults = {}): Stud
 
   switch (tool) {
     case "flashcards": {
-      const { amount, difficulty, focus } = splitCardArgs(
+      const { amount, count, difficulty, focus } = splitCardArgs(
         args,
         FLASHCARD_COUNTS,
+        MAX_FLASHCARDS,
         defs.defFlashcardsAmount,
         defs.defFlashcardsDifficulty
       );
-      const n = FLASHCARD_COUNTS[amount];
+      const n = count ?? FLASHCARD_COUNTS[amount];
       return {
         cmd: {
           tool,
-          prompt: buildFlashcardsPrompt({ amount, difficulty, sourceIds: [], description: focus }),
+          prompt: buildFlashcardsPrompt({ amount, count, difficulty, sourceIds: [], description: focus }),
         },
         notice: `Generating ${n}${difficulty === "medium" ? "" : ` ${difficulty}`} flashcards${focus ? ` — focus: ${focus}` : ""}…`,
         title: "Flashcards",
       };
     }
     case "quiz": {
-      const { amount, difficulty, focus } = splitCardArgs(
+      const { amount, count, difficulty, focus } = splitCardArgs(
         args,
         QUIZ_COUNTS,
+        MAX_QUIZ_QUESTIONS,
         defs.defQuizAmount,
         defs.defQuizDifficulty
       );
-      const n = QUIZ_COUNTS[amount];
+      const n = count ?? QUIZ_COUNTS[amount];
       return {
         cmd: {
           tool,
-          prompt: buildQuizPrompt({ amount, difficulty, sourceIds: [], description: focus }),
+          prompt: buildQuizPrompt({ amount, count, difficulty, sourceIds: [], description: focus }),
         },
-        notice: `Generating a${n === 8 ? "n" : ""} ${n}-question${difficulty === "medium" ? "" : ` ${difficulty}`} quiz${focus ? ` — focus: ${focus}` : ""}…`,
+        notice: `Generating a${/^(8|11|18|80)/.test(String(n)) ? "n" : ""} ${n}-question${difficulty === "medium" ? "" : ` ${difficulty}`} quiz${focus ? ` — focus: ${focus}` : ""}…`,
         title: "Quiz",
       };
     }
@@ -303,12 +313,6 @@ export const STUDY_DOC_MAX = 4000;
 /** Longest focus kept, in characters. */
 export const STUDY_FOCUS_MAX = 200;
 
-/** The allowed size nearest to `n` (ties go to the smaller). */
-function nearest(counts: Record<Amount, number>, n: number): Amount {
-  const sizes = (Object.entries(counts) as [Amount, number][]).sort((a, b) => a[1] - b[1]);
-  return sizes.reduce((best, cur) => (Math.abs(cur[1] - n) < Math.abs(best[1] - n) ? cur : best))[0];
-}
-
 /**
  * A Studio command from chat's study tool, built only from fixed choices
  * (kind, a size Studio offers, a difficulty, a report type) plus a short
@@ -335,22 +339,25 @@ export function studyCommand(
   const scope = { sourceIds: req.sourceIds };
   switch (req.kind) {
     case "flashcards": {
-      const amount = req.count ? nearest(FLASHCARD_COUNTS, req.count) : (defs.defFlashcardsAmount ?? "default");
+      const amount = defs.defFlashcardsAmount ?? "default";
+      const count = clampCount(req.count, MAX_FLASHCARDS) ?? undefined;
       const d = difficulty ?? defs.defFlashcardsDifficulty ?? "medium";
       const title = named("Flashcards");
       return {
-        cmd: { tool: "flashcards", prompt: buildFlashcardsPrompt({ amount, difficulty: d, sourceIds: [], description: focus }), title, ...scope },
-        what: `${FLASHCARD_COUNTS[amount]} ${d} flashcards${on}`,
+        cmd: { tool: "flashcards", prompt: buildFlashcardsPrompt({ amount, count, difficulty: d, sourceIds: [], description: focus }), title, ...scope },
+        what: `${count ?? FLASHCARD_COUNTS[amount]} ${d} flashcards${on}`,
         title,
       };
     }
     case "quiz": {
-      const amount = req.count ? nearest(QUIZ_COUNTS, req.count) : (defs.defQuizAmount ?? "default");
+      const amount = defs.defQuizAmount ?? "default";
+      const count = clampCount(req.count, MAX_QUIZ_QUESTIONS) ?? undefined;
+      const n = count ?? QUIZ_COUNTS[amount];
       const d = difficulty ?? defs.defQuizDifficulty ?? "medium";
       const title = named("Quiz");
       return {
-        cmd: { tool: "quiz", prompt: buildQuizPrompt({ amount, difficulty: d, sourceIds: [], description: focus }), title, ...scope },
-        what: `${QUIZ_COUNTS[amount] === 8 ? "an" : "a"} ${QUIZ_COUNTS[amount]}-question ${d} quiz${on}`,
+        cmd: { tool: "quiz", prompt: buildQuizPrompt({ amount, count, difficulty: d, sourceIds: [], description: focus }), title, ...scope },
+        what: `${/^(8|11|18|80)/.test(String(n)) ? "an" : "a"} ${n}-question ${d} quiz${on}`,
         title,
       };
     }

@@ -275,18 +275,18 @@ describe("make_study_item", () => {
     expect(asked).toEqual([
       {
         title: "Make a quiz?",
-        detail: "An 8-question hard quiz on “dosage rules”, from Week 4 lecture.pdf. It's saved to Studio as “Quiz: dosage rules”.",
+        detail: "A 9-question hard quiz on “dosage rules”, from Week 4 lecture.pdf. It's saved to Studio as “Quiz: dosage rules”.",
         yes: "Make it",
       },
     ]);
     expect(started).toHaveLength(1);
     expect(started[0]).toMatchObject({ tool: "quiz", sourceIds: ["a"], title: "Quiz: dosage rules" });
-    expect(started[0].prompt).toContain("exactly 8 multiple-choice questions");
+    expect(started[0].prompt).toContain("exactly 9 multiple-choice questions");
     // Studio's own result is the reply; no model call after it.
     expect(r.text).toBe("Sure!Saved a quiz to Studio as “Quiz: dosage rules”.");
     expect(r.discards).toBe(1);
     expect(r.calls).toHaveLength(1);
-    expect(r.steps).toEqual([{ label: "Made an 8-question hard quiz on “dosage rules” (from Week 4 lecture.pdf)", ok: true, running: false }]);
+    expect(r.steps).toEqual([{ label: "Made a 9-question hard quiz on “dosage rules” (from Week 4 lecture.pdf)", ok: true, running: false }]);
   });
 
   it("makes nothing on a no", async () => {
@@ -313,7 +313,7 @@ describe("make_study_item", () => {
     expect(started).toHaveLength(1);
   });
 
-  it("only makes the quick kinds, at Studio's own sizes", async () => {
+  it("only makes the quick kinds, at the size asked for (within Studio's limits)", async () => {
     const { tool, started } = studio();
     const asked: Approval[] = [];
     const yes = async (a: Approval) => (asked.push(a), true);
@@ -321,9 +321,9 @@ describe("make_study_item", () => {
     const r = await run([{ calls: [{ name: "make_study_item", args: { kind: "audio" } }] }, { text: "Use the Studio panel." }], [tool], yes);
     expect(asked).toEqual([]);
     expect(r.calls[1].messages.at(-1).content).toMatch(/^Not made: It can make flashcards, quiz, mindmap, report/);
-    // Sizes snap to what Studio offers; a long focus is cut.
-    await run([{ calls: [{ name: "make_study_item", args: { kind: "flashcards", count: 500, focus: "x".repeat(900) } }] }], [tool], yes);
-    expect(started[0].prompt).toContain("exactly 24 flashcards");
+    // Exact sizes, capped at Studio's most; a long focus is cut.
+    await run([{ calls: [{ name: "make_study_item", args: { kind: "flashcards", count: 900, focus: "x".repeat(900) } }] }], [tool], yes);
+    expect(started[0].prompt).toContain("exactly 500 flashcards");
     expect(asked[0].detail.length).toBeLessThan(400);
   });
 

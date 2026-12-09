@@ -436,7 +436,7 @@ export function studyTool(sources: Source[], start: StartStudy, defs: StudioDefa
           kind: { type: "string", enum: [...kinds] },
           ...(readable.length
             ? {
-                count: { type: "integer", description: "Flashcards: 8, 12 or 24. Quiz: 4, 8 or 15 questions. Omit for the user's default." },
+                count: { type: "integer", description: "How many: flashcards up to 500, quiz questions up to 200 (big sets are written in batches across the material). Use the number the user asked for; omit for the user's default." },
                 difficulty: { type: "string", enum: ["easy", "medium", "hard"] },
                 focus: { type: "string", description: `Optional: what it should concentrate on, in a few words (max ${STUDY_FOCUS_MAX} characters).` },
                 report_type: { type: "string", enum: [...STUDY_REPORTS], description: "Reports only." },

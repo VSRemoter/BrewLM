@@ -15,6 +15,8 @@ let jobs: Job[] = [];
 const calls: AbortSignal[] = [];
 /** Finishes every model call still waiting. */
 let release: () => void = () => {};
+/** Once released, model calls answer straight away (the deck's answer check). */
+let released = false;
 const addArtifact = vi.fn(async () => {});
 const deleteChat = vi.fn(async () => {});
 const announceChanges = vi.fn();
@@ -138,10 +140,14 @@ vi.mock("./llm", () => ({
     calls.push(opts.signal);
     return new Promise<string>((resolve, reject) => {
       opts.signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+      // A well-formed quiz; the answer check that follows it (studyDeck.ts) answers at once.
+      const reply = '[{"question":"Which one?","options":["a","b"],"answerIndex":0}]';
+      if (released) return resolve("[]");
       const prev = release;
       release = () => {
         prev();
-        resolve('[{"q":"?","options":["a","b"],"answer":0}]');
+        released = true;
+        resolve(reply);
       };
     });
   },
@@ -159,7 +165,7 @@ vi.mock("./rag", () => ({
   isRetrievable: () => true,
   rankChunks: async () => [],
 }));
-vi.mock("./studioGrounding", () => ({ studioSystemPrompt: async () => "system" }));
+vi.mock("./studioGrounding", () => ({ studioSystemPrompt: async () => "system", deckSystemPrompts: async () => async () => "system" }));
 vi.mock("./media", () => ({}));
 vi.mock("./source", () => ({}));
 vi.mock("./research", () => ({}));
@@ -222,6 +228,7 @@ describe("phone job cancel", () => {
     jobs = [];
     calls.length = 0;
     release = () => {};
+    released = false;
     addArtifact.mockClear();
     announceChanges.mockClear();
   });
@@ -269,6 +276,7 @@ describe("phone chat delete", () => {
     jobs = [];
     calls.length = 0;
     release = () => {};
+    released = false;
     chats = new Set(["c1@nb"]);
     deleteChat.mockClear();
     announceChanges.mockClear();

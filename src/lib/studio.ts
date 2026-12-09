@@ -23,8 +23,12 @@ export type { Amount, AudioFormat, AudioLength, AudioMode, Difficulty, ReportTyp
 
 export interface FlashcardsOptions {
   amount: Amount;
+  /** An exact number of cards, overriding `amount` (up to MAX_FLASHCARDS). */
+  count?: number;
   difficulty: Difficulty;
   sourceIds: string[];
+  /** Pages, slides or times of each chosen source to use ("400-460", "0:30-1:15"); see sourceRange.ts. */
+  range?: string;
   description: string;
   /** Custom name for the saved artifact (falls back to the tool default). */
   title?: string;
@@ -32,8 +36,11 @@ export interface FlashcardsOptions {
 
 export interface QuizOptions {
   amount: Amount;
+  /** An exact number of questions, overriding `amount` (up to MAX_QUIZ_QUESTIONS). */
+  count?: number;
   difficulty: Difficulty;
   sourceIds: string[];
+  range?: string;
   description: string;
   /** Custom name for the saved artifact (falls back to the tool default). */
   title?: string;
@@ -41,6 +48,8 @@ export interface QuizOptions {
 
 export interface MindmapOptions {
   sourceIds: string[];
+  /** Pages, slides or times of each chosen source to use; see sourceRange.ts. */
+  range?: string;
   description: string;
   /** Custom name for the saved artifact (falls back to the tool default). */
   title?: string;
@@ -51,6 +60,8 @@ export interface AudioOptions {
   length: AudioLength;
   mode: AudioMode;
   sourceIds: string[];
+  /** Pages, slides or times of each chosen source to use; see sourceRange.ts. */
+  range?: string;
   description: string;
   /** Custom name for the saved artifact (falls back to the tool default). */
   title?: string;
@@ -62,6 +73,8 @@ export interface ReportOptions {
   type: ReportType;
   customPrompt: string;
   sourceIds: string[];
+  /** Pages, slides or times of each chosen source to use; see sourceRange.ts. */
+  range?: string;
   /** Custom name for the saved artifact (falls back to the report type label). */
   title?: string;
 }
@@ -79,6 +92,16 @@ export const QUIZ_COUNTS: Record<Amount, number> = {
   default: 8,
   more: 15,
 };
+
+/** Most cards / questions one run makes: a full exam-prep deck, written in batches (studyDeck.ts). */
+export const MAX_FLASHCARDS = 500;
+export const MAX_QUIZ_QUESTIONS = 200;
+
+/** A count the user typed, within 1…max; null when it isn't one. */
+export function clampCount(raw: unknown, max: number): number | null {
+  const n = Math.round(Number(raw));
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, max) : null;
+}
 
 export const AMOUNT_LABELS: Record<Amount, string> = {
   compact: "Compact",
@@ -146,24 +169,27 @@ const DIFFICULTY_HINTS: Record<Difficulty, { flashcards: string; quiz: string }>
   },
 };
 
+/** Where each card or question says it comes from, so it can be checked (studyDeck.ts) and looked up. */
+const SOURCE_FIELD = `"source": "the source title and page, slide or time it comes from, e.g. Robbins.pdf p. 412"`;
+
 export function buildFlashcardsPrompt(opts: FlashcardsOptions): string {
-  const count = FLASHCARD_COUNTS[opts.amount];
+  const count = clampCount(opts.count, MAX_FLASHCARDS) ?? FLASHCARD_COUNTS[opts.amount];
   return `Create exactly ${count} flashcards covering the most important concepts in my sources.
 Difficulty: ${opts.difficulty} — aim for ${DIFFICULTY_HINTS[opts.difficulty].flashcards}.${
     opts.description ? `\nFocus especially on: ${opts.description}.` : ""
   }
 Return ONLY a JSON array, no commentary, shaped exactly like:
-[{"front": "question or term", "back": "concise answer"}]`;
+[{"front": "question or term", "back": "concise answer", ${SOURCE_FIELD}}]`;
 }
 
 export function buildQuizPrompt(opts: QuizOptions): string {
-  const count = QUIZ_COUNTS[opts.amount];
+  const count = clampCount(opts.count, MAX_QUIZ_QUESTIONS) ?? QUIZ_COUNTS[opts.amount];
   return `Create exactly ${count} multiple-choice questions covering the most important concepts in my sources.
 Difficulty: ${opts.difficulty} — aim for ${DIFFICULTY_HINTS[opts.difficulty].quiz}.${
     opts.description ? `\nFocus especially on: ${opts.description}.` : ""
   }
 Return ONLY a JSON array, no commentary, shaped exactly like:
-[{"question": "...", "options": ["A", "B", "C", "D"], "answerIndex": 0, "explanation": "why the answer is correct"}]`;
+[{"question": "...", "options": ["A", "B", "C", "D"], "answerIndex": 0, "explanation": "why the answer is correct", ${SOURCE_FIELD}}]`;
 }
 
 /** Outline contract for mind maps (generation and revision) — see lib/mindmap.ts. */
