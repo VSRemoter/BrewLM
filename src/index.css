@@ -629,6 +629,11 @@ textarea {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+/* A citation of a source (citations.ts): opens it at the page, slide or time. */
+.md a.cite {
+  cursor: pointer;
+  text-decoration-style: dotted;
+}
 /* LLM-generated media: markdown images, svg fences, mermaid diagrams */
 .md img {
   display: block;

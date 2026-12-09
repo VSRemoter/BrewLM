@@ -31,6 +31,9 @@ import {
 import { cloneNotebook } from "../lib/share";
 import { ingestFiles } from "../lib/ingest";
 import { onSourcesChanged } from "../lib/sourceStatus";
+import { loadChatPick, saveChatPick } from "../lib/chatPick";
+import type { CiteTarget } from "../lib/citations";
+import SourceViewModal from "./SourceViewModal";
 import { fetchLinkContent } from "../lib/source";
 import type { Artifact, ArtifactKind, Chat, Notebook, Provider, Settings, Source, SourceType } from "../lib/types";
 import { MiniPlayerDock } from "./AudioPlayer";
@@ -284,6 +287,36 @@ export default function NotebookView({
   const refreshSources = useCallback(async () => {
     setSources(await listSources(notebook.id));
   }, [notebook.id]);
+
+  const [citeOpen, setCiteOpen] = useState<{ source: Source; target: CiteTarget } | null>(null);
+  /** A reply's citation clicked: that source, at the page, slide or time it names. */
+  const openCitation = useCallback(
+    (sourceId: string, target: CiteTarget) => {
+      const source = sources.find((s) => s.id === sourceId);
+      if (source) setCiteOpen({ source, target });
+    },
+    [sources]
+  );
+
+  /**
+   * The sources ticked for chat (Sources list checkboxes); null = all of them.
+   * Kept per notebook on this device.
+   */
+  const [chatPick, setChatPickState] = useState<ReadonlySet<string> | null>(() => loadChatPick(notebook.id));
+  useEffect(() => setChatPickState(loadChatPick(notebook.id)), [notebook.id]);
+  const setChatPick = useCallback(
+    (ids: ReadonlySet<string> | null) => {
+      setChatPickState(ids);
+      saveChatPick(notebook.id, ids);
+    },
+    [notebook.id]
+  );
+  // Ticks of sources that no longer exist don't count; none left ticked = all.
+  const livePick = useMemo(() => {
+    if (!chatPick) return null;
+    const ids = new Set(sources.filter((s) => chatPick.has(s.id)).map((s) => s.id));
+    return ids.size > 0 ? ids : null;
+  }, [chatPick, sources]);
 
   const refreshArtifacts = useCallback(async () => {
     setArtifacts(await listArtifacts(notebook.id));
@@ -605,6 +638,8 @@ export default function NotebookView({
       showDetails={settings.showDetails}
       readOnly={readOnly}
       onOpenSettings={onOpenSettings}
+      chatPick={livePick}
+      onChatPick={setChatPick}
     />
   );
   // Studio never sees the constitution — it governs chat only; Studio tools
@@ -748,6 +783,8 @@ export default function NotebookView({
       }}
       onAddNote={handleAddNote}
       onOpenNotebook={onOpenNotebook}
+      onOpenCitation={openCitation}
+      chatSourceIds={livePick}
       onAddLink={handleAddLink}
       onClearChat={() => handleDeleteChat(pane.chatId)}
       onReturnHome={onBack}
@@ -820,6 +857,18 @@ export default function NotebookView({
     />
   );
 
+  /** A source opened from a reply's citation, at the place it cites. */
+  const citeModal = citeOpen && (
+    <SourceViewModal
+      key={`${citeOpen.source.id}:${JSON.stringify(citeOpen.target)}`}
+      source={citeOpen.source}
+      target={citeOpen.target}
+      onClose={() => setCiteOpen(null)}
+      onChanged={refreshSources}
+      showDetails={settings.showDetails}
+    />
+  );
+
   const shareModal = shareOpen && (
     <ShareDialog
       notebookId={notebook.id}
@@ -882,6 +931,7 @@ export default function NotebookView({
         )}
         {pairModal}
         {shareModal}
+        {citeModal}
       </div>
     );
   }
@@ -892,6 +942,7 @@ export default function NotebookView({
       {sharedBanner}
       {pairModal}
       {shareModal}
+      {citeModal}
 
       {/* three panels; swapped, Sources and chats sit on the right and Studio on the left */}
       <div className={`flex min-h-0 flex-1 ${swapped ? "flex-row-reverse" : ""}`}>

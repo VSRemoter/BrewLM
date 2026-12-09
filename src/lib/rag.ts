@@ -17,10 +17,13 @@ import { platform } from "../platform";
 import {
   chunkEmbeddings,
   chunkRowsForNotebook,
+  chunkSignature,
   chunksForSource,
   getSetting,
   indexedSourceIds,
+  jsonEmbeddingBatch,
   replaceChunks,
+  setChunkEmbeddings,
   setSetting,
   sourceIndexed,
   sourceText,
@@ -37,6 +40,7 @@ import type { Settings, Source, SourceChunk } from "./types";
 import { addUsage, newUsageAccumulator, recordAccumulated } from "./usage";
 import { withRetry } from "./retry";
 import { setSourceStatus, sourceStatus } from "./sourceStatus";
+import { buildKeywordIndex, decodeVector, encodeVector, type KeywordIndex } from "./keywordIndex";
 
 const CHUNK_SIZE = 1200;
 const CHUNK_OVERLAP = 150;
@@ -432,7 +436,7 @@ async function indexNow(source: Source, settings: Settings | undefined, opts: { 
       seq: c.seq,
       page: c.page,
       text: c.text,
-      embedding: embeddings ? JSON.stringify(embeddings[i]) : "",
+      embedding: embeddings ? encodeVector(embeddings[i]) : "",
     }));
     await replaceChunks(chunks);
   } catch (e) {
@@ -531,13 +535,8 @@ async function vectorsFor(notebookId: string, rows: ChunkRow[]): Promise<Map<str
   const missing = rows.filter((r) => r.has_embedding && !known.has(r.id)).map((r) => r.id);
   if (missing.length > 0) {
     const fetched = await chunkEmbeddings(notebookId, missing.length > rows.length / 2 ? undefined : missing);
-    for (const { id, embedding } of fetched) {
-      try {
-        known.set(id, Float32Array.from(JSON.parse(embedding) as number[]));
-      } catch {
-        known.set(id, null); // corrupt embedding row — BM25 will cover it
-      }
-    }
+    // Compact or old JSON form; unreadable rows count as missing (BM25 covers them).
+    for (const { id, embedding } of fetched) known.set(id, decodeVector(embedding));
   }
   // Keep only live chunks, so deleted sources and old index versions don't pile up.
   const next = new Map<string, Float32Array | null>();
@@ -550,6 +549,56 @@ async function vectorsFor(notebookId: string, rows: ChunkRow[]): Promise<Map<str
     vectorCache.delete(old);
   }
   return next;
+}
+
+/* ------------------------------- chunk cache ------------------------------- */
+
+/**
+ * A notebook's chunks with their text, and the keyword index over them, kept
+ * while its chunk set stays the same (db.chunkSignature, a cheap check each
+ * message). A ten-textbook notebook used to be read out of the database and
+ * tokenized again on every message.
+ */
+const chunkCache = new Map<string, { sig: string; rows: ChunkRow[]; index: KeywordIndex }>();
+/** Notebooks kept (a big one is tens of MB of text): the most recently used. */
+const CHUNK_CACHE_NOTEBOOKS = 3;
+
+export async function notebookChunks(notebookId: string): Promise<{ rows: ChunkRow[]; index: KeywordIndex }> {
+  const sig = await chunkSignature(notebookId);
+  let hit = chunkCache.get(notebookId);
+  if (!hit || hit.sig !== sig) {
+    const rows = await chunkRowsForNotebook(notebookId);
+    hit = { sig, rows, index: buildKeywordIndex(rows.map((r) => r.text)) };
+  }
+  // Most recently used last; the oldest beyond the cap are let go.
+  chunkCache.delete(notebookId);
+  chunkCache.set(notebookId, hit);
+  for (const old of chunkCache.keys()) {
+    if (chunkCache.size <= CHUNK_CACHE_NOTEBOOKS) break;
+    chunkCache.delete(old);
+  }
+  return hit;
+}
+
+/**
+ * Rewrite search vectors still stored as JSON in the compact form
+ * (keywordIndex.ts encodeVector), a batch at a time, pausing between batches
+ * so the app stays responsive. Run once after start-up; a big library's
+ * index shrinks to about a thirteenth.
+ */
+export async function compactStoredEmbeddings(): Promise<number> {
+  let done = 0;
+  for (;;) {
+    const batch = await jsonEmbeddingBatch(100);
+    if (batch.length === 0) return done;
+    const rows = batch.map((r) => {
+      const v = decodeVector(r.embedding);
+      return { id: r.id, embedding: v ? encodeVector(v) : "" };
+    });
+    await setChunkEmbeddings(rows);
+    done += rows.length;
+    await new Promise((r) => setTimeout(r, 30));
+  }
 }
 
 /* -------------------------------- retrieval ------------------------------- */
@@ -656,12 +705,11 @@ const RRF_K = 60;
 export function retrievalOrder(
   live: ChunkRow[],
   vectorScores: (number | null)[] | null,
-  query: string
+  query: string,
+  /** BM25 scores already worked out for `live` (the notebook's kept index); computed here when absent. */
+  keyword?: ArrayLike<number>
 ): { boundary: ChunkRow[]; scored: { c: ChunkRow; score: number }[] } {
-  const bm25 = bm25Scores(
-    live.map((c) => c.text),
-    query
-  );
+  const bm25 = keyword ? Array.from(keyword) : bm25Scores(live.map((c) => c.text), query);
   const withVector = vectorScores ? vectorScores.filter((v) => v !== null).length : 0;
   const score = new Array<number>(live.length).fill(0);
   const ranked = new Array<boolean>(live.length).fill(false);
@@ -717,11 +765,17 @@ export async function rankChunks(
 ): Promise<RetrievedChunk[]> {
   const notebookId = sources[0]?.notebook_id;
   if (!notebookId || !query.trim()) return [];
-  const chunks = await chunkRowsForNotebook(notebookId);
+  const { rows: chunks, index } = await notebookChunks(notebookId);
   if (chunks.length === 0) return [];
   const byId = new Map(sources.map((s) => [s.id, s]));
-  const live = chunks.filter((c) => byId.has(c.source_id));
+  const at: number[] = [];
+  chunks.forEach((c, i) => {
+    if (byId.has(c.source_id)) at.push(i);
+  });
+  const live = at.map((i) => chunks[i]);
   if (live.length === 0) return [];
+  const all = index.score(query);
+  const keyword = at.map((i) => all[i]);
 
   const s = settings ?? (await loadSettings());
 
@@ -744,7 +798,7 @@ export async function rankChunks(
     }
   }
 
-  const { boundary, scored } = retrievalOrder(live, vectorScores, query);
+  const { boundary, scored } = retrievalOrder(live, vectorScores, query, keyword);
   // Boundary chunks FIRST: they must be packed before the ranked fill can
   // consume the whole budget — a positional question needs the document's
   // actual end/beginning, not whatever remains after relevance spending.

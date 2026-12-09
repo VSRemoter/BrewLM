@@ -9,6 +9,7 @@ import {
   Pencil,
   Pin,
   Plus,
+  Search,
   Type,
   Upload,
   X,
@@ -45,7 +46,13 @@ export default function SourcesPanel({
   showDetails = false,
   readOnly = false,
   onOpenSettings,
+  chatPick = null,
+  onChatPick,
 }: {
+  /** Sources ticked for chat; null = all of them. */
+  chatPick?: ReadonlySet<string> | null;
+  /** Tick or untick sources for chat (null = all). Absent: no checkboxes. */
+  onChatPick?: (ids: ReadonlySet<string> | null) => void;
   notebookId: string;
   sources: Source[];
   /** /constitution flag — off means the constitution is kept but ignored. */
@@ -73,6 +80,21 @@ export default function SourcesPanel({
   const [error, setError] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [query, setQuery] = useState("");
+  const [kind, setKind] = useState<KindFilter>("all");
+
+  /** Sources chat can read (not the constitution, which always applies). */
+  const pickable = sources.filter((s) => s.type !== "context");
+  const ticked = (id: string) => !chatPick || chatPick.has(id);
+  const toggleChat = (id: string) => {
+    if (!onChatPick) return;
+    const next = new Set(chatPick ?? pickable.map((s) => s.id));
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    // Chat always reads something: the last ticked source can't be unticked.
+    if (next.size === 0) return;
+    onChatPick(next.size === pickable.length ? null : next);
+  };
 
   const commitRename = async (s: Source) => {
     const t = renameDraft.trim();
@@ -86,9 +108,22 @@ export default function SourcesPanel({
   const hasConstitution = sources.some((s) => s.type === "context");
   // Constitution first (always), then pinned sources, then everything else —
   // stable sort keeps each group in its original created_at order.
-  const ordered = [...sources].sort(
+  const sorted = [...sources].sort(
     (a, b) =>
       Number(b.type === "context") - Number(a.type === "context") || b.pinned - a.pinned
+  );
+  // Search and type filter (shown once a notebook has enough sources to need them).
+  const searchable = sources.length >= SEARCH_FROM;
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const ordered = searchable
+    ? sorted.filter(
+        (s) =>
+          (kind === "all" || KIND_TYPES[kind].includes(s.type)) &&
+          words.every((w) => s.title.toLowerCase().includes(w))
+      )
+    : sorted;
+  const kindsHere = (Object.keys(KIND_TYPES) as Exclude<KindFilter, "all">[]).filter((k) =>
+    sources.some((s) => KIND_TYPES[k].includes(s.type))
   );
 
   /* ---------------------------- file ingestion ---------------------------- */
@@ -209,7 +244,58 @@ export default function SourcesPanel({
         }}
       />
 
+      {searchable && (
+        <div className="shrink-0 border-b border-edge-soft px-2.5 py-2">
+          <div className="flex items-center gap-2 rounded-lg border border-edge bg-panel px-2.5">
+            <Search size={13} className="shrink-0 text-ink-3" />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={`Search ${sources.length} sources`}
+              aria-label="Search sources"
+              className="h-8 min-w-0 flex-1 bg-transparent text-[12.5px] outline-none placeholder:text-ink-3"
+            />
+            {query && (
+              <button onClick={() => setQuery("")} className="rounded p-0.5 text-ink-3 hover:text-ink" aria-label="Clear search">
+                <X size={12} />
+              </button>
+            )}
+          </div>
+          {kindsHere.length > 1 && (
+            <div className="mt-1.5 flex flex-wrap gap-1" role="radiogroup" aria-label="Show">
+              {(["all", ...kindsHere] as KindFilter[]).map((k) => (
+                <button
+                  key={k}
+                  role="radio"
+                  aria-checked={kind === k}
+                  onClick={() => setKind(k)}
+                  className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors ${
+                    kind === k ? "border-accent bg-accent text-accent-ink" : "border-edge text-ink-3 hover:text-ink"
+                  }`}
+                >
+                  {KIND_LABEL[k]}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {onChatPick && chatPick && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-edge-soft px-3.5 py-1.5 text-[11.5px] text-ink-2">
+          <span className="min-w-0 flex-1 truncate">
+            Chat reads {chatPick.size} of {pickable.length} sources
+          </span>
+          <button onClick={() => onChatPick(null)} className="shrink-0 font-medium text-accent hover:underline">
+            Use all
+          </button>
+        </div>
+      )}
+
       <div className="stagger flex-1 overflow-y-auto p-2">
+        {searchable && ordered.length === 0 && (
+          <p className="mt-6 px-3 text-center text-[12.5px] text-ink-3">No sources match.</p>
+        )}
         {sources.length === 0 && !busy && (
           <div className="mt-10 px-3 text-center">
             <div className="mx-auto mb-3 flex h-9 w-9 items-center justify-center rounded-full bg-hover">
@@ -236,8 +322,23 @@ export default function SourcesPanel({
               key={s.id}
               className={`group mb-1 flex items-start gap-2.5 rounded-lg px-2.5 py-2 transition-colors hover:bg-hover-soft ${
                 isConstitution ? "border border-edge-soft bg-canvas" : ""
-              }`}
+              } ${onChatPick && !isConstitution && !ticked(s.id) ? "opacity-55" : ""}`}
             >
+              {onChatPick && !isConstitution && (
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={ticked(s.id)}
+                  aria-label={`Chat reads ${s.title}`}
+                  title={ticked(s.id) ? "Chat reads this source. Click to leave it out." : "Chat leaves this source out. Click to include it."}
+                  onClick={() => toggleChat(s.id)}
+                  className={`mt-[3px] flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border transition-colors ${
+                    ticked(s.id) ? "border-accent bg-accent text-accent-ink" : "border-ink-3/60 hover:border-ink-3"
+                  }`}
+                >
+                  {ticked(s.id) && <Check size={10} strokeWidth={3} />}
+                </button>
+              )}
               {isImage ? (
                 <img
                   src={mediaSrc(s.content)}
@@ -637,6 +738,33 @@ function LinkModal({
 }
 
 /* ------------------------------ source status ------------------------------ */
+
+/* ------------------------------ search & filter ----------------------------- */
+
+/** Sources in a notebook before its list gets a search box and type filters. */
+const SEARCH_FROM = 8;
+
+type KindFilter = "all" | "pdf" | "doc" | "audio" | "link" | "text" | "image";
+
+/** Which source types each filter shows ("Docs" covers Word, PowerPoint, Excel and ePub files). */
+const KIND_TYPES: Record<Exclude<KindFilter, "all">, Source["type"][]> = {
+  pdf: ["pdf"],
+  doc: ["file"],
+  audio: ["audio"],
+  link: ["link"],
+  text: ["text"],
+  image: ["image"],
+};
+
+const KIND_LABEL: Record<KindFilter, string> = {
+  all: "All",
+  pdf: "PDFs",
+  doc: "Docs & slides",
+  audio: "Recordings",
+  link: "Links",
+  text: "Notes",
+  image: "Images",
+};
 
 const TIP_KEY = "brewlm.tip.builtinTranscription";
 

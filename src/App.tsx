@@ -14,6 +14,7 @@ import { NARROW, useMediaQuery } from "./lib/usePhone";
 import SettingsPage from "./components/settings/SettingsPage";
 import { startJobRunner } from "./lib/jobRunner";
 import { migrateMedia } from "./lib/mediaMigration";
+import { compactStoredEmbeddings } from "./lib/rag";
 import { getSyncStatus, onRemoteChanges, startSync } from "./lib/sync";
 import { newNotebooksLocal } from "./lib/localOnly";
 import { cloneNotebook } from "./lib/share";
@@ -189,7 +190,13 @@ export default function App() {
           })
           .catch((e) => console.warn("source repair:", e))
           .then(() => migrateMedia())
-          .catch((e) => console.warn("media migration:", e));
+          .catch((e) => console.warn("media migration:", e))
+          // Search vectors kept as JSON by older versions → the compact form (one-time; resumes if interrupted).
+          .then(() => compactStoredEmbeddings())
+          .then((n) => {
+            if (n) console.info(`search: compacted ${n} stored vector(s)`);
+          })
+          .catch((e) => console.warn("vector compaction:", e));
         // Links of notebooks deleted for good stop working (also those deleted on another device).
         void startSync()
           .then(() => cleanUpShares())

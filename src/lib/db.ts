@@ -857,7 +857,7 @@ export async function replaceChunks(chunks: SourceChunk[]): Promise<void> {
   }
 }
 
-/** A chunk without its embedding (a few KB of JSON each): what ranking reads per message. */
+/** A chunk without its embedding: what ranking reads (once per change of the notebook's chunks, rag.ts). */
 export type ChunkRow = Omit<SourceChunk, "embedding"> & { has_embedding: number };
 
 export async function chunkRowsForNotebook(notebookId: string): Promise<ChunkRow[]> {
@@ -865,6 +865,39 @@ export async function chunkRowsForNotebook(notebookId: string): Promise<ChunkRow
   return d.select<ChunkRow[]>(
     "SELECT id, source_id, notebook_id, seq, page, text, (embedding != '') AS has_embedding FROM source_chunks WHERE notebook_id = $1 ORDER BY source_id, seq",
     [notebookId]
+  );
+}
+
+/**
+ * A fingerprint of a notebook's chunk set: per source, how many chunks, how
+ * many embedded, and its lowest and highest chunk id (ids are new on every
+ * re-index). Read without any chunk text, so checking it every message is
+ * cheap; rag.ts reloads the text only when it changes.
+ */
+export async function chunkSignature(notebookId: string): Promise<string> {
+  const d = await getDb();
+  const rows = await d.select<{ source_id: string; n: number; e: number; a: string; b: string }[]>(
+    "SELECT source_id, COUNT(*) AS n, SUM(embedding != '') AS e, MIN(id) AS a, MAX(id) AS b FROM source_chunks WHERE notebook_id = $1 GROUP BY source_id ORDER BY source_id",
+    [notebookId]
+  );
+  return rows.map((r) => `${r.source_id}:${r.n}:${r.e}:${r.a}:${r.b}`).join("|");
+}
+
+/** Chunks still holding search vectors as JSON (the old, ~13× larger form), a batch at a time. */
+export async function jsonEmbeddingBatch(limit: number): Promise<{ id: string; embedding: string }[]> {
+  const d = await getDb();
+  return d.select("SELECT id, embedding FROM source_chunks WHERE embedding LIKE '[%' LIMIT $1", [limit]);
+}
+
+/** Rewrite chunks' search vectors (compactStoredEmbeddings), many per statement. */
+export async function setChunkEmbeddings(rows: { id: string; embedding: string }[]): Promise<void> {
+  if (rows.length === 0) return;
+  const d = await getDb();
+  const cases = rows.map((_, i) => `WHEN $${i * 2 + 1} THEN $${i * 2 + 2}`).join(" ");
+  const ids = rows.map((_, i) => `$${rows.length * 2 + i + 1}`).join(", ");
+  await d.execute(
+    `UPDATE source_chunks SET embedding = CASE id ${cases} ELSE embedding END WHERE id IN (${ids})`,
+    [...rows.flatMap((r) => [r.id, r.embedding]), ...rows.map((r) => r.id)]
   );
 }
 

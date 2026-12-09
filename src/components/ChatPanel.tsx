@@ -96,6 +96,7 @@ import {
   type ScopeHint,
 } from "../lib/mentions";
 import { canPrewarm, isAbortError, prewarmCache, type LlmMessage, type StreamUsage } from "../lib/llm";
+import { citeTargetOf, linkCitations, type CiteTarget } from "../lib/citations";
 import { aiBlock, AI_TIERS, brewlmModelLabel, costLabel, costVsFast, loadAiConfig, TIER_DESCRIPTIONS } from "../lib/brewlmAi";
 import { AiBlockedNotice } from "./settings/BrewLmAi";
 import { CLOUD_BUDGET, contextBudget, ensureServerContext, type ContextBudget } from "../lib/local";
@@ -822,7 +823,7 @@ export function buildSystemParts(
     opts.role
       ? `# Rules\n${opts.role.rules}`
       : grounded
-      ? `# Default rules\n- Base answers on the user's sources first; say when something isn't covered.\n- Cite sources by title in parentheses, e.g. (Source: Week 4 lecture.pdf).\n- When a message references @Title, the user is pointing at that material — center the answer on it.\n- ${formatRules}`
+      ? `# Default rules\n- Base answers on the user's sources first; say when something isn't covered.\n- Cite sources by title in parentheses, with the page, slide or time when the excerpt shows one, e.g. (Source: Week 4 lecture.pdf, p. 12) or (Source: Lecture 3.m4a, 1:05:00).\n- When a message references @Title, the user is pointing at that material — center the answer on it.\n- ${formatRules}`
       : `# Default rules\n- Source grounding is OFF in this notebook: answer from your own knowledge. None of the user's documents were sent with this conversation — do not claim to have read or cite specific sources.\n- Only if a message references @Title has the user handed you material — then center the answer on it and cite it.\n- ${formatRules}`
   );
 
@@ -1018,6 +1019,8 @@ export default function ChatPanel({
   onAddNote,
   onAddLink,
   onOpenNotebook,
+  onOpenCitation,
+  chatSourceIds,
   onClearChat,
   onReturnHome,
   onSettingsChanged,
@@ -1062,6 +1065,13 @@ export default function ChatPanel({
   onAddLink: (url: string) => Promise<Source>;
   /** Go to another notebook (an @mention chip from another notebook). */
   onOpenNotebook?: (id: string) => void;
+  /** Open a source a reply cites, at the page, slide or time it names (citations.ts). */
+  onOpenCitation?: (sourceId: string, target: CiteTarget) => void;
+  /**
+   * The sources chat reads, ticked in the Sources list; null or absent = all
+   * of them. The constitution always applies.
+   */
+  chatSourceIds?: ReadonlySet<string> | null;
   /** /clear command — NotebookView deletes the active chat thread. */
   onClearChat: () => void | Promise<void>;
   /** /return command — NotebookView exits to the homepage. */
@@ -1367,6 +1377,16 @@ export default function ChatPanel({
   };
 
   const catalog = useMemo(() => buildMentionCatalog(sources, artifacts), [sources, artifacts]);
+  /** What chat reads: the sources ticked in the Sources list (all when none were picked), plus the constitution. */
+  const grounding = useMemo(
+    () => (chatSourceIds ? sources.filter((s) => s.type === "context" || chatSourceIds.has(s.id)) : sources),
+    [sources, chatSourceIds]
+  );
+  /** Titles a reply may cite, made into links (citations.ts). */
+  const citeSources = useMemo(
+    () => sources.filter((s) => s.type !== "context").map((s) => ({ id: s.id, title: s.title })),
+    [sources]
+  );
   /** Text sources' bodies — a reply already saved to Sources shows as saved. */
   const savedTexts = useMemo(
     () => new Set(sources.filter((s) => s.type === "text").map((s) => s.content)),
@@ -2386,8 +2406,8 @@ export default function ChatPanel({
     if (Date.now() - prewarmCheckedAt.current < 15_000) return;
     prewarmCheckedAt.current = Date.now();
     const grounded = (notebookGrounded ?? 1) !== 0;
-    if (!grounded || !wholeNotebookFits(sources, contextBudget(settings).sources)) return;
-    const { stable } = buildSystemParts(sources, [], undefined, {
+    if (!grounded || !wholeNotebookFits(grounding, contextBudget(settings).sources)) return;
+    const { stable } = buildSystemParts(grounding, [], undefined, {
       grounded,
       constitution: (notebookConstitutionOn ?? 1) !== 0,
       budget: contextBudget(settings),
@@ -2400,7 +2420,7 @@ export default function ChatPanel({
     void chatToolset({
       settings,
       apiKey: keyed,
-      sources,
+      sources: grounding,
       whole: true,
       grounded,
       study: studyActions ? onStudioCommand : undefined,
@@ -2913,14 +2933,15 @@ export default function ChatPanel({
     if (groundedNow) {
       try {
         // Media still lacking a transcript/description gets one first (usually a no-op).
-        await ensureMediaText(sources, settings);
-        whole = wholeNotebookFits(sources, contextBudget(settings).sources);
+        // Only the sources ticked for chat (all, unless the user picked some).
+        await ensureMediaText(grounding, settings);
+        whole = wholeNotebookFits(grounding, contextBudget(settings).sources);
         if (whole) {
           // Keep the index current for when the notebook outgrows the budget.
-          void ensureIndexed(sources, settings).catch(() => {});
+          void ensureIndexed(grounding, settings).catch(() => {});
         } else {
-          await ensureIndexed(sources, settings);
-          const ranked = await rankChunks(sources, text, settings, contextBudget(settings).sources);
+          await ensureIndexed(grounding, settings);
+          const ranked = await rankChunks(grounding, text, settings, contextBudget(settings).sources);
           const mentionedIds = new Set(
             mentioned.filter((m) => m.group === "source").map((m) => m.id)
           );
@@ -2940,12 +2961,12 @@ export default function ChatPanel({
       settings,
       budget: contextBudget(settings),
       localSources: sources,
-      inline: (m) => whole && m.group === "source" && !m.notebookId && sources.some((s) => s.id === m.id && isRetrievable(s)),
+      inline: (m) => whole && m.group === "source" && !m.notebookId && grounding.some((s) => s.id === m.id && isRetrievable(s)),
     }).catch((e) => {
       console.warn("mentions: prepare failed", e);
       return mentioned;
     });
-    const system = buildSystemParts(sources, preparedMentions, retrieved, { grounded: groundedNow, constitution: (notebookConstitutionOn ?? 1) !== 0, budget: contextBudget(settings), whole });
+    const system = buildSystemParts(grounding, preparedMentions, retrieved, { grounded: groundedNow, constitution: (notebookConstitutionOn ?? 1) !== 0, budget: contextBudget(settings), whole });
     markWarm(settings, system.stable);
 
     let acc = "";
@@ -2957,7 +2978,7 @@ export default function ChatPanel({
     const agentTools = await chatToolset({
       settings,
       apiKey: keyed,
-      sources,
+      sources: grounding,
       whole,
       grounded: groundedNow,
       fixedPrompt: isSummarize,
@@ -3408,6 +3429,8 @@ export default function ChatPanel({
                 reasoningOpen={showReasoning}
                 steps={stepsByMsg[m.id]}
                 onImageAction={streaming === null ? onImageAction : undefined}
+                citeSources={onOpenCitation ? citeSources : undefined}
+                onOpenCitation={onOpenCitation}
                 savedToSources={savedTexts.has(m.content)}
                 linkKeys={linkKeys}
                 onAddLink={onAddLink}
@@ -4521,6 +4544,8 @@ function Bubble({
   reasoningOpen = false,
   steps,
   onImageAction,
+  citeSources,
+  onOpenCitation,
   savedToSources,
   linkKeys,
   onAddLink,
@@ -4528,6 +4553,10 @@ function Bubble({
   onSaveMentionCopy,
   onOpenNotebook,
 }: {
+  /** The notebook's sources, so citations of them in a reply become links (citations.ts). */
+  citeSources?: { id: string; title: string }[];
+  /** Open a cited source at the page, slide or time it names. */
+  onOpenCitation?: (sourceId: string, target: CiteTarget) => void;
   /** Entrance fade; off for a reply that just finished streaming in place. */
   animate?: boolean;
   role: "user" | "assistant";
@@ -4572,8 +4601,12 @@ function Bubble({
     };
   }, [content]);
   const html = useMemo(
-    () => (role === "assistant" ? withLibraryImages(renderMarkdown(content)) : ""),
-    [role, content, imgTick] // imgTick: re-run once library URLs resolve
+    () => {
+      if (role !== "assistant") return "";
+      const out = withLibraryImages(renderMarkdown(content));
+      return citeSources?.length ? linkCitations(out, citeSources) : out;
+    },
+    [role, content, imgTick, citeSources] // imgTick: re-run once library URLs resolve
   );
   const fetchList = useMemo(() => (role === "assistant" ? parseFetchMessage(content) : null), [role, content]);
   if (fetchList) {
@@ -4625,6 +4658,13 @@ function Bubble({
           className={`md${onImageAction ? "" : " img-actions-off"}`}
           dangerouslySetInnerHTML={{ __html: html }}
           onClick={(e) => {
+            const cite = (e.target as HTMLElement).closest<HTMLElement>("[data-cite-source]");
+            const hit = cite ? citeTargetOf(cite) : null;
+            if (hit && onOpenCitation) {
+              e.preventDefault();
+              onOpenCitation(hit.sourceId, hit.target);
+              return;
+            }
             const btn = (e.target as HTMLElement).closest<HTMLElement>("[data-img-action]");
             if (!btn || !onImageAction) return;
             const id = btn.dataset.imgId!;

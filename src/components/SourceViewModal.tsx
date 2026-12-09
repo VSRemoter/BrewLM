@@ -6,7 +6,8 @@ import { deleteSource, updateSource } from "../lib/db";
 import { RECORDING_PENDING, recordingQueued } from "../lib/ingest";
 import { fmtItemStorage, useItemStorage } from "../lib/storage";
 import type { Source } from "../lib/types";
-import { textSections } from "../lib/textSections";
+import { sectionFor, textSections } from "../lib/textSections";
+import type { CiteTarget } from "../lib/citations";
 import { GhostButton, Modal, PrimaryButton } from "./ui";
 
 /** Words in `text`, counted without splitting it (a textbook is a million characters). */
@@ -32,9 +33,10 @@ function countWords(text: string): number {
  */
 const PAGED_VIEW_CHARS = 200_000;
 /** Read-only, one section at a time, with a box to jump to any section. */
-function PagedText({ text, tall = false }: { text: string; tall?: boolean }) {
+function PagedText({ text, tall = false, target }: { text: string; tall?: boolean; target?: CiteTarget }) {
   const sections = useMemo(() => textSections(text), [text]);
-  const [at, setAt] = useState(0);
+  // A cited page, slide or time opens on its section.
+  const [at, setAt] = useState(() => (target ? sectionFor(text, sections, target) : 0));
   const [jump, setJump] = useState("");
   const i = Math.min(at, sections.length - 1);
   const cur = sections[i];
@@ -101,12 +103,15 @@ export default function SourceViewModal({
   onClose,
   onChanged,
   showDetails = false,
+  target,
 }: {
   source: Source;
   onClose: () => void;
   onChanged: () => void;
   /** Response details setting: show the space the source takes. */
   showDetails?: boolean;
+  /** Opened from a citation: show this page, slide or time (and play a recording from it). */
+  target?: CiteTarget;
 }) {
   const [title, setTitle] = useState(source.title);
   const [content, setContent] = useState(source.content);
@@ -124,7 +129,19 @@ export default function SourceViewModal({
   const isMedia = source.type === "image" || source.type === "audio";
   const isTextLike = !isImage && !isAudio;
   // Too long to edit here: shown read-only in sections (the title can still change).
-  const paged = isTextLike && !isMedia && source.content.length > PAGED_VIEW_CHARS;
+  // Opened from a citation, it reads the same way, at the cited place.
+  const paged = isTextLike && !isMedia && (source.content.length > PAGED_VIEW_CHARS || !!target);
+  /** A cited time in a recording: start playing from it once it can. */
+  const seek = (el: HTMLAudioElement | null) => {
+    if (!el || target?.time === undefined || el.dataset.sought) return;
+    el.dataset.sought = "1";
+    const start = () => {
+      el.currentTime = target.time!;
+      void el.play().catch(() => {});
+    };
+    if (el.readyState >= 1) start();
+    else el.addEventListener("loadedmetadata", start, { once: true });
+  };
   const dirty =
     title.trim() !== source.title || content !== source.content;
 
@@ -198,7 +215,7 @@ export default function SourceViewModal({
             className="max-h-64 w-auto self-center rounded-lg border border-edge object-contain"
           />
         ) : isAudio ? (
-          <audio controls src={mediaSrc(source.content)} className="w-full" />
+          <audio ref={seek} controls src={mediaSrc(source.content)} className="w-full" />
         ) : null}
 
         {source.content === MEDIA_NOT_SHARED && (
@@ -214,8 +231,8 @@ export default function SourceViewModal({
             <span className="text-[11px] font-medium uppercase tracking-wide text-ink-3">
               What the AI sees
             </span>
-            {source.text && source.text.length > PAGED_VIEW_CHARS ? (
-              <PagedText text={source.text} />
+            {source.text && (source.text.length > PAGED_VIEW_CHARS || target) ? (
+              <PagedText text={source.text} target={target} />
             ) : source.text ? (
               <div className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-lg border border-edge bg-canvas px-3 py-2 text-[12px] leading-relaxed text-ink-2">
                 {source.text}
@@ -243,8 +260,12 @@ export default function SourceViewModal({
 
         {paged && (
           <>
-            <PagedText text={source.content} tall />
-            <p className="text-[11px] text-ink-3">Too long to edit here, so it opens read-only. You can still rename it.</p>
+            <PagedText text={source.content} tall target={target} />
+            <p className="text-[11px] text-ink-3">
+              {source.content.length > PAGED_VIEW_CHARS
+                ? "Too long to edit here, so it opens read-only. You can still rename it."
+                : "Opened at the place the reply cites. Open it from the Sources list to edit it."}
+            </p>
           </>
         )}
 
