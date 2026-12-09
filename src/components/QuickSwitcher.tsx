@@ -1,6 +1,6 @@
 import { Plus, Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { mediaSrc } from "../lib/blobs";
+import { ChatBackdrop } from "./ChatBackdrop";
 import type { Folder, Notebook } from "../lib/types";
 
 type Item = { kind: "notebook"; nb: Notebook } | { kind: "new"; title: string };
@@ -122,7 +122,7 @@ export default function QuickSwitcher({
               ) : (
                 <>
                   {item.nb.cover ? (
-                    <img src={mediaSrc(item.nb.cover)} alt="" className="h-6 w-6 shrink-0 rounded-md object-cover" />
+                    <ChatBackdrop value={item.nb.cover} animate={false} className="h-6 w-6 shrink-0 rounded-md object-cover" />
                   ) : (
                     <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-hover text-[11px] font-semibold uppercase text-ink-2">
                       {item.nb.title.trim()[0] ?? "·"}

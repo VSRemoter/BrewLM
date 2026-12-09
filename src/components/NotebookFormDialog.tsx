@@ -5,10 +5,10 @@
  */
 import { Check, Cloud, CloudOff, FolderClosed, House, ImagePlus, Palette, Trash2, Upload } from "lucide-react";
 import { useRef, useState } from "react";
-import { mediaSrc } from "../lib/blobs";
 import { COVER_STYLES, coverPreview, makeCover, type CoverStyle } from "../lib/covers";
 import { NOTEBOOK_COLORS, notebookTintStyle } from "../lib/notebookColors";
 import type { Folder } from "../lib/types";
+import { ChatBackdrop } from "./ChatBackdrop";
 import { GhostButton, Modal, PrimaryButton, PropertyRow, SelectMenu } from "./ui";
 
 export default function NotebookFormDialog({
@@ -19,6 +19,7 @@ export default function NotebookFormDialog({
   description,
   onDescriptionChange,
   cover,
+  coverError,
   onPickCover,
   onRemoveCover,
   folder,
@@ -36,6 +37,8 @@ export default function NotebookFormDialog({
   onDescriptionChange: (v: string) => void;
   /** Cover image (data URL or media ref); "" = none. */
   cover: string;
+  /** Why the last picked cover couldn't be used ("" or omitted = nothing to say). */
+  coverError?: string;
   onPickCover: (file: File) => void;
   onRemoveCover: () => void;
   /** Notebooks only: which folder it lives in ("" = none). */
@@ -77,7 +80,7 @@ export default function NotebookFormDialog({
         className="mb-2.5 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
       >
         <Upload size={14} strokeWidth={1.8} />
-        Upload an image…
+        Upload an image or GIF…
       </button>
       <p className="mb-1.5 px-0.5 text-[11.5px] text-ink-3">Or use a ready-made cover</p>
       <div className="grid grid-cols-4 gap-1.5" role="group" aria-label="Ready-made covers">
@@ -121,7 +124,7 @@ export default function NotebookFormDialog({
       >
         {cover ? (
           <div className="group relative mb-4 overflow-hidden rounded-lg border border-edge">
-            <img src={mediaSrc(cover)} alt="Cover" className="h-28 w-full object-cover" />
+            <ChatBackdrop value={cover} animate className="h-28 w-full object-cover" />
             {/* Shown on hover (always on touch screens, which have no hover). */}
             <div className="absolute right-2 bottom-2 flex gap-1 opacity-100 transition-opacity md:opacity-0 md:group-focus-within:opacity-100 md:group-hover:opacity-100">
               <button
@@ -157,10 +160,15 @@ export default function NotebookFormDialog({
           </div>
         )}
         {coverPicker}
+        {coverError && (
+          <p role="alert" className="mb-3 text-[12px] text-danger">
+            {coverError}
+          </p>
+        )}
         <input
           ref={fileRef}
           type="file"
-          accept="image/png,image/jpeg"
+          accept="image/png,image/jpeg,image/gif"
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0];

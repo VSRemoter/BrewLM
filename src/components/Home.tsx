@@ -24,9 +24,10 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type { Folder, Notebook } from "../lib/types";
-import { mediaSrc } from "../lib/blobs";
 import type { UpdateInfo } from "../lib/updates";
-import { fileToCoverDataUrl, formatTime } from "../lib/source";
+import { formatTime } from "../lib/source";
+import { CoverError, coverFromFile } from "../lib/covers";
+import { ChatBackdrop } from "./ChatBackdrop";
 import { usePhone } from "../lib/usePhone";
 import { BrewIcon } from "./BrewIcon";
 import { GhostButton, IconButton, Modal, PrimaryButton } from "./ui";
@@ -107,6 +108,7 @@ export default function Home({
   updateInfo,
   onDismissUpdate,
   trashRetentionDays = 0,
+  animateCovers,
 }: {
   notebooks: Notebook[];
   trashedNotebooks: Notebook[];
@@ -131,6 +133,8 @@ export default function Home({
   onUpdateDetails: (id: string, title: string, description: string) => void;
   onToggleStar: (id: string, starred: boolean) => void;
   onSetCover: (id: string, cover: string) => void;
+  /** Animated (GIF) covers move: the "Animate backgrounds" setting is on and the homepage is showing. */
+  animateCovers: boolean;
   /** Notebook color (notebookColors.ts id; "" = none). */
   onSetColor: (id: string, color: string) => void;
   onMoveNotebook: (id: string, folderId: string) => void;
@@ -153,6 +157,8 @@ export default function Home({
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [createCover, setCreateCover] = useState("");
+  /** Why the last picked cover couldn't be used (shown in the open dialog). */
+  const [coverError, setCoverError] = useState("");
   const [createColor, setCreateColor] = useState("");
   const [createFolderId, setCreateFolderId] = useState("");
   const [createLocal, setCreateLocal] = useState(false);
@@ -272,6 +278,7 @@ export default function Home({
     setCreateFolderId(viewing?.id ?? "");
     setCreateLocal(false);
     if (localOnly.enabled) void newNotebooksLocal().then(setCreateLocal).catch(() => {});
+    setCoverError("");
     setCreating(true);
   };
 
@@ -287,6 +294,7 @@ export default function Home({
   };
 
   const openEdit = (nb: Notebook) => {
+    setCoverError("");
     setEditing(nb);
     setEditTitle(nb.title);
     setEditDescription(nb.description);
@@ -317,18 +325,21 @@ export default function Home({
     setEditing(null);
   };
 
+  /** A picked cover: animated GIFs stay GIFs, other pictures become a compressed JPEG. */
   const pickCoverFile = async (set: (cover: string) => void, file: File | undefined) => {
     if (!file) return;
+    setCoverError("");
     try {
-      set(await fileToCoverDataUrl(file));
-    } catch {
-      /* non-image or unreadable — ignore */
+      set(await coverFromFile(file));
+    } catch (e) {
+      setCoverError(e instanceof CoverError ? e.message : "Couldn't read that image file.");
     }
   };
 
   /* ------------------------------ folder actions ------------------------------ */
 
   const openFolderModal = (folder: Folder | null) => {
+    setCoverError("");
     setFolderModal({ folder });
     setFolderName(folder?.name ?? "");
     setFolderDescription(folder?.description ?? "");
@@ -514,12 +525,7 @@ export default function Home({
         />
       )}
       {nb.cover && (
-        <img
-          src={mediaSrc(nb.cover)}
-          alt=""
-          draggable={false}
-          className="h-[64px] w-full shrink-0 object-cover"
-        />
+        <ChatBackdrop value={nb.cover} animate={animateCovers} className="h-[64px] w-full shrink-0 object-cover" />
       )}
       <div className={`flex min-h-0 flex-1 flex-col justify-between ${nb.cover ? "p-3" : "p-4"}`}>
         <div className="min-w-0">
@@ -551,10 +557,9 @@ export default function Home({
   /** List view: the notebook's cover, or a tile with its first letter. */
   const thumb = (cover: string, title: string, muted = false, color = "") =>
     cover ? (
-      <img
-        src={mediaSrc(cover)}
-        alt=""
-        draggable={false}
+      <ChatBackdrop
+        value={cover}
+        animate={animateCovers && !muted}
         className={`h-9 w-9 shrink-0 rounded-lg object-cover ${muted ? "opacity-60 grayscale" : ""}`}
       />
     ) : (
@@ -632,12 +637,7 @@ export default function Home({
         }`}
       >
         {f.cover && (
-          <img
-            src={mediaSrc(f.cover)}
-            alt=""
-            draggable={false}
-            className="h-[64px] w-full shrink-0 object-cover"
-          />
+          <ChatBackdrop value={f.cover} animate={animateCovers} className="h-[64px] w-full shrink-0 object-cover" />
         )}
         <div className={`flex min-h-0 flex-1 flex-col justify-between ${f.cover ? "p-3" : "p-4"}`}>
           <div className="flex min-w-0 items-start gap-2">
@@ -1435,6 +1435,7 @@ export default function Home({
           description={description}
           onDescriptionChange={setDescription}
           cover={createCover}
+          coverError={coverError}
           onPickCover={(f) => void pickCoverFile(setCreateCover, f)}
           onRemoveCover={() => setCreateCover("")}
           color={{ value: createColor, onChange: setCreateColor }}
@@ -1455,6 +1456,7 @@ export default function Home({
           description={editDescription}
           onDescriptionChange={setEditDescription}
           cover={editCover}
+          coverError={coverError}
           onPickCover={(f) => void pickCoverFile(setEditCover, f)}
           onRemoveCover={() => setEditCover("")}
           color={{ value: editColor, onChange: setEditColor }}
@@ -1479,6 +1481,7 @@ export default function Home({
           description={folderDescription}
           onDescriptionChange={setFolderDescription}
           cover={folderCover}
+          coverError={coverError}
           onPickCover={(f) => void pickCoverFile(setFolderCover, f)}
           onRemoveCover={() => setFolderCover("")}
           submitLabel={folderModal.folder ? "Save changes" : "Create folder"}

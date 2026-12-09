@@ -1,6 +1,6 @@
 import { Plus, X } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
-import { mediaSrc } from "../lib/blobs";
+import { ChatBackdrop } from "./ChatBackdrop";
 import { closeTab, moveTab, showTab, type TabsState } from "../lib/tabs";
 import type { Notebook } from "../lib/types";
 import { BrewIcon } from "./BrewIcon";
@@ -96,7 +96,7 @@ export default function TabStrip({
               } ${dragging === id ? "opacity-70" : ""}`}
             >
               {nb.cover ? (
-                <img src={mediaSrc(nb.cover)} alt="" draggable={false} className="h-4 w-4 shrink-0 rounded object-cover" />
+                <ChatBackdrop value={nb.cover} animate={false} className="h-4 w-4 shrink-0 rounded object-cover" />
               ) : (
                 <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded bg-edge text-[9.5px] font-semibold uppercase text-ink-2">
                   {nb.title.trim()[0] ?? "·"}

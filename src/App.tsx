@@ -327,6 +327,7 @@ export default function App() {
             updateInfo={updateInfo}
             onDismissUpdate={() => setUpdateInfo(null)}
             trashRetentionDays={settings.trashRetentionDays}
+            animateCovers={settings.animateBackgrounds && active === null}
             onOpen={(id, background) => openTab(id, background)}
             onSettings={() => setSettingsOpen(true)}
             onOpenLink={() => setLinkDialog({})}

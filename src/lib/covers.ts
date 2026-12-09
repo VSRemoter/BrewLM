@@ -3,6 +3,9 @@
  * pattern. The result is an ordinary JPEG file, so it goes through the same
  * path as an uploaded cover (compressed, stored, synced, shared).
  */
+import { putBlob } from "./blobs";
+import { isGif, parseGif } from "./gif";
+import { fileToCoverDataUrl } from "./source";
 
 export interface CoverStyle {
   id: string;
@@ -112,4 +115,40 @@ export async function makeCover(id: string): Promise<File> {
   const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", 0.9));
   if (!blob) throw new Error("couldn't draw the cover");
   return new File([blob], `${c.id}-cover.jpg`, { type: "image/jpeg" });
+}
+
+/** An animated GIF cover is kept as it is (every cover view, the phone's too, shows it as a picture), so it's held to this. */
+export const COVER_GIF_MAX_BYTES = 5 * 1024 * 1024;
+
+/** A problem with a picked cover worth showing the person as it is. */
+export class CoverError extends Error {}
+
+/** True for a GIF with more than one frame. */
+export function isAnimatedGif(bytes: Uint8Array): boolean {
+  if (!isGif(bytes)) return false;
+  try {
+    return parseGif(bytes).frames.length > 1;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A picked cover file → the value to save: an animated GIF is stored as it is
+ * (a stored file's reference); anything else becomes a compressed JPEG data URL.
+ */
+export async function coverFromFile(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (isAnimatedGif(bytes)) {
+    if (bytes.length > COVER_GIF_MAX_BYTES)
+      throw new CoverError(
+        `That GIF is ${Math.ceil(bytes.length / (1024 * 1024))} MB. Animated covers can be up to ${COVER_GIF_MAX_BYTES / (1024 * 1024)} MB.`
+      );
+    return putBlob(bytes, "gif");
+  }
+  try {
+    return await fileToCoverDataUrl(file);
+  } catch {
+    throw new CoverError("Couldn't read that image file.");
+  }
 }
