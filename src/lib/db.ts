@@ -817,15 +817,25 @@ export async function deleteSource(id: string): Promise<void> {
 
 /* ---------------------------- Source chunks (RAG) ---------------------------- */
 
-/** Replace a source's whole chunk set (re-index). Pass [] to just clear it. */
+/** Chunk rows per INSERT: 7 values each, well under SQLite's 999-variable floor. */
+const CHUNK_INSERT_ROWS = 50;
+
+/**
+ * Replace a source's whole chunk set (re-index). Rows go in 50 per statement:
+ * one statement per chunk meant thousands of round trips for a textbook (each
+ * a WebView↔Rust call on the desktop), and a longer window in which the
+ * source was only partly indexed.
+ */
 export async function replaceChunks(chunks: SourceChunk[]): Promise<void> {
   if (chunks.length === 0) return;
   const d = await getDb();
   await d.execute("DELETE FROM source_chunks WHERE source_id = $1", [chunks[0].source_id]);
-  for (const c of chunks) {
+  for (let i = 0; i < chunks.length; i += CHUNK_INSERT_ROWS) {
+    const batch = chunks.slice(i, i + CHUNK_INSERT_ROWS);
+    const rows = batch.map((_, j) => `(${Array.from({ length: 7 }, (_, k) => `$${j * 7 + k + 1}`).join(", ")})`);
     await d.execute(
-      "INSERT INTO source_chunks (id, source_id, notebook_id, seq, page, text, embedding) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-      [c.id, c.source_id, c.notebook_id, c.seq, c.page, c.text, c.embedding]
+      `INSERT INTO source_chunks (id, source_id, notebook_id, seq, page, text, embedding) VALUES ${rows.join(", ")}`,
+      batch.flatMap((c) => [c.id, c.source_id, c.notebook_id, c.seq, c.page, c.text, c.embedding])
     );
   }
 }
@@ -870,6 +880,13 @@ export async function chunksForSource(sourceId: string): Promise<SourceChunk[]> 
 }
 
 /** Source ids in this notebook that already have chunks (index-coverage check). */
+/** Whether a source has any chunks (is indexed). */
+export async function sourceIndexed(sourceId: string): Promise<boolean> {
+  const d = await getDb();
+  const rows = await d.select<unknown[]>("SELECT 1 FROM source_chunks WHERE source_id = $1 LIMIT 1", [sourceId]);
+  return rows.length > 0;
+}
+
 export async function indexedSourceIds(notebookId: string): Promise<Set<string>> {
   const d = await getDb();
   const rows = await d.select<{ source_id: string }[]>(

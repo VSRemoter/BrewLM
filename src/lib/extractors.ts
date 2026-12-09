@@ -84,7 +84,48 @@ function cap(text: string): string {
 
 /* --------------------------------- OOXML ---------------------------------- */
 
-/** .pptx — slides live at ppt/slides/slideN.xml, text in <a:t> runs. */
+/** Placeholders on a notes page that aren't the speaker's notes (slide picture, number, header, footer, date). */
+const NOT_NOTES_PH = new Set(["sldImg", "sldNum", "hdr", "ftr", "dt"]);
+
+/**
+ * The notes page a slide links to (ppt/slides/_rels/slideN.xml.rels →
+ * ../notesSlides/notesSlideK.xml). K needn't match N, so the link is followed
+ * rather than guessed.
+ */
+function notesPartFor(entries: Record<string, Uint8Array>, slideNum: number, decoder: TextDecoder): string | null {
+  const rels = entries[`ppt/slides/_rels/slide${slideNum}.xml.rels`];
+  if (!rels) return null;
+  for (const rel of Array.from(parseXml(decoder.decode(rels)).getElementsByTagNameNS("*", "Relationship"))) {
+    if (!/\/notesSlide$/.test(rel.getAttribute("Type") ?? "")) continue;
+    const target = rel.getAttribute("Target") ?? "";
+    // Relative to ppt/slides/, or absolute from the package root.
+    const path = target.startsWith("/")
+      ? target.slice(1)
+      : new URL(target, "http://x/ppt/slides/").pathname.slice(1);
+    return entries[path] ? path : null;
+  }
+  return null;
+}
+
+/** The speaker's notes on a notes page: every text shape but the slide picture, number, header, footer and date. */
+function speakerNotes(xml: string): string[] {
+  const out: string[] = [];
+  for (const sp of Array.from(parseXml(xml).getElementsByTagNameNS("*", "sp"))) {
+    const ph = sp.getElementsByTagNameNS("*", "ph")[0];
+    if (ph && NOT_NOTES_PH.has(ph.getAttribute("type") ?? "")) continue;
+    for (const p of Array.from(sp.getElementsByTagNameNS("*", "p"))) {
+      const line = runsText(p).trim();
+      if (line) out.push(line);
+    }
+  }
+  return out;
+}
+
+/**
+ * .pptx — slides live at ppt/slides/slideN.xml, text in <a:t> runs. Each
+ * slide's speaker notes (its notesSlide part) follow its text: lecturers
+ * often put the explanation there rather than on the slide.
+ */
 function extractPptxText(bytes: Uint8Array): string {
   const entries = unzipText(bytes);
   const decoder = new TextDecoder();
@@ -97,7 +138,13 @@ function extractPptxText(bytes: Uint8Array): string {
   const parts: string[] = [];
   for (const slide of slides) {
     const paras = paragraphLines(parseXml(slide.xml));
-    if (paras.length) parts.push(`[Slide ${slide.num}]\n${paras.join("\n")}`);
+    const notesPart = notesPartFor(entries, slide.num, decoder);
+    const notes = notesPart ? speakerNotes(decoder.decode(entries[notesPart])) : [];
+    if (paras.length === 0 && notes.length === 0) continue;
+    let part = `[Slide ${slide.num}]`;
+    if (paras.length) part += `\n${paras.join("\n")}`;
+    if (notes.length) part += `\nSpeaker notes:\n${notes.join("\n")}`;
+    parts.push(part);
   }
   return cap(parts.join("\n\n"));
 }

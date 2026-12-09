@@ -77,11 +77,21 @@ export async function extractPdfText(file: Blob): Promise<string> {
 }
 
 async function extractPdfBytes(data: Uint8Array): Promise<string> {
-  const pdf = await pdfjs.getDocument({ data }).promise;
+  // Destroyed when done (or failed): pdf.js otherwise keeps every document it
+  // opened, fonts and all, alive in its worker for the rest of the session.
+  const task = pdfjs.getDocument({ data });
+  try {
+    return await pdfText(await task.promise);
+  } finally {
+    await task.destroy().catch(() => {});
+  }
+}
+
+async function pdfText(pdf: pdfjs.PDFDocumentProxy): Promise<string> {
   const parts: string[] = [];
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
-    const tc = await page.getTextContent();
+    const tc = await page.getTextContent().finally(() => page.cleanup());
     const items: unknown[] = Array.isArray(tc?.items) ? tc.items : [];
     const text = items
       .map((item) =>

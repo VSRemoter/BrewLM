@@ -22,6 +22,7 @@ import {
   indexedSourceIds,
   replaceChunks,
   setSetting,
+  sourceIndexed,
   sourceText,
   unembeddedSourceIds,
   uid,
@@ -321,8 +322,8 @@ async function mapPool<T, R>(items: T[], size: number, fn: (item: T) => Promise<
 
 /* -------------------------------- indexing -------------------------------- */
 
-/** Session-level guards against duplicate work / retry storms. */
-const inFlight = new Set<string>();
+/** Indexing under way, by source id: a second request for the same source waits for it. */
+const inFlight = new Map<string, Promise<void>>();
 /** Backfill attempts: `sourceId:providerFingerprint` — once per key per session. */
 const backfillAttempts = new Set<string>();
 
@@ -331,16 +332,27 @@ const backfillAttempts = new Set<string>();
  * With `onlyIfEmbeddable` (backfill mode): requires a configured embeddings
  * provider, and a failed embed leaves any existing BM25 chunks untouched.
  */
-export async function indexSource(
+export function indexSource(
   source: Source,
   settings?: Settings,
   opts: { onlyIfEmbeddable?: boolean } = {}
 ): Promise<void> {
-  if (!isRetrievable(source) || inFlight.has(source.id)) return;
+  if (!isRetrievable(source)) return Promise.resolve();
+  // Already being indexed (e.g. from the background queue): a prompt waiting
+  // on it gets the finished index rather than none.
+  const running = inFlight.get(source.id);
+  if (running) return running;
+  const job: Promise<void> = indexNow(source, settings, opts).finally(() => {
+    if (inFlight.get(source.id) === job) inFlight.delete(source.id);
+  });
+  inFlight.set(source.id, job);
+  return job;
+}
+
+async function indexNow(source: Source, settings: Settings | undefined, opts: { onlyIfEmbeddable?: boolean }): Promise<void> {
   const s = settings ?? (await loadSettings());
   // Backfill is pointless with no provider — and a storm guard relies on it.
   if (opts.onlyIfEmbeddable && embedTargets(s).length === 0) return;
-  inFlight.add(source.id);
   try {
     const raw = chunkText(sourceText(source));
     if (raw.length === 0) return;
@@ -362,8 +374,26 @@ export async function indexSource(
     await replaceChunks(chunks);
   } catch (e) {
     console.warn("rag: failed to index", source.title, e);
-  } finally {
-    inFlight.delete(source.id);
+  }
+}
+
+/** New sources waiting to be indexed, one after another. */
+let indexQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Chunk + embed newly added sources in the background, one at a time: twenty
+ * files dropped at once would otherwise all embed and write together, into
+ * the embedding provider's rate limits. A source a prompt has indexed in the
+ * meantime (ensureIndexed) is skipped.
+ */
+export function indexInBackground(sources: Source[]): void {
+  for (const src of sources) {
+    indexQueue = indexQueue
+      .then(async () => {
+        if (!isRetrievable(src) || (await sourceIndexed(src.id))) return;
+        await indexSource(src);
+      })
+      .catch(() => {});
   }
 }
 
@@ -412,6 +442,8 @@ export async function ensureIndexed(sources: Source[], settings?: Settings): Pro
  * re-index, so a stale entry can't be served for new text.
  */
 const vectorCache = new Map<string, Map<string, Float32Array | null>>();
+/** Notebooks whose vectors stay parsed (a big one is a few MB): the most recently used. */
+const VECTOR_CACHE_NOTEBOOKS = 4;
 
 async function vectorsFor(notebookId: string, rows: ChunkRow[]): Promise<Map<string, Float32Array | null>> {
   const known = vectorCache.get(notebookId) ?? new Map<string, Float32Array | null>();
@@ -429,7 +461,13 @@ async function vectorsFor(notebookId: string, rows: ChunkRow[]): Promise<Map<str
   // Keep only live chunks, so deleted sources and old index versions don't pile up.
   const next = new Map<string, Float32Array | null>();
   for (const r of rows) next.set(r.id, r.has_embedding ? known.get(r.id) ?? null : null);
+  // Most recently used last; the oldest notebooks beyond the cap are dropped.
+  vectorCache.delete(notebookId);
   vectorCache.set(notebookId, next);
+  for (const old of vectorCache.keys()) {
+    if (vectorCache.size <= VECTOR_CACHE_NOTEBOOKS) break;
+    vectorCache.delete(old);
+  }
   return next;
 }
 
@@ -518,6 +556,71 @@ function freshChunks(live: ChunkRow[], sources: Source[]): ChunkRow[] {
   );
 }
 
+/** Reciprocal-rank fusion constant: the usual 60, so neither list's top hit drowns the other's. */
+const RRF_K = 60;
+
+/**
+ * Chunks ranked for `query`, best first, and the boundary chunks a
+ * positional question needs.
+ *
+ * With embeddings on at least half the chunks, meaning (vectors) and exact
+ * words (BM25) are fused by reciprocal rank: embeddings blur rare terms (a
+ * drug, a gene, a statute number) that BM25 ranks first, and BM25 misses
+ * paraphrase. Otherwise BM25 alone. `vectorScores[i]` is live[i]'s cosine,
+ * null when it has no comparable vector.
+ *
+ * The boundary chunks come from the TOP-ranked sources, so this runs after
+ * ranking: chunk rows arrive ordered by source id, not relevance.
+ */
+export function retrievalOrder(
+  live: ChunkRow[],
+  vectorScores: (number | null)[] | null,
+  query: string
+): { boundary: ChunkRow[]; scored: { c: ChunkRow; score: number }[] } {
+  const bm25 = bm25Scores(
+    live.map((c) => c.text),
+    query
+  );
+  const withVector = vectorScores ? vectorScores.filter((v) => v !== null).length : 0;
+  const score = new Array<number>(live.length).fill(0);
+  const ranked = new Array<boolean>(live.length).fill(false);
+  /** Adds 1/(k + rank) for each index in `order` (best first). */
+  const fuse = (order: number[]) =>
+    order.forEach((i, rank) => {
+      score[i] += 1 / (RRF_K + rank + 1);
+      ranked[i] = true;
+    });
+  const byScore = (values: (number | null)[]) =>
+    values
+      .map((v, i) => ({ v, i }))
+      .filter((x): x is { v: number; i: number } => x.v !== null)
+      .sort((a, b) => b.v - a.v)
+      .map((x) => x.i);
+
+  const keywordHits = byScore(bm25.map((v) => (v > 0 ? v : null)));
+  if (vectorScores && withVector >= live.length * 0.5) {
+    fuse(byScore(vectorScores));
+    fuse(keywordHits);
+  } else {
+    // Too few embeddings (none yet, or another model's): BM25 alone.
+    keywordHits.forEach((i) => {
+      score[i] = bm25[i];
+      ranked[i] = true;
+    });
+  }
+  const scored = live
+    .map((c, i) => ({ c, score: score[i], i }))
+    .filter((x) => ranked[x.i])
+    .sort((a, b) => b.score - a.score)
+    .map(({ c, score }) => ({ c, score }));
+  const boundary = boundaryChunks(
+    live,
+    scored.map((x) => x.c.source_id),
+    query
+  );
+  return { boundary, scored };
+}
+
 /**
  * The most relevant chunks for `query`, capped by total characters.
  * Positional queries (last/first/end…) additionally get the document's
@@ -540,44 +643,26 @@ export async function rankChunks(
   if (live.length === 0) return [];
 
   const s = settings ?? (await loadSettings());
-  const scored: { c: (typeof live)[number]; score: number }[] = [];
 
-  // Vector path — only when both sides can be embedded. The query embedding
+  // Vector scores — only when both sides can be embedded. The query embedding
   // and the stored vectors load in parallel.
+  let vectorScores: (number | null)[] | null = null;
   if (live.some((c) => c.has_embedding)) {
     const [qv, vectors] = await Promise.all([
       embedAll([query.slice(0, 2000)], s).then((v) => v?.[0]),
       vectorsFor(notebookId, live),
     ]);
     if (qv) {
-      for (const c of live) {
+      // Vectors from a different embedding model (e.g. cloud vs local) aren't
+      // comparable; they count as missing.
+      vectorScores = live.map((c) => {
         const v = vectors.get(c.id);
-        // Vectors from a different embedding model (e.g. cloud vs local) aren't
-        // comparable; skip them and let BM25 take over if too few remain.
-        if (!v || v.length !== qv.length) continue;
-        scored.push({ c, score: cosine(qv, v) });
-      }
+        return v && v.length === qv.length ? cosine(qv, v) : null;
+      });
     }
   }
 
-  const boundary = boundaryChunks(
-    live,
-    scored.map((x) => x.c.source_id),
-    query
-  );
-
-  // BM25 fallback (also when some chunks lack embeddings).
-  if (scored.length < live.length * 0.5) {
-    scored.length = 0;
-    bm25Scores(
-      live.map((c) => c.text),
-      query
-    ).forEach((score, i) => {
-      if (score > 0) scored.push({ c: live[i], score });
-    });
-  }
-
-  scored.sort((a, b) => b.score - a.score);
+  const { boundary, scored } = retrievalOrder(live, vectorScores, query);
   // Boundary chunks FIRST: they must be packed before the ranked fill can
   // consume the whole budget — a positional question needs the document's
   // actual end/beginning, not whatever remains after relevance spending.
@@ -635,6 +720,21 @@ const NOTE_MAX_TOKENS = 16_000;
 const NOTE_THINKING_BUDGET = 2000;
 /** Words per note never go below this, however many groups share the target. */
 const MIN_NOTE_WORDS = 150;
+/** Notes squeezed below this are just cut, not condensed again: too short to be worth a call. */
+const MIN_CONDENSED_NOTES = 600;
+
+/**
+ * The model that writes notes. On BrewLM AI it's the config's background
+ * model, cheap whatever tier chat runs on: a big notebook takes hundreds of
+ * note calls, which on Best would spend much of a month's allowance at once.
+ * Otherwise the user's own model (their key, their choice).
+ */
+export function noteModel(settings: Settings): string {
+  return settings.provider === "brewlm" ? aiConfigNow().roles.background : settings.model;
+}
+
+/** Note calls in flight at once: a local server runs one at a time anyway. */
+const condensePool = (settings: Settings) => (settings.provider === "local" ? 1 : CONDENSE_POOL);
 
 interface CondenseItem {
   label: string;
@@ -699,12 +799,12 @@ async function condenseTo(
     // ~6.5 characters a word: each note gets its share of the target.
     const words = Math.max(MIN_NOTE_WORDS, Math.min(1200, Math.floor(targetChars / groups.length / 6.5)));
 
-    const next = await mapPool(groups, CONDENSE_POOL, async (g) => {
+    const next = await mapPool(groups, condensePool(settings), async (g) => {
       const note = (
         await complete({
           provider: settings.provider,
           apiKey: activeKey(settings),
-          model: settings.model,
+          model: noteModel(settings),
           thinking: settings.thinking,
           thinkingBudget: NOTE_THINKING_BUDGET,
           maxOutput: settings.maxOutput,
@@ -843,27 +943,42 @@ async function notebookNotesOnce(
   // dozens of phantom generations.
   const acc = newUsageAccumulator();
   try {
+    // Room each source's notes will get once they're all together, judged from
+    // the longest its notes can be. A source whose share is too small for
+    // notes worth writing (a small local window over a big notebook: a few
+    // dozen characters each) gets its opening instead: reading all of it
+    // would cost hundreds of calls for notes cut to that length anyway.
+    const room = targetChars - textual.reduce((n, s) => n + notesHeading(s.title).length + 2, 0);
+    const planned = shareNotes(
+      textual.map((src) => Math.min(sourceText(src).length, sourceNoteTarget(sourceText(src).length))),
+      room
+    );
     let done = 0;
     const phase = () =>
       onPhase?.(`Taking notes on every source — ${done} of ${textual.length}…`);
     phase();
-    const perSource = await mapPool(textual, settings.provider === "local" ? 1 : SOURCE_POOL, async (src) => {
-      const text = await sourceNotes(src, settings, acc, signal);
-      done++;
-      phase();
-      return text;
-    });
+    const perSource = await mapPool(
+      textual.map((src, i) => ({ src, i })),
+      settings.provider === "local" ? 1 : SOURCE_POOL,
+      async ({ src, i }) => {
+        const text = sourceText(src);
+        const skip = text.length > planned[i] && planned[i] < MIN_CONDENSED_NOTES;
+        const notes = skip ? text.slice(0, planned[i]) : await sourceNotes(src, settings, acc, signal);
+        done++;
+        phase();
+        return notes;
+      }
+    );
     // Too long together (a very big notebook, or a small local window):
     // shorten the longest sources' notes to their share; every source stays in.
-    const room = targetChars - textual.reduce((n, s) => n + notesHeading(s.title).length + 2, 0);
     const shares = shareNotes(perSource.map((t) => t.length), room);
     const fitted = await mapPool(
       perSource.map((text, i) => ({ text, i })),
-      CONDENSE_POOL,
+      condensePool(settings),
       async ({ text, i }) => {
         const share = shares[i];
         if (text.length <= share) return text;
-        if (share < 600) return text.slice(0, share);
+        if (share < MIN_CONDENSED_NOTES) return text.slice(0, share);
         return (await condenseTo([{ label: textual[i].title, text }], settings, share, acc, signal)).slice(0, share);
       }
     );
@@ -875,7 +990,7 @@ async function notebookNotesOnce(
     }
     return notes;
   } finally {
-    void recordAccumulated("studio", settings.provider, settings.model, acc);
+    void recordAccumulated("studio", settings.provider, noteModel(settings), acc);
   }
 }
 

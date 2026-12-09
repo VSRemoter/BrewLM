@@ -4,7 +4,7 @@ import { MAX_SYNC_FILE_BYTES, putBlob } from "./blobs";
 import { addSource } from "./db";
 import { extractFileText } from "./extractors";
 import { describeImage, TRANSCRIPT_ONLY, transcribeAudio } from "./media";
-import { indexSource } from "./rag";
+import { indexInBackground } from "./rag";
 import { loadSettings } from "./settings";
 import { classifyFile, extractPdfText, readFileAsDataUrl } from "./source";
 import type { Source } from "./types";
@@ -127,9 +127,9 @@ export async function ingestFiles(
     }
   }
   onBusy?.(null);
-  // Chunk + embed new sources in the background so their content is fully
-  // searchable by the time the first question lands (failures are silent —
-  // the lazy ensureIndexed path retries before the next prompt).
-  for (const s of added) void indexSource(s);
+  // Chunk + embed new sources in the background, one at a time, so their
+  // content is searchable by the time the first question lands (failures are
+  // silent — the lazy ensureIndexed path retries before the next prompt).
+  indexInBackground(added);
   return { added, errors };
 }

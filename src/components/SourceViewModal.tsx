@@ -1,11 +1,28 @@
 import { Landmark, Link2, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useDeferredValue, useMemo, useState } from "react";
 import { isMediaValue, mediaSrc } from "../lib/blobs";
 import { MEDIA_NOT_SHARED } from "../lib/share";
 import { deleteSource, updateSource } from "../lib/db";
 import { fmtItemStorage, useItemStorage } from "../lib/storage";
 import type { Source } from "../lib/types";
 import { GhostButton, Modal, PrimaryButton } from "./ui";
+
+/** Words in `text`, counted without splitting it (a textbook is a million characters). */
+function countWords(text: string): number {
+  let words = 0;
+  let inWord = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    // Whitespace as /\s/ sees it in practice: space, tab, newlines, NBSP and the Unicode spaces.
+    const space = c === 32 || (c >= 9 && c <= 13) || c === 160 || c === 0xfeff || (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0x1680;
+    if (space) inWord = false;
+    else if (!inWord) {
+      inWord = true;
+      words++;
+    }
+  }
+  return words;
+}
 
 export default function SourceViewModal({
   source,
@@ -22,6 +39,10 @@ export default function SourceViewModal({
   const [title, setTitle] = useState(source.title);
   const [content, setContent] = useState(source.content);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  // Counted from a deferred copy, and only when the text changes: typing in a
+  // big source (or in the title) stays responsive.
+  const deferredContent = useDeferredValue(content);
+  const words = useMemo(() => countWords(deferredContent), [deferredContent]);
   const storage = useItemStorage("source", source.id, showDetails, source.content);
   const storageLine = storage ? fmtItemStorage(storage) : "";
 
@@ -76,7 +97,7 @@ export default function SourceViewModal({
           {isTextLike && (
             <span>
               {content.length.toLocaleString()} chars ·{" "}
-              {content.trim().split(/\s+/).filter(Boolean).length.toLocaleString()} words
+              {words.toLocaleString()} words
             </span>
           )}
           {source.mime && !isImage && !isAudio && source.type === "link" && (

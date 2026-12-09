@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("../platform", () => ({ platform: {} }));
 vi.mock("./settings", () => ({ loadSettings: vi.fn(async () => ({ keepRecordings: true })) }));
 vi.mock("./db", () => ({ addSource: vi.fn() }));
-vi.mock("./rag", () => ({ indexSource: vi.fn() }));
+vi.mock("./rag", () => ({ indexInBackground: vi.fn() }));
 vi.mock("./media", () => ({ describeImage: vi.fn(), transcribeAudio: vi.fn(), TRANSCRIPT_ONLY: "" }));
 vi.mock("./extractors", () => ({ extractFileText: vi.fn(), MAX_SOURCE_CHARS: 1 }));
 

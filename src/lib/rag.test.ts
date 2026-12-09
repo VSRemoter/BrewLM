@@ -1,10 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ChunkRow } from "./db";
 import type { Source } from "./types";
 
 /** Every note call the model got, with the signal it was sent. */
 const calls: AbortSignal[] = [];
 /** The prompt of every note call. */
 const prompts: string[] = [];
+/** The model of every note call. */
+const models: string[] = [];
 /** Answer note calls at once (true) or hold them until release() (false). */
 let instant = false;
 /** The settings table, for the notes cache. */
@@ -34,9 +37,10 @@ vi.mock("./usage", () => ({
   recordAccumulated: async () => {},
 }));
 vi.mock("./llm", () => ({
-  complete: (opts: { signal?: AbortSignal; messages: { content: string }[] }) => {
+  complete: (opts: { signal?: AbortSignal; model: string; messages: { content: string }[] }) => {
     const signal = opts.signal!;
     calls.push(signal);
+    models.push(opts.model);
     prompts.push(opts.messages[0].content);
     if (instant) return Promise.resolve("notes");
     return new Promise<string>((resolve, reject) => {
@@ -51,7 +55,8 @@ vi.mock("./llm", () => ({
   },
 }));
 
-const { embedTargets, excerptByRelevance, notebookNotes, shareNotes, sourceNoteTarget } = await import("./rag");
+const { embedTargets, excerptByRelevance, notebookNotes, retrievalOrder, shareNotes, sourceNoteTarget } = await import("./rag");
+const { aiConfigNow } = await import("./brewlmAi");
 
 let n = 0;
 /** `count` sources of `chars` each (20k: over a source's note target, so the model is called). */
@@ -129,8 +134,42 @@ describe("notebookNotes coverage", () => {
   beforeEach(() => {
     calls.length = 0;
     prompts.length = 0;
+    models.length = 0;
     instant = true;
     store.clear();
+  });
+
+  it("writes notes on the user's own model with their own key", async () => {
+    await notesFor(notebook(2));
+    expect(models).toEqual(["m", "m"]);
+  });
+
+  it("writes notes on BrewLM AI's cheap background model, whatever tier chat uses", async () => {
+    const sources = notebook(2);
+    await notebookNotes(sources[0].notebook_id, sources, { provider: "brewlm", model: "openai/gpt-6.1-sol" } as never, TARGET);
+    expect(models).toHaveLength(2);
+    expect(models.every((m) => m === aiConfigNow().roles.background)).toBe(true);
+    expect(aiConfigNow().roles.background).not.toBe("openai/gpt-6.1-sol");
+  });
+
+  it("makes no calls when each source's share is too small for notes worth writing", async () => {
+    // A small local window over a big notebook: ~100 characters each.
+    const sources = notebook(36);
+    const target = sources.reduce((n, s) => n + `### ${s.title}\n`.length + 2, 0) + 36 * 100;
+    const notes = await notebookNotes(sources[0].notebook_id, sources, settings, target);
+    expect(calls).toHaveLength(0);
+    for (const s of sources) expect(notes).toContain(`### ${s.title}\n${s.content.slice(0, 100)}`);
+    expect(notes.length).toBeLessThanOrEqual(target);
+  });
+
+  it("still writes notes for the sources whose share is worth it", async () => {
+    // One long source among short ones: the short ones keep their text, the long one gets notes.
+    const [big] = notebook(1, 40_000);
+    const small = notebook(5, 300).map((s) => ({ ...s, notebook_id: big.notebook_id }));
+    const all = [big, ...small];
+    const notes = await notebookNotes(big.notebook_id, all, settings, 5000);
+    expect(calls.length).toBeGreaterThan(0);
+    for (const s of small) expect(notes).toContain(s.content);
   });
 
   it("covers every source, not just the first 12", async () => {
@@ -218,5 +257,61 @@ describe("excerptByRelevance", () => {
   it("with no matching words, reads from the start", () => {
     const got = excerptByRelevance([{ label: "Review", text: doc }], "zzz", 1500);
     expect(got[0].seq).toBe(0);
+  });
+});
+
+describe("retrievalOrder", () => {
+  const row = (id: string, source: string, seq: number, text: string): ChunkRow => ({
+    id,
+    source_id: source,
+    notebook_id: "nb",
+    seq,
+    page: null,
+    text,
+    has_embedding: 1,
+  });
+  // Rows arrive ordered by source id, as the database returns them.
+  const live = [
+    row("a0", "aaa", 0, "Preface to the unrelated workbook."),
+    row("a1", "aaa", 1, "Workbook exercises on algebra."),
+    row("a2", "aaa", 2, "Workbook answers."),
+    row("b0", "bbb", 0, "Lab safety rules for the course."),
+    row("b1", "bbb", 1, "Lab equipment list."),
+    row("z0", "zzz", 0, "Chapter one of the textbook: membranes."),
+    row("z1", "zzz", 1, "Chapter twelve: synaptic transmission."),
+    row("z2", "zzz", 2, "Final chapter: the conclusion of the textbook."),
+  ];
+
+  it("takes a positional question's boundary chunks from the best-matching source, not the first by id", () => {
+    // The textbook (zzz) is what the embeddings find; aaa and bbb sort first by id.
+    const vectors = [0.1, 0.1, 0.1, 0.2, 0.2, 0.7, 0.8, 0.9];
+    const { boundary } = retrievalOrder(live, vectors, "What is the conclusion at the very end of the textbook?");
+    expect(boundary.map((c) => c.id)).toContain("z2");
+    expect(boundary.every((c) => c.source_id !== "aaa")).toBe(true);
+  });
+
+  it("ranks an exact rare term that embeddings blur, alongside the semantic matches", () => {
+    const rows = [
+      row("c0", "ccc", 0, "Calcium channels open when the membrane depolarizes."),
+      row("c1", "ccc", 1, "Voltage-gated channels in general."),
+      row("c2", "ccc", 2, "Ziconotide is a blocker used for severe chronic pain."),
+      row("c3", "ccc", 3, "History of pharmacology."),
+    ];
+    // Embeddings put the ziconotide chunk last.
+    const { scored } = retrievalOrder(rows, [0.9, 0.8, 0.1, 0.2], "ziconotide");
+    expect(scored[0].c.id).toBe("c2");
+    expect(scored.map((x) => x.c.id)).toContain("c0");
+  });
+
+  it("falls back to keywords alone when most chunks have no comparable vector", () => {
+    const { scored } = retrievalOrder(live, [null, null, null, null, null, null, null, 0.9], "lab equipment");
+    expect(scored[0].c.id).toBe("b1");
+    expect(scored.every((x) => x.score > 0)).toBe(true);
+  });
+
+  it("uses the biggest source for a positional question with no signal at all", () => {
+    const { boundary, scored } = retrievalOrder(live, null, "how does it end?");
+    expect(scored).toHaveLength(0);
+    expect(boundary.map((c) => c.id)).toEqual(["a1", "a2"]);
   });
 });
