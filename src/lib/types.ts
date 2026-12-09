@@ -288,6 +288,12 @@ export interface Settings {
   updateCheckOnLaunch: boolean;
   /** Keep a compressed copy of added audio/video for playback; off = transcript only. */
   keepRecordings: boolean;
+  /**
+   * Which documents get their figures and diagrams described by the image
+   * reader when added: slide decks (the default), every PDF including books,
+   * or none. Scanned pages are always read.
+   */
+  figureReading: "slides" | "all" | "off";
   /** Ease mouse-wheel scrolling instead of WebKit's hard per-notch jumps. */
   smoothScroll: boolean;
   /** Token counts + cost under each AI reply (/details toggles). */

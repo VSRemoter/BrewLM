@@ -11,9 +11,12 @@ export type SourceStatus =
   /** Work under way; `progress` is 0–1 when known. */
   | { kind: "working"; label: string; progress?: number }
   /** A step that failed; `retry` says which one the Retry button runs (none: the file must be added again). */
-  | { kind: "failed"; message: string; retry?: "transcribe" | "index" }
-  /** Usable, but with a caveat (e.g. keyword search only). */
-  | { kind: "note"; message: string; retry?: "index" };
+  | { kind: "failed"; message: string; retry?: SourceAction; actionLabel?: string }
+  /** Usable, but with a caveat (e.g. keyword search only), and maybe a step to run. */
+  | { kind: "note"; message: string; retry?: SourceAction; actionLabel?: string };
+
+/** What a source's button runs: transcribe it, index it, or read its scanned pages and figures. */
+export type SourceAction = "transcribe" | "index" | "visuals";
 
 const statuses = new Map<string, SourceStatus>();
 let snapshot: ReadonlyMap<string, SourceStatus> = new Map();

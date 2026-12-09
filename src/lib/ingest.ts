@@ -3,13 +3,14 @@
 import { compressRecording } from "./audioEncode";
 import { MAX_SYNC_FILE_BYTES, putBlob } from "./blobs";
 import { addSource, setSourceContent, setSourceText, sourceExists } from "./db";
-import { extractFileText } from "./extractors";
+import { extractFileText, pptxSlideImages } from "./extractors";
 import { describeImage, transcribeAudio, transcribeSource } from "./media";
 import { indexInBackground } from "./rag";
 import { loadSettings } from "./settings";
-import { classifyFile, extractPdfText, readFileAsDataUrl } from "./source";
+import { classifyFile, readFileAsDataUrl, readPdf } from "./source";
 import { announceSourcesChanged, setSourceStatus, sourceStatus } from "./sourceStatus";
 import type { Settings, Source } from "./types";
+import { queueVisuals } from "./visualRead";
 
 const MB = 1024 * 1024;
 const MAX_BINARY_BYTES = 8 * MB; // 8 MB for originals kept as-is (images, audio that couldn't be compressed)
@@ -47,9 +48,10 @@ export interface IngestResult {
   errors: string[];
   /**
    * Recordings are prepared and transcribed in the background, one after
-   * another, so adding a semester of lectures doesn't hold the app. This
-   * settles when this batch's are done, with any warnings; callers that need
-   * the transcript right away (a file dropped into chat) wait for it.
+   * another, so adding a semester of lectures doesn't hold the app; scanned
+   * pages, figures and slide pictures are read the same way. This settles
+   * when this batch's are done, with any warnings; callers that need the text
+   * right away (a file dropped into chat) wait for it.
    */
   pending: Promise<string[]>;
 }
@@ -168,6 +170,8 @@ export async function ingestFiles(
   const added: Source[] = [];
   const errors: string[] = [];
   const recordings: Promise<string[]>[] = [];
+  /** Scanned pages, figures and slide pictures being read in the background (visualRead.ts). */
+  const visualJobs: Promise<string[]>[] = [];
   const settings = await loadSettings();
   for (const file of Array.from(files)) {
     const type = classifyFile(file);
@@ -179,30 +183,36 @@ export async function ingestFiles(
     onBusy?.(file.name);
     try {
       if (type === "pdf") {
-        const text = await extractPdfText(file);
-        // Scanned/image-only PDFs yield ~no text: nothing to index or ground
-        // in. Add the file, but say so loudly instead of failing silently.
-        if (text.trim().length < 200) {
-          errors.push(
-            `${file.name}: almost no extractable text — this looks like a scanned/image-only PDF. It was added, but the AI can't read its contents; run OCR on it first, then re-add.`
-          );
+        // Laid-out text, plus the pages the image reader should go through:
+        // scans (no text layer) always, figure pages per Settings.
+        const { text, visuals } = await readPdf(file, { figures: settings.figureReading });
+        if (text.replace(/\[Page \d+\]/g, "").trim().length < 200 && visuals.length === 0) {
+          errors.push(`${file.name}: almost no text or pictures to read — it may be empty. It was added, but the AI has nothing to go on.`);
         }
-        added.push(await addSource(notebookId, "pdf", file.name, text, file.type));
+        const src = await addSource(notebookId, "pdf", file.name, text, file.type);
+        added.push(src);
+        if (visuals.length) visualJobs.push(queueVisuals(src, visuals, file));
       } else if (type === "text" || type === "file") {
         // Office/eBook formats are parsed from their XML, markup formats are
         // cleaned, plain text is decoded (UTF-8 → cp1252 fallback), and
         // unreadable binaries throw — so garbage bytes never become a source.
         const { text, warning } = await extractFileText(file);
-        if (warning) errors.push(warning);
-        added.push(
-          await addSource(
-            notebookId,
-            type,
-            file.name,
-            text || `Could not extract text from ${file.name}.`,
-            file.type || null
-          )
+        // A deck's pictures are described in the background; an image-only deck is then readable after all.
+        const pictures =
+          settings.figureReading !== "off" && /\.pptx$/i.test(file.name)
+            ? pptxSlideImages(new Uint8Array(await file.arrayBuffer()))
+            : [];
+        if (warning && pictures.length === 0) errors.push(warning);
+        const src = await addSource(
+          notebookId,
+          type,
+          file.name,
+          text || (pictures.length ? "" : `Could not extract text from ${file.name}.`),
+          file.type || null
         );
+        added.push(src);
+        if (pictures.length)
+          visualJobs.push(queueVisuals(src, pictures.map((p) => ({ kind: "image" as const, slide: p.slide, bytes: p.bytes, mime: p.mime }))));
       } else if (type === "image") {
         // The image is kept for preview, and described + OCR'd so the model can read it.
         const media = await describeImage(file);
@@ -232,5 +242,5 @@ export async function ingestFiles(
   // show in the Sources list, and the lazy ensureIndexed path retries before
   // the next prompt). Recordings index once transcribed.
   indexInBackground(added.filter((s) => s.type !== "audio"));
-  return { added, errors, pending: Promise.all(recordings).then((w) => w.flat()) };
+  return { added, errors, pending: Promise.all([...recordings, ...visualJobs]).then((w) => w.flat()) };
 }

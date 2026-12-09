@@ -813,6 +813,13 @@ export async function setSourcePinned(id: string, pinned: boolean): Promise<void
   await d.execute("UPDATE sources SET pinned = $1 WHERE id = $2", [pinned ? 1 : 0, id]);
 }
 
+/** A source's current title and content, or null when it's gone (a background job merges into what's there now). */
+export async function sourceTitleContent(id: string): Promise<{ title: string; content: string } | null> {
+  const d = await getDb();
+  const rows = await d.select<{ title: string; content: string }[]>("SELECT title, content FROM sources WHERE id = $1", [id]);
+  return rows[0] ?? null;
+}
+
 /** Whether a source is still there (a background job checks before its next costly step). */
 export async function sourceExists(id: string): Promise<boolean> {
   const d = await getDb();

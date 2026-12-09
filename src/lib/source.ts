@@ -4,6 +4,7 @@ import { fetchWebPage, gunzipIfCompressed } from "./webFetch";
 // for exactly these environments.
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 import type { SourceType } from "./types";
+import { layoutPageText } from "./pdfLayout";
 import { extractFileText, MAX_SOURCE_CHARS } from "./extractors";
 import { fetchVimeoTranscript, pageVideoTranscripts, vimeoRef } from "./captions";
 import { fetchYouTubeTranscript, isYouTubeUrl } from "./youtube";
@@ -73,38 +74,157 @@ export function classifyFile(file: File): SourceType {
 }
 
 export async function extractPdfText(file: Blob): Promise<string> {
-  return extractPdfBytes(new Uint8Array(await file.arrayBuffer()));
+  return (await readPdf(file)).text;
 }
 
 async function extractPdfBytes(data: Uint8Array): Promise<string> {
+  return (await readPdfBytes(data)).text;
+}
+
+/** Which PDFs get their figures and diagrams described (Settings → Local Models → Image reading). */
+export type FigureMode = "slides" | "all" | "off";
+
+/** A page the image reader should look at: a scan with no text layer, or one with figures. */
+export interface PdfPageNeed {
+  page: number;
+  kind: "scan" | "figure";
+}
+
+export interface PdfRead {
+  /** The text, `[Page N]` before each page, laid out by pdfLayout.ts. */
+  text: string;
+  /** Pages to read as pictures (ingest.ts queues them). */
+  visuals: PdfPageNeed[];
+  pages: number;
+  /** Mostly landscape pages: exported slides. */
+  deck: boolean;
+}
+
+/** Less text than this on a page with pictures on it: a scan (a page number or running head doesn't count). */
+const SCAN_TEXT_CHARS = 40;
+/** Vector drawing operations that make a page's drawing a figure (a chart, a diagram), not a rule or a box. */
+const FIGURE_PATHS = 25;
+
+/** Pictures and vector drawing on a page, from its drawing operations. */
+async function pageGraphics(page: pdfjs.PDFPageProxy): Promise<{ images: number; paths: number }> {
+  const ops = await page.getOperatorList();
+  const O = pdfjs.OPS;
+  const image = new Set<number>([
+    O.paintImageXObject,
+    O.paintInlineImageXObject,
+    O.paintImageMaskXObject,
+    O.paintImageXObjectRepeat,
+    O.paintInlineImageXObjectGroup,
+  ]);
+  let images = 0;
+  let paths = 0;
+  for (const fn of ops.fnArray) {
+    if (image.has(fn)) images++;
+    else if (fn === O.constructPath) paths++;
+  }
+  return { images, paths };
+}
+
+/** A PDF's text, laid out page by page, and which pages need reading as pictures. */
+export async function readPdf(file: Blob, opts: { figures?: FigureMode } = {}): Promise<PdfRead> {
+  return readPdfBytes(new Uint8Array(await file.arrayBuffer()), opts);
+}
+
+async function readPdfBytes(data: Uint8Array, opts: { figures?: FigureMode } = {}): Promise<PdfRead> {
   // Destroyed when done (or failed): pdf.js otherwise keeps every document it
   // opened, fonts and all, alive in its worker for the rest of the session.
   const task = pdfjs.getDocument({ data });
   try {
-    return await pdfText(await task.promise);
+    const pdf = await task.promise;
+    const pages: { n: number; text: string; landscape: boolean; scan: boolean }[] = [];
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      try {
+        const tc = await page.getTextContent();
+        const vp = page.getViewport({ scale: 1 });
+        const items = (Array.isArray(tc?.items) ? tc.items : []).flatMap((item) => {
+          if (!item || typeof item !== "object" || !("str" in item)) return [];
+          const t = (item as { transform?: number[] }).transform ?? [1, 0, 0, 1, 0, 0];
+          return [
+            {
+              str: String(item.str ?? ""),
+              x: Number(t[4]) || 0,
+              y: Number(t[5]) || 0,
+              w: Number((item as { width?: number }).width) || 0,
+              size: Math.hypot(Number(t[2]) || 0, Number(t[3]) || 0) || Number((item as { height?: number }).height) || 10,
+            },
+          ];
+        });
+        const text = layoutPageText(items);
+        // Little or no text: a scan if there's a picture (or drawing) where the text would be.
+        let scan = false;
+        if (text.replace(/\s+/g, "").length < SCAN_TEXT_CHARS) {
+          const g = await pageGraphics(page);
+          scan = g.images > 0 || g.paths >= FIGURE_PATHS;
+        }
+        pages.push({ n: i, text, landscape: vp.width > vp.height * 1.1, scan });
+      } finally {
+        page.cleanup();
+      }
+    }
+    const deck = pages.length > 0 && pages.filter((p) => p.landscape).length >= pages.length * 0.6;
+    const visuals: PdfPageNeed[] = pages.filter((p) => p.scan).map((p) => ({ page: p.n, kind: "scan" }));
+    // Figures: every deck page with a picture or diagram on it (slides mode), or every such page of any PDF (all).
+    const figures = opts.figures ?? "off";
+    if (figures === "all" || (figures === "slides" && deck)) {
+      for (const p of pages) {
+        if (p.scan) continue;
+        const page = await pdf.getPage(p.n);
+        try {
+          const g = await pageGraphics(page);
+          if (g.images > 0 || g.paths >= FIGURE_PATHS) visuals.push({ page: p.n, kind: "figure" });
+        } finally {
+          page.cleanup();
+        }
+      }
+      visuals.sort((a, b) => a.page - b.page);
+    }
+    const wanted = new Set(visuals.map((v) => v.page));
+    const text = pages
+      .filter((p) => p.text || wanted.has(p.n))
+      .map((p) => (p.text ? `[Page ${p.n}]\n${p.text}` : `[Page ${p.n}]`))
+      .join("\n\n");
+    return { text, visuals, pages: pdf.numPages, deck };
   } finally {
     await task.destroy().catch(() => {});
   }
 }
 
-async function pdfText(pdf: pdfjs.PDFDocumentProxy): Promise<string> {
-  const parts: string[] = [];
-  for (let i = 1; i <= pdf.numPages; i++) {
-    const page = await pdf.getPage(i);
-    const tc = await page.getTextContent().finally(() => page.cleanup());
-    const items: unknown[] = Array.isArray(tc?.items) ? tc.items : [];
-    const text = items
-      .map((item) =>
-        item && typeof item === "object" && "str" in item
-          ? String((item as { str?: unknown }).str ?? "")
-          : ""
-      )
-      .join(" ")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (text) parts.push(`[Page ${i}] ${text}`);
-  }
-  return parts.join("\n\n");
+/** An open PDF for drawing pages (visualRead.ts); `close` frees it. */
+export async function openPdf(data: Uint8Array): Promise<{ pages: number; render: (n: number, maxSide: number) => Promise<string>; close: () => Promise<void> }> {
+  const task = pdfjs.getDocument({ data });
+  const pdf = await task.promise;
+  return {
+    pages: pdf.numPages,
+    /** Page `n` as a JPEG data URL, its longer side `maxSide` pixels. */
+    render: async (n, maxSide) => {
+      const page = await pdf.getPage(n);
+      try {
+        const base = page.getViewport({ scale: 1 });
+        const viewport = page.getViewport({ scale: maxSide / Math.max(base.width, base.height) });
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.ceil(viewport.width);
+        canvas.height = Math.ceil(viewport.height);
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("Canvas is unavailable.");
+        // White behind the page: transparent PDFs would otherwise come out black.
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+        const url = canvas.toDataURL("image/jpeg", 0.85);
+        canvas.width = canvas.height = 0;
+        return url;
+      } finally {
+        page.cleanup();
+      }
+    },
+    close: () => task.destroy().catch(() => {}),
+  };
 }
 
 export function readFileAsDataUrl(file: File): Promise<string> {

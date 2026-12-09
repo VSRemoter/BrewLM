@@ -39,7 +39,7 @@ describe.each(ALL_NOTEBOOKS.map((make) => [make().name, make] as const))("%s", (
     expect(rows.length).toBeGreaterThan(2500);
   });
 
-  it.each(nb.needles.map((n) => [n.question, n] as const))("finds the answer to “%s”", (_q, needle) => {
+  it.each(nb.needles.filter((n) => !n.needsVision).map((n) => [n.question, n] as const))("finds the answer to “%s”", (_q, needle) => {
     const started = performance.now();
     const { scored } = retrievalOrder(rows, null, needle.question);
     const ms = performance.now() - started;

@@ -22,6 +22,8 @@ export interface FixtureSource {
   text: string;
   /** Pages (PDFs), slides (decks) or minutes (transcripts). */
   units: number;
+  /** A scan's printed text, `[Page N]` per page: on paper only, so `text` is empty until the image reader reads it. */
+  scanText?: string;
 }
 
 export interface Needle {
@@ -29,6 +31,8 @@ export interface Needle {
   /** A word only the passage that answers it contains. */
   answer: string;
   sourceTitle: string;
+  /** Only findable once the image reader has read the source (a scan). */
+  needsVision?: boolean;
 }
 
 export interface FixtureNotebook {
@@ -175,7 +179,12 @@ export function barPrep(): FixtureNotebook {
     if (i === 4) t = plant(t, "And this is the one they always test: the Wexford rule voids any covenant signed during a gorrowind period.", 0.92);
     sources.push({ title: `Bar review day ${i} (${minutes / 60} h).mp4`, kind: "transcript", text: t, units: minutes });
   }
-  sources.push({ title: "Scanned casebook excerpt.pdf", kind: "scanned", text: "", units: 30 });
+  const scan = plant(
+    pages(450, 30, 300),
+    "In Marlow v. Quenby the court held that a duty of candor attaches at the zarvenish stage of negotiations.",
+    0.5
+  );
+  sources.push({ title: "Scanned casebook excerpt.pdf", kind: "scanned", text: "", units: 30, scanText: scan });
   return {
     name: "Bar prep",
     sources,
@@ -183,6 +192,13 @@ export function barPrep(): FixtureNotebook {
       { question: "When is a prior inconsistent statement admissible under the Calloway exception?", answer: "pellistry", sourceTitle: "Evidence outline.pdf" },
       // Near the end of a 5-hour recording: past where transcripts used to be cut off.
       { question: "What does the Wexford rule void?", answer: "gorrowind", sourceTitle: "Bar review day 4 (5 h).mp4" },
+      // On a scanned page: readable only once the image reader has read it.
+      {
+        question: "What did the court hold in Marlow v. Quenby?",
+        answer: "zarvenish",
+        sourceTitle: "Scanned casebook excerpt.pdf",
+        needsVision: true,
+      },
     ],
   };
 }

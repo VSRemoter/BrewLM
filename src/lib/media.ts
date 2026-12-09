@@ -242,12 +242,12 @@ async function localVisionCall(s: Settings, jpeg: string, prompt: string): Promi
   return readCompletion(await res.json());
 }
 
-async function visionCall(s: Settings, p: Provider, model: string, jpeg: string): Promise<string> {
+async function visionCall(s: Settings, p: Provider, model: string, jpeg: string, prompt = IMAGE_PROMPT): Promise<string> {
   const key = keyFor(s, p);
   let usage: StreamUsage = {};
   let text = "";
   if (p === "local") {
-    const out = await localVisionCall(s, jpeg, IMAGE_PROMPT);
+    const out = await localVisionCall(s, jpeg, prompt);
     text = out.text;
     usage = out.usage;
   } else if (p === "anthropic") {
@@ -270,7 +270,7 @@ async function visionCall(s: Settings, p: Provider, model: string, jpeg: string)
                 type: "image",
                 source: { type: "base64", media_type: "image/jpeg", data: jpeg.split(",")[1] },
               },
-              { type: "text", text: IMAGE_PROMPT },
+              { type: "text", text: prompt },
             ],
           },
         ],
@@ -286,7 +286,7 @@ async function visionCall(s: Settings, p: Provider, model: string, jpeg: string)
     usage = { input: json?.usage?.input_tokens, output: json?.usage?.output_tokens };
   } else {
     const json = await chatCompletion(p, key, model, [
-      { type: "text", text: IMAGE_PROMPT },
+      { type: "text", text: prompt },
       { type: "image_url", image_url: { url: jpeg } },
     ]);
     text = json.text;
@@ -344,8 +344,20 @@ function readCompletion(json: any): { text: string; usage: StreamUsage } { // es
   };
 }
 
-/** Image (File or data URL) → description + OCR text. Never throws. */
-export async function describeImage(src: Blob | string, settings?: Settings): Promise<MediaResult> {
+export interface DescribeOptions {
+  /** Asks for something other than a full description (a scanned page's text, a figure). */
+  prompt?: string;
+  /** The text alone, without the "[Image contents, as read by …]" heading. */
+  bare?: boolean;
+  /** Longest side sent, in pixels (a full page needs more than a photo to stay legible). */
+  maxSide?: number;
+}
+
+/**
+ * Image (File or data URL) → description + OCR text. Never throws. Cloud
+ * calls are retried through rate limits and dropped connections.
+ */
+export async function describeImage(src: Blob | string, settings?: Settings, opts: DescribeOptions = {}): Promise<MediaResult> {
   const s = settings ?? (await loadSettings());
   const providers = mediaProviders(s, "vision");
   if (providers.length === 0)
@@ -359,7 +371,7 @@ export async function describeImage(src: Blob | string, settings?: Settings): Pr
     };
   let jpeg: string;
   try {
-    jpeg = await toVisionJpeg(src, providers[0] === "local" ? LOCAL_IMAGE_SIDE : undefined);
+    jpeg = await toVisionJpeg(src, providers[0] === "local" ? LOCAL_IMAGE_SIDE : opts.maxSide);
   } catch (e) {
     return { text: "", warning: e instanceof Error ? e.message : String(e) };
   }
@@ -367,8 +379,10 @@ export async function describeImage(src: Blob | string, settings?: Settings): Pr
   for (const p of providers) {
     try {
       const model = await visionModel(s, p);
-      const text = cap(await visionCall(s, p, model, jpeg));
-      if (text) return { text: `[Image contents, as read by ${model}]\n\n${text}` };
+      const text = cap(
+        await withRetry(() => visionCall(s, p, model, jpeg, opts.prompt), { retryable: (e) => p !== "local" && isRetryable(e) })
+      );
+      if (text) return { text: opts.bare ? text : `[Image contents, as read by ${model}]\n\n${text}` };
     } catch (e) {
       lastErr = e instanceof Error ? e.message : String(e);
     }

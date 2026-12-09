@@ -17,6 +17,7 @@ import { useRef, useState } from "react";
 import { builtinModelReady, refreshWhisperStatus } from "../lib/builtinWhisper";
 import { platform } from "../platform";
 import { retryIndex } from "../lib/rag";
+import { retryVisuals } from "../lib/visualRead";
 import { loadSettings } from "../lib/settings";
 import { openSettingsAt } from "../lib/settingsNav";
 import { type SourceStatus, useSourceStatuses } from "../lib/sourceStatus";
@@ -229,6 +230,7 @@ export default function SourcesPanel({
           const isRenaming = renamingId === s.id;
           const status = rowStatus(s, statuses.get(s.id));
           const retry = status && status.kind !== "working" ? status.retry : undefined;
+          const actionLabel = (status && status.kind !== "working" && status.actionLabel) || "Retry";
           return (
             <div
               key={s.id}
@@ -307,11 +309,19 @@ export default function SourcesPanel({
               )}
               {!isRenaming && !readOnly && retry && (
                 <button
-                  onClick={() => void (retry === "transcribe" ? retryTranscription(s) : retryIndex(s))}
+                  onClick={() =>
+                    void (retry === "transcribe" ? retryTranscription(s) : retry === "visuals" ? retryVisuals(s) : retryIndex(s))
+                  }
                   className="shrink-0 rounded-full border border-edge px-2 py-0.5 text-[11px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
-                  title={retry === "transcribe" ? "Transcribe again (parts already done are kept)" : "Index for search again"}
+                  title={
+                    retry === "transcribe"
+                      ? "Transcribe again (parts already done are kept)"
+                      : retry === "visuals"
+                        ? "Read its scanned pages and figures (pages already read are kept)"
+                        : "Index for search again"
+                  }
                 >
-                  Retry
+                  {actionLabel}
                 </button>
               )}
               {!isRenaming && (

@@ -220,6 +220,7 @@ const DEFAULT_BEHAVIOR = {
   trashRetentionDays: 0,
   updateCheckOnLaunch: true,
   keepRecordings: true,
+  figureReading: "slides" as Settings["figureReading"],
 };
 
 /** Vocab lists used to validate persisted Studio defaults. */
@@ -315,6 +316,7 @@ const SERIALIZERS: { [K in keyof Settings]: (s: Settings) => string } = {
   appIcon: (s) => s.appIcon,
   chatQuotes: (s) => serializeQuotes(s.chatQuotes),
   showChatQuotes: (s) => (s.showChatQuotes ? "1" : "0"),
+  figureReading: (s) => (s.figureReading === "slides" ? "" : s.figureReading),
 };
 
 export async function loadSettings(): Promise<Settings> {
@@ -334,6 +336,7 @@ export async function loadSettings(): Promise<Settings> {
     imageRunsOn, localImageBaseUrl, localImageKey, localImageModel, localImageApi,
     localSttEngine, builtinWhisperModel, localEmbedBaseUrl, localEmbedKey, localImageWorkflow, localTtsEngine,
     animateBackgrounds, look, myLooks, appIcon, agentTools, agentStudio, chatQuotes, showChatQuotes,
+    figureReading,
   ] = await Promise.all([
     getSetting("openrouterKey"),
     getSetting("openaiKey"),
@@ -408,6 +411,7 @@ export async function loadSettings(): Promise<Settings> {
     getSetting("agentStudio"),
     getSetting("chatQuotes"),
     getSetting("showChatQuotes"),
+    getSetting("figureReading"),
   ]);
   // Validate what we read — earlier builds may have persisted garbage values.
   const ttsProv: TtsProvider = (Object.keys(TTS_PROVIDER_LABELS) as TtsProvider[]).includes(
@@ -534,6 +538,7 @@ export async function loadSettings(): Promise<Settings> {
     chatQuotes: parseQuotes(chatQuotes),
     // Missing key → on: new chats show a quote, as they always have.
     showChatQuotes: showChatQuotes !== "0",
+    figureReading: figureReading === "all" || figureReading === "off" ? figureReading : "slides",
     keepRecordings: keepRecordings !== "0",
   });
 }

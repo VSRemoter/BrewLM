@@ -93,6 +93,32 @@ export default function DataSection({
         </div>
       </Card>
 
+      {/* Documents */}
+      <SectionTitle title="Documents" />
+      <Card>
+        <div>
+          <Row
+            label="Describe figures and diagrams"
+            desc="When you add a slide deck or PDF, BrewLM's image reader describes its pictures, diagrams and charts so the AI can use them. Scanned pages are always read."
+            alignTop
+          >
+            <Segmented
+              options={[
+                { id: "slides", label: "Slide decks" },
+                { id: "all", label: "All PDFs" },
+                { id: "off", label: "Off" },
+              ]}
+              value={settings.figureReading}
+              onChange={(v) => patch({ figureReading: v })}
+            />
+          </Row>
+        </div>
+      </Card>
+      <Footnote>
+        “All PDFs” includes textbooks: an 800-page book can have hundreds of figure pages, which takes a while and uses
+        more of your AI allowance or API credit.
+      </Footnote>
+
       {desktop && (
         <>
           {/* Storage location */}

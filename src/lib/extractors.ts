@@ -61,12 +61,34 @@ function runsText(el: Element): string {
     .join("");
 }
 
-/** One string per <p> paragraph element (any namespace), blanks dropped. */
-function paragraphLines(doc: Document): string[] {
+/**
+ * One string per <p> paragraph (any namespace), blanks dropped — except that
+ * a table (Word's w:tbl, PowerPoint's a:tbl) comes out a row per line with
+ * its cells apart ("Drug | Dose | Half-life"), instead of every cell on its
+ * own line with the rows lost.
+ */
+function linesWithTables(doc: Document | Element): string[] {
   const out: string[] = [];
+  const rowsDone = new Set<Element>();
   for (const p of Array.from(doc.getElementsByTagNameNS("*", "p"))) {
-    const line = runsText(p).trim();
-    if (line) out.push(line);
+    let row: Element | null = p.parentElement;
+    while (row && row.localName !== "tr") row = row.parentElement;
+    if (!row) {
+      const line = runsText(p).trim();
+      if (line) out.push(line);
+      continue;
+    }
+    if (rowsDone.has(row)) continue;
+    rowsDone.add(row);
+    const cells = Array.from(row.children)
+      .filter((c) => c.localName === "tc")
+      .map((c) =>
+        Array.from(c.getElementsByTagNameNS("*", "p"))
+          .map((cp) => runsText(cp).trim())
+          .filter(Boolean)
+          .join(" ")
+      );
+    if (cells.some(Boolean)) out.push(cells.join(" | "));
   }
   return out;
 }
@@ -121,10 +143,61 @@ function speakerNotes(xml: string): string[] {
   return out;
 }
 
+/** A slide's parts of one kind ("chart", "image"…), from its .rels, as package paths. */
+function slideParts(entries: Record<string, Uint8Array>, slideNum: number, kind: string, decoder: TextDecoder): string[] {
+  const rels = entries[`ppt/slides/_rels/slide${slideNum}.xml.rels`];
+  if (!rels) return [];
+  const out: string[] = [];
+  for (const rel of Array.from(parseXml(decoder.decode(rels)).getElementsByTagNameNS("*", "Relationship"))) {
+    if (!new RegExp(`/${kind}$`).test(rel.getAttribute("Type") ?? "")) continue;
+    if (rel.getAttribute("TargetMode") === "External") continue;
+    const target = rel.getAttribute("Target") ?? "";
+    out.push(target.startsWith("/") ? target.slice(1) : new URL(target, "http://x/ppt/slides/").pathname.slice(1));
+  }
+  return out;
+}
+
+/** Points shown per chart series: enough for any slide chart, bounded for a giant one. */
+const CHART_POINTS = 60;
+
 /**
- * .pptx — slides live at ppt/slides/slideN.xml, text in <a:t> runs. Each
- * slide's speaker notes (its notesSlide part) follow its text: lecturers
- * often put the explanation there rather than on the slide.
+ * A chart's data as text, from its own XML (ppt/charts/chartN.xml): the
+ * title, then each series as "name: category = value, …". Native PowerPoint
+ * charts carry their numbers, so no picture reading is needed.
+ */
+export function chartText(xml: string): string {
+  const doc = parseXml(xml);
+  const vals = (el: Element | undefined) =>
+    el
+      ? Array.from(el.getElementsByTagNameNS("*", "pt"))
+          .sort((a, b) => Number(a.getAttribute("idx")) - Number(b.getAttribute("idx")))
+          .map((pt) => pt.getElementsByTagNameNS("*", "v")[0]?.textContent?.trim() ?? "")
+      : [];
+  const child = (el: Element, name: string) => Array.from(el.children).find((c) => c.localName === name);
+  const chart = doc.getElementsByTagNameNS("*", "chart")[0];
+  const titleEl = chart ? child(chart, "title") : undefined;
+  const title = titleEl ? runsText(titleEl).trim() : "";
+  const lines: string[] = [];
+  for (const ser of Array.from(doc.getElementsByTagNameNS("*", "ser"))) {
+    const txEl = child(ser, "tx");
+    const name = txEl ? (txEl.getElementsByTagNameNS("*", "v")[0]?.textContent ?? runsText(txEl)).trim() : "";
+    const cats = vals(child(ser, "cat") ?? child(ser, "xVal"));
+    const values = vals(child(ser, "val") ?? child(ser, "yVal"));
+    if (values.length === 0) continue;
+    const pts = values.slice(0, CHART_POINTS).map((v, i) => (cats[i] ? `${cats[i]} = ${v}` : v));
+    const more = values.length > CHART_POINTS ? `, … (${values.length - CHART_POINTS} more)` : "";
+    lines.push(`${name || `Series ${lines.length + 1}`}: ${pts.join(", ")}${more}`);
+  }
+  if (lines.length === 0) return "";
+  return `Chart${title ? `: ${title}` : ""}\n${lines.join("\n")}`;
+}
+
+/**
+ * .pptx — slides live at ppt/slides/slideN.xml, text in <a:t> runs, tables
+ * a row per line. Each slide's charts follow as their data, then its speaker
+ * notes (its notesSlide part): lecturers often put the explanation there
+ * rather than on the slide. Pictures are described separately
+ * (pptxSlideImages), in the background.
  */
 function extractPptxText(bytes: Uint8Array): string {
   const entries = unzipText(bytes);
@@ -137,25 +210,29 @@ function extractPptxText(bytes: Uint8Array): string {
   slides.sort((a, b) => a.num - b.num);
   const parts: string[] = [];
   for (const slide of slides) {
-    const paras = paragraphLines(parseXml(slide.xml));
+    const paras = linesWithTables(parseXml(slide.xml));
+    const charts = slideParts(entries, slide.num, "chart", decoder)
+      .filter((path) => entries[path])
+      .map((path) => chartText(decoder.decode(entries[path])))
+      .filter(Boolean);
     const notesPart = notesPartFor(entries, slide.num, decoder);
     const notes = notesPart ? speakerNotes(decoder.decode(entries[notesPart])) : [];
-    if (paras.length === 0 && notes.length === 0) continue;
+    if (paras.length === 0 && notes.length === 0 && charts.length === 0) continue;
     let part = `[Slide ${slide.num}]`;
     if (paras.length) part += `\n${paras.join("\n")}`;
+    if (charts.length) part += `\n${charts.join("\n")}`;
     if (notes.length) part += `\nSpeaker notes:\n${notes.join("\n")}`;
     parts.push(part);
   }
   return cap(parts.join("\n\n"));
 }
 
-/** .docx — body text lives at word/document.xml in <w:p>/<w:t>. Table cells
- * are paragraphs too, so tabular content comes along for free. */
+/** .docx — body text lives at word/document.xml in <w:p>/<w:t>; tables come out a row per line. */
 function extractDocxText(bytes: Uint8Array): string {
   const entries = unzipText(bytes);
   if (!entries["word/document.xml"]) throw new Error("missing word/document.xml");
   const doc = parseXml(new TextDecoder().decode(entries["word/document.xml"]));
-  return cap(paragraphLines(doc).join("\n"));
+  return cap(linesWithTables(doc).join("\n"));
 }
 
 /** .xlsx — cells hold either inline text or an index into the shared-strings
@@ -480,4 +557,74 @@ export async function extractFileText(file: File): Promise<ExtractedText> {
       "unsupported binary file type — BrewLM reads PDFs, Office docs (.docx/.xlsx/.pptx), ePubs, text, images, and audio."
     );
   return { text: cap(decodePlainText(bytes)) };
+}
+
+/* ----------------------------- slide pictures ----------------------------- */
+
+/** A picture on a slide, for the image reader. */
+export interface SlideImage {
+  slide: number;
+  bytes: Uint8Array;
+  mime: string;
+}
+
+const IMAGE_MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  bmp: "image/bmp",
+  webp: "image/webp",
+  tif: "image/tiff",
+  tiff: "image/tiff",
+};
+/** Smaller than this: an icon or bullet, not something to describe. */
+const MIN_SLIDE_IMAGE_BYTES = 6 * 1024;
+/** On more slides than this: a logo or background, not content. */
+const REPEATED_IMAGE_SLIDES = 3;
+/** Most pictures described from one deck. */
+export const MAX_SLIDE_IMAGES = 150;
+/** Most bytes of pictures unpacked from one deck. */
+const MAX_SLIDE_IMAGE_BYTES = 250 * 1024 * 1024;
+
+/**
+ * The pictures placed on a deck's slides (not its layouts or master), in
+ * slide order: diagrams, charts pasted as images, photos, scans. Icons and
+ * pictures repeated across slides (logos) are left out, as are formats a
+ * browser can't draw (EMF, WMF).
+ */
+export function pptxSlideImages(bytes: Uint8Array): SlideImage[] {
+  const decoder = new TextDecoder();
+  let total = 0;
+  const entries = unzipSync(bytes, {
+    filter: (f) => {
+      const wanted = /^ppt\/slides\/_rels\/slide\d+\.xml\.rels$/.test(f.name) || /^ppt\/media\//.test(f.name);
+      if (!wanted) return false;
+      total += f.originalSize;
+      return total <= MAX_SLIDE_IMAGE_BYTES;
+    },
+  });
+  const slides = Object.keys(entries)
+    .map((n) => /^ppt\/slides\/_rels\/slide(\d+)\.xml\.rels$/.exec(n))
+    .filter((m): m is RegExpExecArray => !!m)
+    .map((m) => Number(m[1]))
+    .sort((a, b) => a - b);
+  const uses = new Map<string, number[]>();
+  for (const n of slides) {
+    for (const path of new Set(slideParts(entries, n, "image", decoder))) uses.set(path, [...(uses.get(path) ?? []), n]);
+  }
+  const out: SlideImage[] = [];
+  for (const n of slides) {
+    for (const path of new Set(slideParts(entries, n, "image", decoder))) {
+      const data = entries[path];
+      const mime = IMAGE_MIME[path.split(".").pop()?.toLowerCase() ?? ""];
+      if (!data || !mime || data.length < MIN_SLIDE_IMAGE_BYTES) continue;
+      if ((uses.get(path)?.length ?? 0) > REPEATED_IMAGE_SLIDES) continue;
+      // The same picture again on a later slide: described once, where it first appears.
+      if (uses.get(path)![0] !== n) continue;
+      out.push({ slide: n, bytes: data, mime });
+      if (out.length >= MAX_SLIDE_IMAGES) return out;
+    }
+  }
+  return out;
 }
