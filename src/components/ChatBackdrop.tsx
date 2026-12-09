@@ -48,7 +48,7 @@ export function ChatBackdrop({ value, animate, className }: { value: string; ani
       />
     );
   if (isGifBackground(value) && !moving) return <FrozenImage src={mediaSrc(value)} className={className} />;
-  return <img src={mediaSrc(value)} alt="" className={className} />;
+  return <img src={mediaSrc(value)} alt="" draggable={false} className={className} />;
 }
 
 /** A GIF's current frame painted once onto a canvas: a still picture of it. */

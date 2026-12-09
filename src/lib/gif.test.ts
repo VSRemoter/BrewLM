@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("../platform", () => ({ platform: {} }));
 import { gifFrames, isGif, lzwDecode, parseGif } from "./gif";
 import { backgroundBitrate, BG_MAX_BYTES, planGifFrames } from "./chatBackground";
+import { COVER_GIF_MAX_BYTES, CoverError, coverFromFile, isAnimatedGif } from "./covers";
 
 /* ------------------------ a tiny GIF writer for tests ------------------------ */
 
@@ -222,5 +223,24 @@ describe("backgroundBitrate", () => {
     expect(backgroundBitrate(1920, 1080, 30, 5)).toBe(4_000_000); // ceiling
     const long = backgroundBitrate(1920, 1080, 30, 60);
     expect((long * 60) / 8).toBeLessThan(BG_MAX_BYTES);
+  });
+});
+
+describe("GIF covers", () => {
+  const pal = [[0, 0, 0], [255, 255, 255]];
+  const frame = (px: number) => ({ w: 2, h: 2, px: [px, px, px, px] });
+
+  it("tells an animated GIF from a still one", () => {
+    expect(isAnimatedGif(writeGif(2, 2, pal, [frame(0), frame(1)]))).toBe(true);
+    expect(isAnimatedGif(writeGif(2, 2, pal, [frame(0)]))).toBe(false);
+    expect(isAnimatedGif(new Uint8Array([0x89, 0x50, 0x4e, 0x47]))).toBe(false);
+  });
+
+  it("refuses an animated GIF over the cover limit", async () => {
+    const gif = writeGif(2, 2, pal, [frame(0), frame(1)]);
+    // Padding after the trailer: still parses, but too big.
+    const big = new Uint8Array(COVER_GIF_MAX_BYTES + 1);
+    big.set(gif);
+    await expect(coverFromFile(new File([big], "big.gif", { type: "image/gif" }))).rejects.toBeInstanceOf(CoverError);
   });
 });
