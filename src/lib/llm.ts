@@ -19,6 +19,12 @@ export interface LlmMessage {
    * the provider refuses the follow-up request.
    */
   replay?: unknown[];
+  /**
+   * system: also end a cache breakpoint here (explicit-cache providers). The
+   * first system message always gets one; chat marks the end of its excerpts,
+   * which only grow during a conversation, so the next turn re-reads them.
+   */
+  cacheBreak?: boolean;
 }
 
 /** A tool the model may call: a name, what it does, and its arguments as JSON Schema. */
@@ -118,20 +124,38 @@ export interface StreamOptions {
  * invalidate it. Providers without explicit caching see them joined into one
  * system message, byte-identical to sending a single one.
  */
-function leadingSystem(messages: LlmMessage[]): { system: string[]; rest: LlmMessage[] } {
+function leadingSystem(messages: LlmMessage[]): { system: SystemPart[]; rest: LlmMessage[] } {
   let i = 0;
   while (i < messages.length && messages[i].role === "system") i++;
   return {
-    system: messages.slice(0, i).map((m) => m.content).filter((t) => t.length > 0),
+    system: systemParts(messages.slice(0, i)),
     rest: messages.slice(i),
   };
 }
 
+/** One system message's text, and whether a cache breakpoint ends it. */
+interface SystemPart {
+  text: string;
+  cacheBreak?: boolean;
+}
+
+const systemParts = (messages: LlmMessage[]): SystemPart[] =>
+  messages.filter((m) => m.role === "system" && m.content.length > 0).map((m) => ({ text: m.content, cacheBreak: m.cacheBreak }));
+
+/** The system prompt as one string, for providers that cache prefixes on their own. */
+const joinedSystem = (system: SystemPart[]) => system.map((p) => p.text).join("\n\n");
+
 const EPHEMERAL = { type: "ephemeral" } as const;
 
-/** Text blocks for a system prompt, the breakpoint on the stable first one. */
-function cachedSystemBlocks(system: string[]) {
-  return system.map((text, i) => (i === 0 ? { type: "text", text, cache_control: EPHEMERAL } : { type: "text", text }));
+/** Most breakpoints a system prompt gets (Anthropic allows four in all; the newest message may take one). */
+const MAX_SYSTEM_BREAKPOINTS = 3;
+
+/** Text blocks for a system prompt: a breakpoint on the stable first one, and on any part marked for one. */
+function cachedSystemBlocks(system: SystemPart[]) {
+  let left = MAX_SYSTEM_BREAKPOINTS;
+  return system.map((p, i) =>
+    (i === 0 || p.cacheBreak) && left-- > 0 ? { type: "text", text: p.text, cache_control: EPHEMERAL } : { type: "text", text: p.text }
+  );
 }
 
 /** A message with only text: no tool calls, not a tool's result. */
@@ -577,7 +601,7 @@ async function openAICompatibleRequest(opts: StreamOptions) {
         ...(system.length ? [{ role: "system", content: cachedSystemBlocks(system) }] : []),
         ...cachedTurns(rest, opts.cacheHistory),
       ]
-    : [...(system.length ? [{ role: "system", content: system.join("\n\n") }] : []), ...rest.map(openAIMessage)];
+    : [...(system.length ? [{ role: "system", content: joinedSystem(system) }] : []), ...rest.map(openAIMessage)];
 
   const body: Record<string, unknown> = {
     model: opts.model,
@@ -883,7 +907,7 @@ function anthropicHeaders(apiKey: string): Record<string, string> {
 
 /** Body of an Anthropic Messages request (streamed). */
 async function anthropicRequest(opts: StreamOptions) {
-  const system = opts.messages.filter((m) => m.role === "system" && m.content).map((m) => m.content);
+  const system = systemParts(opts.messages);
   const rest = opts.messages.filter((m) => m.role !== "system");
 
   const limits = await modelLimits("anthropic", opts.apiKey, opts.model);

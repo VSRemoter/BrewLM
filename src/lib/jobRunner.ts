@@ -20,6 +20,7 @@ import {
   deleteChat,
   deleteSource,
   getArtifact,
+  sourceText,
   getDb,
   getNotebookConstitutionOn,
   getNotebookGrounded,
@@ -86,6 +87,7 @@ import { storeGeneratedImages, stripHistoryImages } from "./genImage";
 import { ensureIndexed, indexSource, isRetrievable, rankChunks, wholeNotebookFits } from "./rag";
 import { deckSystemPrompts, studioSystemPrompt } from "./studioGrounding";
 import { BATCH_SIZE, deckCheckNote, deckCount, type QuizQuestion, writeDeck } from "./studyDeck";
+import { chatExcerpts, excerptCap, wholeNotebookLimit } from "./chatExcerpts";
 import { ensureMediaText } from "./media";
 import { fetchLinkContent, fileToCoverDataUrl } from "./source";
 import { deepResearch } from "./research";
@@ -763,11 +765,13 @@ async function runChatJob(p: {
     // gets per-question excerpts in a second system message after the cached part.
     const budget = contextBudget(settings);
     let retrieved: Awaited<ReturnType<typeof rankChunks>> | undefined;
+    /** The conversation's kept excerpts, as on the desktop (chatExcerpts.ts). */
+    let groups: Awaited<ReturnType<typeof rankChunks>>[] | undefined;
     let whole = false;
     if (grounded) {
       try {
         await ensureMediaText(sources, settings);
-        whole = wholeNotebookFits(sources, budget.sources);
+        whole = wholeNotebookFits(sources, await wholeNotebookLimit(settings, key));
         if (whole) {
           void ensureIndexed(sources, settings).catch(() => {});
         } else {
@@ -775,7 +779,11 @@ async function runChatJob(p: {
           const ranked = await rankChunks(sources, p.content, settings, budget.sources);
           const mentionedIds = new Set(mentionedRaw.filter((m) => m.group === "source").map((m) => m.id));
           const filtered = ranked.filter((r) => !mentionedIds.has(r.sourceId));
-          if (filtered.length) retrieved = filtered;
+          if (filtered.length) {
+            retrieved = filtered;
+            const sig = sources.map((s) => `${s.id}:${sourceText(s).length}`).join("|");
+            groups = chatExcerpts(chatId, sig, filtered, await excerptCap(settings, key)).groups;
+          }
         }
       } catch (e) {
         console.warn("rag: retrieval skipped", e);
@@ -788,7 +796,7 @@ async function runChatJob(p: {
       localSources: sources,
       inline: (m) => whole && m.group === "source" && !m.notebookId && sources.some((s) => s.id === m.id && isRetrievable(s)),
     }).catch(() => mentionedRaw);
-    const system = buildSystemParts(sources, mentioned, retrieved, { grounded, budget, whole });
+    const system = buildSystemParts(sources, mentioned, retrieved, { grounded, budget, whole, groups });
     const turns = selectChatHistory(history, budget.history);
     let acc = "";
     let thought = "";
@@ -804,7 +812,7 @@ async function runChatJob(p: {
       whole,
       grounded,
       fixedPrompt: isSummarize,
-      seen: new Set(retrieved?.map((r) => r.id)),
+      seen: new Set((groups?.flat() ?? retrieved)?.map((r) => r.id)),
     });
     const agentRun: AgentRun | null =
       agentTools.length > 0
@@ -839,13 +847,13 @@ async function runChatJob(p: {
           thought = r;
         },
         cacheKey: p.notebook_id,
-        // Per-question excerpts sit before the history, so a history breakpoint
-        // would only pay the cache-write premium (see ChatPanel).
-        cacheHistory: !retrieved,
+        // Same layout and history caching as desktop chat (see ChatPanel).
+        cacheHistory: !retrieved || !!groups,
         messages: [
           { role: "system", content: system.stable },
-          ...(system.volatile ? [{ role: "system" as const, content: system.volatile }] : []),
           ...(agentRun ? [{ role: "system" as const, content: agentInstructions(agentRun.tools) }] : []),
+          ...system.excerptParts.map((content, i, all) => ({ role: "system" as const, content, cacheBreak: i === all.length - 1 })),
+          ...(system.volatile ? [{ role: "system" as const, content: system.volatile }] : []),
           ...turns.map((m, i) => ({
             role: m.role,
             // The bubble keeps "/summarize"; the model gets the real prompt.
@@ -1088,6 +1096,8 @@ async function runGenerateJob(p: {
       maxOutput: settings.maxOutput,
       temperature: settings.temperature ?? undefined,
       signal,
+      // Same server for the notebook's requests: a job's calls share its prompt cache.
+      cacheKey: p.notebook_id,
       onUsage: tally,
       messages: [
         { role: "system", content: system },
@@ -1135,6 +1145,7 @@ async function runGenerateJob(p: {
             maxOutput: settings.maxOutput,
             temperature: settings.temperature ?? undefined,
             signal,
+            cacheKey: p.notebook_id,
             onUsage: tally,
             messages: [
               { role: "system", content: system },

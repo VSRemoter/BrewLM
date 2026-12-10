@@ -487,6 +487,9 @@ const StudioPanel = forwardRef<
     maxOutput: settings.maxOutput,
     temperature: settings.temperature ?? undefined,
     signal,
+    // Same server for the notebook's requests, so a job's many calls (deck
+    // batches and their checks, audio parts) and chat reuse its prompt cache.
+    cacheKey: notebookId,
     onUsage: (u: StreamUsage) => {
       void recordUsage("studio", settings.provider, settings.model, u);
       meterUsage(meter, settings.provider, settings.model, u);

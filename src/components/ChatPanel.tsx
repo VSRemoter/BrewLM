@@ -97,6 +97,7 @@ import {
 } from "../lib/mentions";
 import { canPrewarm, isAbortError, prewarmCache, type LlmMessage, type StreamUsage } from "../lib/llm";
 import { citeTargetOf, linkCitations, type CiteTarget } from "../lib/citations";
+import { chatExcerpts, excerptCap, wholeNotebookLimit } from "../lib/chatExcerpts";
 import { aiBlock, AI_TIERS, brewlmModelLabel, costLabel, costVsFast, loadAiConfig, TIER_DESCRIPTIONS } from "../lib/brewlmAi";
 import { AiBlockedNotice } from "./settings/BrewLmAi";
 import { CLOUD_BUDGET, contextBudget, ensureServerContext, type ContextBudget } from "../lib/local";
@@ -746,6 +747,32 @@ interface SystemPromptOpts {
    * send whole: they come before the excerpts and cover what the excerpts don't.
    */
   notes?: string;
+  /**
+   * Chat in a notebook too big to send whole: the conversation's kept excerpt
+   * groups (chatExcerpts.ts), oldest first, in place of `retrieved`. Each
+   * group is its own part, byte-identical from one message to the next.
+   */
+  groups?: RetrievedChunk[][];
+}
+
+/** Excerpts as prompt text: a heading at each change of source, the page before a passage when known. */
+function excerptBlocks(chunks: RetrievedChunk[], budget = Infinity): { text: string; covered: Set<string> } {
+  const covered = new Set<string>();
+  const blocks: string[] = [];
+  let headerSource = "";
+  let left = budget;
+  for (const c of chunks) {
+    if (left <= 0) break;
+    const line = c.page ? `[p. ${c.page}] ${c.text}` : c.text;
+    const header = c.sourceId !== headerSource ? `### ${c.sourceTitle} (${c.sourceType})\n` : "";
+    const cost = header.length + line.length + 1;
+    if (blocks.length > 0 && cost > left) break;
+    blocks.push(header + line);
+    headerSource = c.sourceId;
+    covered.add(c.sourceId);
+    left -= cost;
+  }
+  return { text: blocks.join("\n\n"), covered };
 }
 
 /** The system prompt as one string (one-off requests: /search, Studio). */
@@ -755,8 +782,8 @@ export function buildSystemPrompt(
   retrieved?: RetrievedChunk[],
   opts: SystemPromptOpts = {}
 ): string {
-  const { stable, volatile } = buildSystemParts(sources, mentioned, retrieved, opts);
-  return volatile ? `${stable}\n\n${volatile}` : stable;
+  const { stable, volatile, excerptParts } = buildSystemParts(sources, mentioned, retrieved, opts);
+  return [stable, ...excerptParts, volatile].filter(Boolean).join("\n\n");
 }
 
 /**
@@ -779,8 +806,10 @@ export function buildSystemParts(
   mentioned: MentionItem[] = [],
   retrieved?: RetrievedChunk[],
   opts: SystemPromptOpts = {}
-): { stable: string; volatile: string } {
+): { stable: string; volatile: string; excerptParts: string[] } {
   const grounded = opts.grounded !== false;
+  /** The conversation's kept excerpt groups, each its own cached part (opts.groups). */
+  const excerptParts: string[] = [];
   const whole = grounded && opts.whole === true;
   const budgetCaps = opts.budget ?? CLOUD_BUDGET;
   // /constitution off: the source stays in the notebook, but no prompt sees it.
@@ -844,24 +873,31 @@ export function buildSystemParts(
     if (whole) {
       const sections = inDocumentOrder(knowledge).map((s) => `### ${s.title} (${s.type})\n${sourceText(s)}`);
       section = `# Sources (complete)\nThe full text of every source in this notebook, oldest first.\n\n${sections.join("\n\n---\n\n")}\n\n[Coverage: the full text of every source is included here.]`;
-    } else if (retrieved && retrieved.length > 0) {
+    } else if (opts.groups && opts.groups.some((g) => g.length > 0)) {
+      // A conversation's kept excerpts: one part per group, never rewritten,
+      // so each message's prompt starts exactly as the last one did. The
+      // coverage note changes as groups are added, so it goes after them.
       perMessage = true;
       const covered = new Set<string>();
-      let budget = budgetCaps.sources;
-      const blocks: string[] = [];
-      let headerSource = "";
-      for (const c of retrieved) {
-        if (budget <= 0) break;
-        const line = c.page ? `[p. ${c.page}] ${c.text}` : c.text;
-        const header =
-          c.sourceId !== headerSource ? `### ${c.sourceTitle} (${c.sourceType})\n` : "";
-        const cost = header.length + line.length + 1;
-        if (blocks.length > 0 && cost > budget) break;
-        blocks.push(header + line);
-        headerSource = c.sourceId;
-        covered.add(c.sourceId);
-        budget -= cost;
-      }
+      opts.groups.forEach((g, i) => {
+        const { text, covered: c } = excerptBlocks(g);
+        for (const id of c) covered.add(id);
+        excerptParts.push(
+          i === 0
+            ? `# Source excerpts (found during this conversation)\nPassages from the user's sources, found for this conversation's messages and kept in the order they were found. The latest message's most relevant passages are among them; other passages exist but aren't shown.\n\n${text}`
+            : `## More excerpts, found for a later message\n\n${text}`
+        );
+      });
+      for (const s of knowledge) if (!covered.has(s.id)) omitted.push(s.title);
+      const coverage =
+        omitted.length === 0
+          ? "Relevant excerpts from every source are included above."
+          : `Excerpts from ${covered.size} of ${knowledge.length} sources are included above, chosen for relevance to this conversation's messages. Not covered: ${listTitles(omitted)} — if the answer needs them, say so rather than guessing.`;
+      section = `[Coverage: ${coverage}]`;
+    } else if (retrieved && retrieved.length > 0) {
+      perMessage = true;
+      const { text: blocksText, covered } = excerptBlocks(retrieved, budgetCaps.sources);
+      const blocks = [blocksText];
       for (const s of knowledge) if (!covered.has(s.id)) omitted.push(s.title);
       const coverage = opts.notes
         ? "Every source is covered by the notes above; these excerpts add the exact wording of the passages most relevant to this request."
@@ -952,7 +988,7 @@ export function buildSystemParts(
     );
   }
 
-  return { stable: parts.join("\n\n"), volatile: tail.join("\n\n") };
+  return { stable: parts.join("\n\n"), volatile: tail.join("\n\n"), excerptParts };
 }
 
 /** Comma-joined titles, capped so the coverage note itself stays cheap. */
@@ -962,25 +998,43 @@ function listTitles(titles: string[], max = 10): string {
   return shown.join(", ") + (rest > 0 ? ` (+${rest} more)` : "");
 }
 
+/** History drops its oldest messages this many at a time (see selectChatHistory). */
+const HISTORY_STEP = 8;
+
 /**
- * Pick the messages that fit the conversation-history budget: newest first,
- * at most HISTORY_LIMIT turns and ~maxChars total, always including
- * the latest message.
+ * Pick the messages that fit the conversation-history budget, always
+ * including the latest message.
+ *
+ * The plain rule, newest first up to HISTORY_LIMIT messages and ~maxChars,
+ * drops one or two old messages every turn once a chat is long, so the
+ * history never starts the same way twice and providers can't reuse it from
+ * their prompt cache. With a cloud-sized budget the oldest messages go
+ * HISTORY_STEP at a time instead: the history starts at the same message for
+ * several turns in a row. It never holds less than the plain rule would
+ * (sometimes up to half as much again).
  */
 export function selectChatHistory(all: ChatMessage[], maxChars = CLOUD_BUDGET.history): ChatMessage[] {
-  const capped = all.slice(-HISTORY_LIMIT);
-  const kept: ChatMessage[] = [];
+  // Measure what the model will actually receive: image embeds are stripped
+  // before sending, so their base64 must not eat the budget.
+  const sizes = all.map((m) => stripFetchMarker(stripHistoryImages(m.content)).length);
+  // The plain rule's first message.
+  let plain = all.length;
   let budget = maxChars;
-  for (let i = capped.length - 1; i >= 0; i--) {
-    const m = capped[i];
-    // Measure what the model will actually receive: image embeds are stripped
-    // before sending, so their base64 must not eat the budget.
-    const size = stripFetchMarker(stripHistoryImages(m.content)).length;
-    if (kept.length > 0 && size > budget) break;
-    kept.unshift(m);
-    budget -= size;
+  for (let i = all.length - 1; i >= Math.max(0, all.length - HISTORY_LIMIT); i--) {
+    if (plain < all.length && sizes[i] > budget) break;
+    plain = i;
+    budget -= sizes[i];
   }
-  return kept;
+  if (maxChars < CLOUD_BUDGET.history) return all.slice(plain);
+  // Stepped: the earliest start on a multiple of HISTORY_STEP within half again the limits.
+  const n = all.length;
+  const byCount = n <= HISTORY_LIMIT + HISTORY_STEP ? 0 : n - HISTORY_LIMIT - ((n - HISTORY_LIMIT) % HISTORY_STEP);
+  const high = maxChars * 1.5;
+  const charsFrom = (s: number) => sizes.slice(s).reduce((a, b) => a + b, 0);
+  for (let s = byCount; s < plain; s += HISTORY_STEP) {
+    if (charsFrom(s) <= high) return all.slice(s);
+  }
+  return all.slice(plain);
 }
 
 /** Grow the textarea with its content, up to ~20 lines.
@@ -2929,13 +2983,16 @@ export default function ChatPanel({
     // Size everything below to the window the local server really has.
     await ensureServerContext(settings, { load: true });
     let retrieved: RetrievedChunk[] | undefined;
+    /** The conversation's kept excerpts (chatExcerpts.ts): the prompt's start stays the same between messages. */
+    let groups: RetrievedChunk[][] | undefined;
     let whole = false;
     if (groundedNow) {
       try {
         // Media still lacking a transcript/description gets one first (usually a no-op).
         // Only the sources ticked for chat (all, unless the user picked some).
         await ensureMediaText(grounding, settings);
-        whole = wholeNotebookFits(grounding, contextBudget(settings).sources);
+        // Up to twice the usual size goes whole on a model with a very large window.
+        whole = wholeNotebookFits(grounding, await wholeNotebookLimit(settings, keyed));
         if (whole) {
           // Keep the index current for when the notebook outgrows the budget.
           void ensureIndexed(grounding, settings).catch(() => {});
@@ -2946,7 +3003,14 @@ export default function ChatPanel({
             mentioned.filter((m) => m.group === "source").map((m) => m.id)
           );
           const filtered = ranked.filter((r) => !mentionedIds.has(r.sourceId));
-          if (filtered.length > 0) retrieved = filtered;
+          if (filtered.length > 0) {
+            retrieved = filtered;
+            // Kept for the rest of the chat: this message adds only what it needs that isn't there yet.
+            if (chatId) {
+              const sig = grounding.map((s) => `${s.id}:${sourceText(s).length}`).join("|");
+              groups = chatExcerpts(chatId, sig, filtered, await excerptCap(settings, keyed)).groups;
+            }
+          }
         }
       } catch (e) {
         console.warn("rag: retrieval skipped", e);
@@ -2966,7 +3030,7 @@ export default function ChatPanel({
       console.warn("mentions: prepare failed", e);
       return mentioned;
     });
-    const system = buildSystemParts(grounding, preparedMentions, retrieved, { grounded: groundedNow, constitution: (notebookConstitutionOn ?? 1) !== 0, budget: contextBudget(settings), whole });
+    const system = buildSystemParts(grounding, preparedMentions, retrieved, { grounded: groundedNow, constitution: (notebookConstitutionOn ?? 1) !== 0, budget: contextBudget(settings), whole, groups });
     markWarm(settings, system.stable);
 
     let acc = "";
@@ -2982,7 +3046,8 @@ export default function ChatPanel({
       whole,
       grounded: groundedNow,
       fixedPrompt: isSummarize,
-      seen: new Set(retrieved?.map((r) => r.id)),
+      // Everything already in the prompt, kept groups included: look-ups don't fetch it again.
+      seen: new Set((groups?.flat() ?? retrieved)?.map((r) => r.id)),
       study: studyActions ? onStudioCommand : undefined,
       request: text,
     });
@@ -3002,10 +3067,16 @@ export default function ChatPanel({
             },
           }
         : null;
+    // In prompt order, most stable first, so providers can reuse as much as
+    // possible: rules, the tool instructions (fixed for the notebook), the
+    // conversation's kept excerpts (only ever added to; a cache breakpoint
+    // after the newest group), then what changes every message (coverage,
+    // @-mentions), then the history.
     const llmMessages: LlmMessage[] = [
       { role: "system", content: system.stable },
-      ...(system.volatile ? [{ role: "system" as const, content: system.volatile }] : []),
       ...(agentRun ? [{ role: "system" as const, content: agentInstructions(agentRun.tools) }] : []),
+      ...system.excerptParts.map((content, i, all) => ({ role: "system" as const, content, cacheBreak: i === all.length - 1 })),
+      ...(system.volatile ? [{ role: "system" as const, content: system.volatile }] : []),
       ...selectChatHistory(history, contextBudget(settings).history).map((m, i, arr) => ({
         role: m.role,
         // Image embeds in past turns stay on screen but leave the context
@@ -3046,10 +3117,11 @@ export default function ChatPanel({
         maxOutput: settings.maxOutput,
         signal: ctrl.signal,
         cacheKey: notebookId,
-        // Per-message excerpts sit before the history and change every turn, so
-        // a history breakpoint would never be read back, only pay the write
-        // premium on the whole prompt (seen on an 80k-token notebook).
-        cacheHistory: !retrieved,
+        // The history is cacheable when everything before it repeats: a whole
+        // notebook, or a chat's kept excerpts (only added to). One-off
+        // per-message excerpts would change before it every turn, so a history
+        // breakpoint would only pay the write premium (seen on an 80k-token notebook).
+        cacheHistory: !retrieved || !!groups,
         onUsage: (u) => {
           // Looking deeper takes several rounds; the usage line shows them all.
           usage = sumUsage(usage, u);

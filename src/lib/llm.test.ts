@@ -454,6 +454,28 @@ describe("Prompt caching", () => {
     expect(sent[0].messages[2]).toEqual({ role: "user", content: [{ type: "text", text: "q2", cache_control: mark }] });
   });
 
+  it("a chat's kept excerpts get their own breakpoint, so the next message re-reads them", async () => {
+    replies.push(anthropicText("ok"));
+    const withExcerpts = [
+      { role: "system" as const, content: "STABLE" },
+      { role: "system" as const, content: "EXCERPTS 1" },
+      { role: "system" as const, content: "EXCERPTS 2", cacheBreak: true },
+      { role: "system" as const, content: "COVERAGE" },
+      { role: "user" as const, content: "q" },
+    ];
+    await ask({ provider: "anthropic", model: "claude-opus-5-5", messages: withExcerpts, cacheHistory: true });
+    expect(sent[0].system).toEqual([
+      { type: "text", text: "STABLE", cache_control: mark },
+      { type: "text", text: "EXCERPTS 1" },
+      { type: "text", text: "EXCERPTS 2", cache_control: mark },
+      { type: "text", text: "COVERAGE" },
+    ]);
+    // Providers that cache on their own still see one system message, as before.
+    replies.push(openAiText("ok"));
+    await ask({ model: "plain/small", messages: withExcerpts });
+    expect(sent[1].messages[0]).toEqual({ role: "system", content: "STABLE\n\nEXCERPTS 1\n\nEXCERPTS 2\n\nCOVERAGE" });
+  });
+
   it("one-off requests get no history breakpoint", async () => {
     replies.push(anthropicText("ok"));
     await ask({ provider: "anthropic", model: "claude-opus-5-5", messages: chat });
