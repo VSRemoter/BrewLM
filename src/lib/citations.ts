@@ -18,6 +18,8 @@ export interface CiteTarget {
   section?: string;
   /** The reply's words the citation backs (citeClaim), to find and highlight the passage. */
   quote?: string;
+  /** Opened from a ⌘K search for these words (the viewer says so instead of "the reply cites"). */
+  search?: string;
 }
 
 /** Seconds in a timestamp as transcripts write them: m:ss or h:mm:ss. */
@@ -56,15 +58,19 @@ function clock(t: number): string {
 export function pillLabel(title: string, target: CiteTarget): string {
   let name = title.trim().replace(/\.[a-z0-9]{2,4}$/i, "");
   if (name.length > 34) name = `${name.slice(0, 32).trimEnd()}…`;
-  const where =
-    target.page !== undefined
-      ? `p. ${target.page}`
-      : target.slide !== undefined
-        ? `Slide ${target.slide}`
-        : target.time !== undefined
-          ? clock(target.time)
-          : "";
+  const where = placeLabel(target);
   return where ? `${name} · ${where}` : name;
+}
+
+/** The place alone: "p. 12", "Slide 4", "1:05:00", or "". */
+export function placeLabel(target: CiteTarget): string {
+  return target.page !== undefined
+    ? `p. ${target.page}`
+    : target.slide !== undefined
+      ? `Slide ${target.slide}`
+      : target.time !== undefined
+        ? clock(target.time)
+        : "";
 }
 
 /** Inline icon in a pill: a page, or a clock for a moment in a recording. */

@@ -141,6 +141,12 @@ function placeName(t: CiteTarget): string {
 /** The line above a cited source: what was found, and where. */
 function citeNote(t: CiteTarget, loc: CiteLocation | null, text: string): string {
   const place = placeName(t);
+  // Opened from ⌘K: say where the searched words are, not what a reply cites.
+  if (t.search) {
+    const what = `“${t.search}”`;
+    if (loc?.matched || loc?.hit) return `${what}${place ? ` on ${place}` : ""} is highlighted below.`;
+    return place ? `${what} is on ${place}.` : `${what} is in this source.`;
+  }
   if (!loc) return place ? `The reply cites ${place}.` : "The reply cites this source.";
   if (loc.hit && loc.moved) {
     const label = textSections(text)[loc.section]?.label.toLowerCase() ?? "another part";

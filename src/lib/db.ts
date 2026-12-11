@@ -3,6 +3,7 @@ import { SYNCED_TABLES } from "./syncTables";
 import { blobRefsIn, gcBlobs, isBlobRef, isMediaValue, storeArtifactMedia, storeMedia } from "./blobs";
 import type { Artifact, ArtifactKind, Chat, ChatMessage, Folder, Notebook, Source, SourceChunk, SourceType } from "./types";
 import type { OutputUsage } from "./usage";
+import { isTempId, newTempId } from "./tempChat";
 
 export function uid(): string {
   return crypto.randomUUID();
@@ -1006,6 +1007,7 @@ export async function unembeddedSourceIds(notebookId: string): Promise<Set<strin
 /* ------------------------------- Messages ------------------------------ */
 
 export async function listMessages(chatId: string): Promise<ChatMessage[]> {
+  if (isTempId(chatId)) return []; // a temporary chat keeps nothing
   const d = await getDb();
   return d.select<ChatMessage[]>(
     "SELECT * FROM messages WHERE chat_id = $1 ORDER BY created_at ASC",
@@ -1021,9 +1023,10 @@ export async function addMessage(
   /** Serialized MentionRef[] (serializeMentionRefs) — "" when nothing was picked from the @ menu. */
   mentions = ""
 ): Promise<ChatMessage> {
-  const d = await getDb();
+  // A temporary chat: the message exists only on screen.
+  const temp = isTempId(chatId);
   const msg: ChatMessage = {
-    id: uid(),
+    id: temp ? newTempId() : uid(),
     notebook_id: notebookId,
     chat_id: chatId,
     role,
@@ -1031,6 +1034,8 @@ export async function addMessage(
     mentions,
     created_at: Date.now(),
   };
+  if (temp) return msg;
+  const d = await getDb();
   await d.execute(
     "INSERT INTO messages (id, notebook_id, chat_id, role, content, mentions, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
     [msg.id, msg.notebook_id, msg.chat_id, msg.role, msg.content, msg.mentions, msg.created_at]
@@ -1041,12 +1046,14 @@ export async function addMessage(
 }
 
 export async function setMessageReasoning(messageId: string, text: string): Promise<void> {
+  if (isTempId(messageId)) return;
   const d = await getDb();
   await d.execute("INSERT OR REPLACE INTO message_reasoning (message_id, text) VALUES ($1, $2)", [messageId, text]);
 }
 
 /** Reasoning saved with a chat's replies, by message id. */
 export async function listReasoning(chatId: string): Promise<Record<string, string>> {
+  if (isTempId(chatId)) return {};
   const d = await getDb();
   const rows = await d.select<{ message_id: string; text: string }[]>(
     "SELECT r.message_id, r.text FROM message_reasoning r JOIN messages m ON m.id = r.message_id WHERE m.chat_id = $1",
@@ -1063,7 +1070,7 @@ export interface SavedStep {
 
 /** Save the look-ups a reply made (at most 40, labels cut to 200 characters). */
 export async function setMessageSteps(messageId: string, steps: SavedStep[]): Promise<void> {
-  if (steps.length === 0) return;
+  if (steps.length === 0 || isTempId(messageId)) return;
   const clean = steps.slice(0, 40).map((s) => ({ label: String(s.label).slice(0, 200), ok: s.ok !== false }));
   const d = await getDb();
   await d.execute("INSERT OR REPLACE INTO message_steps (message_id, steps) VALUES ($1, $2)", [messageId, JSON.stringify(clean)]);
@@ -1071,6 +1078,7 @@ export async function setMessageSteps(messageId: string, steps: SavedStep[]): Pr
 
 /** Look-ups saved with a chat's replies, by message id. */
 export async function listSteps(chatId: string): Promise<Record<string, SavedStep[]>> {
+  if (isTempId(chatId)) return {};
   const d = await getDb();
   const rows = await d.select<{ message_id: string; steps: string }[]>(
     "SELECT s.message_id, s.steps FROM message_steps s JOIN messages m ON m.id = s.message_id WHERE m.chat_id = $1",
@@ -1240,6 +1248,7 @@ export async function ensureChat(notebookId: string): Promise<Chat> {
 }
 
 export async function renameChat(id: string, title: string): Promise<void> {
+  if (isTempId(id)) return;
   const d = await getDb();
   await d.execute("UPDATE chats SET title = $1 WHERE id = $2", [title, id]);
 }
@@ -1251,6 +1260,7 @@ export async function setChatPinned(id: string, pinned: boolean): Promise<void> 
 }
 
 export async function touchChat(id: string): Promise<void> {
+  if (isTempId(id)) return;
   const d = await getDb();
   await d.execute("UPDATE chats SET updated_at = $1 WHERE id = $2", [Date.now(), id]);
 }

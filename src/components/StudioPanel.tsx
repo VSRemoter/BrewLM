@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { mediaExt } from "../lib/blobs";
+import { ARTIFACT_KIND_ICON } from "./sourceIcons";
 import { addArtifact, addSource, deleteArtifact, renameArtifact, setArtifactPinned, updateArtifact } from "../lib/db";
 import { complete, isAbortError, type StreamUsage } from "../lib/llm";
 import { indexSource, isRetrievable } from "../lib/rag";
@@ -151,18 +152,7 @@ Return ONLY a JSON array, no commentary, shaped exactly like:
   },
 ];
 
-const KIND_ICON: Record<ArtifactKind, typeof Layers> = {
-  flashcards: Layers,
-  quiz: GraduationCap,
-  mindmap: Network,
-  notes: StickyNote,
-  report: FileText,
-  audio: AudioLines,
-  research: Telescope,
-  drawing: PenLine,
-  interactive: MonitorPlay,
-  document: FilePen,
-};
+const KIND_ICON = ARTIFACT_KIND_ICON;
 
 /* ---------------------------------- Audio --------------------------------- */
 
@@ -172,6 +162,8 @@ type CustomizeKind = "flashcards" | "quiz" | "mindmap" | "audio" | "report";
 /** Imperative API for chat-side Studio commands (exposed via ref). */
 export interface StudioPanelHandle {
   run: (cmd: StudioCommand) => Promise<string>;
+  /** Open an output (⌘K). */
+  open: (a: Artifact) => void;
 }
 
 const StudioPanel = forwardRef<
@@ -906,6 +898,7 @@ const StudioPanel = forwardRef<
   useImperativeHandle(
     ref,
     (): StudioPanelHandle => ({
+      open: (a) => viewArtifact(a),
       run: async (cmd) => {
         switch (cmd.tool) {
           case "flashcards": {

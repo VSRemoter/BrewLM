@@ -34,6 +34,8 @@ import { onSourcesChanged } from "../lib/sourceStatus";
 import { loadChatPick, saveChatPick } from "../lib/chatPick";
 import type { CiteTarget } from "../lib/citations";
 import SourceViewModal from "./SourceViewModal";
+import { requestMessageFocus, usePendingJump } from "../lib/jump";
+import { isTempId, newTempId } from "../lib/tempChat";
 import SelectionAsk from "./SelectionAsk";
 import { onAsk } from "../lib/selectAsk";
 import { onLectureReady, studyGuideAfterRecording } from "../lib/lectureRecorder";
@@ -127,7 +129,20 @@ const MAX_PANES = 3;
  * `provider`); without one, or after the provider changes, it follows the
  * app-wide model from Settings.
  */
-type Pane = { id: string; chatId: string; model?: string; provider?: Provider };
+type Pane = {
+  id: string;
+  chatId: string;
+  model?: string;
+  provider?: Provider;
+  /** A temporary chat (chatId "temp:…", nothing saved): the chat to go back to when it's turned off. */
+  tempBack?: string;
+};
+/** As kept between visits: a temporary chat is never remembered, its pane goes back to the chat it replaced. */
+const savable = (p: Pane): Pane => {
+  if (!isTempId(p.chatId)) return p;
+  const { tempBack, ...rest } = p;
+  return { ...rest, chatId: tempBack ?? "" };
+};
 const paneOf = (chatId: string): Pane => ({ id: crypto.randomUUID(), chatId });
 const panesKey = (notebookId: string) => `om.chatPanes.${notebookId}`;
 const layoutKey = (notebookId: string) => `om.chatLayout.${notebookId}`;
@@ -143,7 +158,7 @@ const loadSaved = (notebookId: string): { panes: Pane[]; layout: LayoutNode | nu
   const v = read(layoutKey(notebookId)) ?? { panes: read(panesKey(notebookId)), layout: null };
   const list: unknown[] = Array.isArray(v?.panes) ? v.panes : [];
   const panes = list
-    .filter((p): p is Pane => typeof (p as Pane)?.chatId === "string")
+    .filter((p): p is Pane => typeof (p as Pane)?.chatId === "string" && !isTempId((p as Pane).chatId))
     .slice(0, MAX_PANES)
     .map((p) => ({ ...p, id: typeof p.id === "string" ? p.id : crypto.randomUUID() }));
   return { panes, layout: isLayoutNode(v?.layout) ? v.layout : null };
@@ -222,14 +237,14 @@ export default function NotebookView({
   /** Keep panes whose chats still exist; never leave none while there's a chat. */
   const prunePanes = useCallback((list: Chat[]) => {
     setPanes((cur) => {
-      const kept = cur.filter((p) => list.some((c) => c.id === p.chatId));
+      const kept = cur.filter((p) => isTempId(p.chatId) || list.some((c) => c.id === p.chatId));
       if (kept.length === cur.length && kept.length > 0) return cur;
       return kept.length ? kept : list[0] ? [paneOf(list[0].id)] : [];
     });
   }, []);
   // Remember which chats were open and how they were arranged, per notebook.
   useEffect(() => {
-    if (panes.length) localStorage.setItem(layoutKey(notebook.id), JSON.stringify({ panes, layout: layoutNow }));
+    if (panes.length) localStorage.setItem(layoutKey(notebook.id), JSON.stringify({ panes: panes.map(savable), layout: layoutNow }));
   }, [panes, layoutNow, notebook.id]);
   const [titleDraft, setTitleDraft] = useState(notebook.title);
   const [leftW, setLeftW] = useState(() => clamp(200, 560, num(LS.left, 264)));
@@ -294,7 +309,7 @@ export default function NotebookView({
     setSources(await listSources(notebook.id));
   }, [notebook.id]);
 
-  const [citeOpen, setCiteOpen] = useState<{ source: Source; target: CiteTarget } | null>(null);
+  const [citeOpen, setCiteOpen] = useState<{ source: Source; target?: CiteTarget } | null>(null);
   /** A reply's citation clicked: that source, at the page, slide or time it names. */
   const openCitation = useCallback(
     (sourceId: string, target: CiteTarget) => {
@@ -424,7 +439,7 @@ export default function NotebookView({
       if (!cancelled) {
         setChats(list);
         setPanes((cur) => {
-          const exists = (p: Pane) => list.some((c) => c.id === p.chatId);
+          const exists = (p: Pane) => isTempId(p.chatId) || list.some((c) => c.id === p.chatId);
           if (cur.length && cur.every(exists)) return cur;
           // First open: bring back the panes from last time.
           const keep = (cur.length ? cur : saved.panes).filter(exists);
@@ -583,6 +598,7 @@ export default function NotebookView({
   /** Called by ChatPanel whenever a message lands; auto-titles fresh chats. */
   const handleChatActivity = useCallback(
     async (chatId: string, firstUserText?: string) => {
+      if (isTempId(chatId)) return; // nothing to keep or title
       await touchChat(chatId);
       const list = await refreshChats();
       const chat = list.find((c) => c.id === chatId);
@@ -595,7 +611,29 @@ export default function NotebookView({
     [refreshChats]
   );
 
+  /**
+   * A pane into a temporary chat (nothing saved) and back: back returns to the
+   * chat it replaced, and the temporary messages are gone.
+   */
+  const toggleTempChat = (paneId: string) => {
+    setFocusedId(paneId);
+    setPanes((cur) =>
+      cur.map((p) => {
+        if (p.id !== paneId) return p;
+        if (!isTempId(p.chatId)) return { ...p, chatId: newTempId(), tempBack: p.chatId };
+        const { tempBack, ...rest } = p;
+        const back = tempBack && chats.some((c) => c.id === tempBack) ? tempBack : chats[0]?.id;
+        return back ? { ...rest, chatId: back } : p;
+      })
+    );
+  };
+
   const handleDeleteChat = async (chatId: string) => {
+    // /clear in a temporary chat: start a fresh one (there's nothing saved to delete).
+    if (isTempId(chatId)) {
+      setPanes((cur) => cur.map((p) => (p.chatId === chatId ? { ...p, chatId: newTempId() } : p)));
+      return;
+    }
     await deleteChat(chatId);
     const list = await refreshChats();
     const at = panes.find((p) => p.chatId === chatId);
@@ -799,6 +837,8 @@ export default function NotebookView({
       notebookTitle={notebook.title}
       notebookFolderId={notebook.folder_id}
       chatTitle={chat?.title ?? ""}
+      temporary={isTempId(pane.chatId)}
+      onToggleTemporary={() => toggleTempChat(pane.id)}
       sources={sources}
       artifacts={artifacts}
       settings={settingsFor(model)}
@@ -887,6 +927,31 @@ export default function NotebookView({
       }}
     />
   );
+
+  // ⌘K result in this notebook: once its tab shows and the item has loaded,
+  // open the source at the passage, the chat at the message, or the output.
+  const [jump, jumpDone] = usePendingJump(notebook.id);
+  useEffect(() => {
+    if (!jump || !shown) return;
+    if (jump.kind === "source") {
+      const source = sources.find((x) => x.id === jump.sourceId);
+      if (!source) return;
+      setCiteOpen({ source, target: jump.target });
+    } else if (jump.kind === "chat") {
+      if (!panes.length || !chats.some((c) => c.id === jump.chatId)) return;
+      setActiveChatId(jump.chatId);
+      if (jump.messageId) requestMessageFocus(jump.chatId, jump.messageId);
+      if (phone) setTab("chat");
+    } else {
+      const a = artifacts.find((x) => x.id === jump.artifactId);
+      if (!a || !studioRef.current) return;
+      if (phone) setTab("studio");
+      else if (panelFlags.hideStudio) togglePanel("hideStudio");
+      studioRef.current.open(a);
+    }
+    jumpDone();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jump, shown, sources, chats, panes.length, artifacts]);
 
   /** A source opened from a reply's citation, at the place it cites. */
   const citeModal = citeOpen && (

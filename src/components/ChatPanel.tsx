@@ -1,4 +1,5 @@
 import {
+  MessageSquareDashed,
   AlignLeft,
   Anchor,
   ArrowDown,
@@ -178,6 +179,7 @@ import { addQuote, parseQuoteArg, pickQuote, QUOTE_AUTHOR_MAX, QUOTE_LIMIT, QUOT
 import { openSettingsAt } from "../lib/settingsNav";
 import { CHAT_QUOTES_ANCHOR } from "./settings/ChatQuotesCard";
 import { askPrompt, onAsk, type AskDetail } from "../lib/selectAsk";
+import { usePendingMessage } from "../lib/jump";
 
 const HISTORY_LIMIT = 16;
 const EMPTY_INDEX: MentionIndex = { notebooks: [], folders: [], items: [] };
@@ -1092,6 +1094,8 @@ export default function ChatPanel({
   onShowChats,
   onSetModel,
   headerTools,
+  temporary = false,
+  onToggleTemporary,
   onTitlePointerDown,
   onClosePane,
   focused = true,
@@ -1159,6 +1163,10 @@ export default function ChatPanel({
   onSetModel?: (id: string) => void;
   /** Extra header buttons (the layout menu). */
   headerTools?: ReactNode;
+  /** A temporary chat: nothing in it is saved (tempChat.ts); the header, a banner and the composer say so. */
+  temporary?: boolean;
+  /** Turn the temporary chat on or off for this pane. */
+  onToggleTemporary?: () => void;
   /** Side by side: pressing the title starts dragging this chat to another place. */
   onTitlePointerDown?: (e: ReactPointerEvent) => void;
   /** Close this pane (the chat itself is kept). Absent when it's the only pane. */
@@ -2439,6 +2447,29 @@ export default function ChatPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages, chatId]);
 
+  // A ⌘K result: scroll to that message once it's on screen, and light it up briefly.
+  const [focusMsgId, focusMsgDone] = usePendingMessage(chatId);
+  useEffect(() => {
+    if (!focusMsgId || !messages.some((m) => m.id === focusMsgId)) return;
+    // After the switch's jump to the latest has run.
+    const raf = requestAnimationFrame(() => {
+      focusMsgDone();
+      const sc = scrollRef.current;
+      const el = sc?.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(focusMsgId)}"]`);
+      if (!sc || !el) return;
+      stickRef.current = false;
+      const top = el.getBoundingClientRect().top - sc.getBoundingClientRect().top;
+      // Its start a third of the way down (a long reply still shows where it begins).
+      sc.scrollTop = Math.max(0, sc.scrollTop + top - sc.clientHeight / 3);
+      el.classList.remove("msg-hit");
+      void el.offsetWidth; // restart the animation
+      el.classList.add("msg-hit");
+      window.setTimeout(() => el.classList.remove("msg-hit"), 2600);
+    });
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusMsgId, messages]);
+
   // Render ```mermaid diagrams once streaming settles (mid-stream they stay code).
   useEffect(() => {
     if (streaming === null) void hydrateMermaid(scrollRef.current);
@@ -3366,7 +3397,7 @@ export default function ChatPanel({
             className="-ml-2 flex min-w-0 items-center gap-1 rounded-lg px-2 py-1.5 text-[13px] font-semibold text-ink-2 active:bg-hover-soft"
             aria-label="Switch chat"
           >
-            <span className="truncate">{chatTitle || "Chat"}</span>
+            <span className="truncate">{temporary ? "Temporary chat" : chatTitle || "Chat"}</span>
             <ChevronDown size={14} className="shrink-0 text-ink-3" />
           </button>
         ) : (
@@ -3386,7 +3417,13 @@ export default function ChatPanel({
               onPointerDown={onTitlePointerDown}
               title={onTitlePointerDown ? "Drag to move this chat" : undefined}
             >
-              Chat{chatTitle ? ` · ${chatTitle}` : ""}
+              {temporary ? (
+                <span className="flex items-center gap-1.5 text-ink-2">
+                  <MessageSquareDashed size={13} strokeWidth={2} className="shrink-0" /> Temporary chat
+                </span>
+              ) : (
+                <>Chat{chatTitle ? ` · ${chatTitle}` : ""}</>
+              )}
             </span>
           </span>
         )}
@@ -3402,6 +3439,19 @@ export default function ChatPanel({
               className="mr-1 flex items-center gap-1.5 rounded-full border border-warn-edge bg-warn-bg px-2.5 py-1 text-[11.5px] font-medium text-warn transition-colors hover:opacity-80"
             >
               <Settings2 size={11} /> {settings.provider === "local" ? "Set up local server" : settings.provider === "brewlm" ? "Sign in for BrewLM AI" : "Add API key"}
+            </button>
+          )}
+          {onToggleTemporary && (
+            <button
+              onClick={onToggleTemporary}
+              title={temporary ? "Leave the temporary chat (its messages are discarded)" : "Temporary chat: nothing you ask is saved"}
+              aria-label="Temporary chat"
+              aria-pressed={temporary}
+              className={`rounded-md p-2.5 transition-colors md:p-1.5 ${
+                temporary ? "bg-accent text-accent-ink hover:opacity-85" : "text-ink-3 hover:bg-hover hover:text-ink"
+              }`}
+            >
+              <MessageSquareDashed size={15} strokeWidth={1.8} />
             </button>
           )}
           {headerTools}
@@ -3484,16 +3534,46 @@ export default function ChatPanel({
         </div>
       </div>
 
+      {/* Temporary chat: always in view, so it isn't forgotten. */}
+      {temporary && (
+        <div className="relative z-20 flex shrink-0 items-center gap-2 border-b border-dashed border-edge bg-panel px-4 py-1.5 text-[12px] text-ink-2">
+          <MessageSquareDashed size={13} strokeWidth={2} className="shrink-0 text-ink-3" />
+          <span className="min-w-0 flex-1 truncate">
+            <span className="font-semibold text-ink">Temporary chat</span> · Nothing here is saved. It's gone when you turn it off or close BrewLM.
+          </span>
+          {onToggleTemporary && (
+            <button
+              onClick={onToggleTemporary}
+              className="shrink-0 rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+            >
+              Turn off
+            </button>
+          )}
+        </div>
+      )}
+
       {/* messages */}
       {/* No container query on the scroller: WebKit resets its scroll to the top
           when an outside style flips (the composer's placeholder / send button). */}
       <div ref={scrollRef} data-select-ask className="relative z-10 flex-1 overflow-y-auto">
         {!hasThread ? (
           <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+            {temporary ? (
+              <>
+                <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-2xl border border-dashed border-edge text-ink-2">
+                  <MessageSquareDashed size={18} strokeWidth={1.8} />
+                </div>
+                <p className="text-[15px] font-medium text-ink">Temporary chat</p>
+                <p className="mt-1.5 max-w-sm text-[13px] leading-relaxed text-ink-3">
+                  Ask anything about your sources. Nothing here is saved to this notebook, synced, or searchable later.
+                </p>
+              </>
+            ) : (
             <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-2xl bg-accent">
               <BrewIcon size={18} strokeWidth={1.8} className="text-accent-ink" />
             </div>
-            {settings.showChatQuotes && emptyQuote && (
+            )}
+            {!temporary && settings.showChatQuotes && emptyQuote && (
               <div className="group flex flex-col items-center">
                 <p className="max-w-md text-[15px] font-medium italic leading-relaxed text-ink-2">
                   {`“${emptyQuote.text}”`}
@@ -3514,8 +3594,8 @@ export default function ChatPanel({
         ) : (
           <div ref={threadRef} className="chat-column chat-thread mx-auto px-5 py-6">
             {messages.map((m) => (
+              <div key={m.id} data-msg-id={m.id} className="msg-anchor">
               <Bubble
-                key={m.id}
                 animate={!streamedIdsRef.current.has(m.id)}
                 role={m.role}
                 content={m.content}
@@ -3538,6 +3618,7 @@ export default function ChatPanel({
                     : undefined
                 }
               />
+              </div>
             ))}
             {streaming !== null && (
               <div className="anim-fade-up mb-5 w-full min-w-0 text-[13.5px] leading-relaxed">
@@ -4159,7 +4240,9 @@ export default function ChatPanel({
               }}
               rows={1}
               placeholder={
-                sources.length > 0
+                temporary
+                  ? "Ask in a temporary chat (not saved)…"
+                  : sources.length > 0
                   ? narrow || onClosePane
                     ? "Ask about your sources…"
                     : "Ask about your sources… (@ to reference · / for commands)"

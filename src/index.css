@@ -1040,3 +1040,19 @@ mark.cite-hit {
     box-shadow: 0 0 0 4px rgba(250, 204, 21, 0.5);
   }
 }
+/* A message opened from ⌘K search: a brief highlighter glow around it. */
+.msg-anchor.msg-hit {
+  border-radius: 14px;
+  animation: msg-hit 2.4s ease-out;
+}
+@keyframes msg-hit {
+  0%,
+  35% {
+    background: rgba(250, 204, 21, 0.16);
+    box-shadow: 0 0 0 8px rgba(250, 204, 21, 0.16);
+  }
+  100% {
+    background: transparent;
+    box-shadow: 0 0 0 8px rgba(250, 204, 21, 0);
+  }
+}
