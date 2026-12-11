@@ -3,7 +3,7 @@
  * an OpenRouter key this server creates for them (openrouter.ts).
  *
  *   GET  /v1/ai/config   → which model does each job (aiConfig.ts); public
- *   POST /v1/ai/openrouter/{chat/completions,audio/speech,embeddings,images}
+ *   POST /v1/ai/openrouter/{chat/completions,audio/speech,audio/transcriptions,embeddings,images}
  *                        → OpenRouter's response, run on the account's key   (402 without an AI plan)
  *   GET  /v1/ai/usage    → { plan, trial, usedFraction, resetsAt, left: { chats, audioOverviews, … }, topupAdds }
  *
@@ -410,7 +410,7 @@ async function forgetKey(env: Env, row: AiAccount, now = Date.now()): Promise<vo
 /* ---------------------------------- proxy --------------------------------- */
 
 /** The OpenRouter endpoints BrewLM's features use; nothing else is forwarded. */
-const PROXIED = new Set(["chat/completions", "audio/speech", "embeddings", "images"]);
+const PROXIED = new Set(["chat/completions", "audio/speech", "audio/transcriptions", "embeddings", "images"]);
 /** Transcription sends up to 25 MB of audio as base64 inside the JSON. */
 const MAX_PROXY_BODY = 40 * 1024 * 1024;
 /** Variants of an allowed model that OpenRouter serves the same way (web search). */
@@ -522,10 +522,13 @@ async function proxy(req: Request, env: Env, user: User, endpoint: string, now =
   if (await currentPause(env, now)) return orFail(503, PAUSED_MESSAGE);
   if (await isBlocked(env, user.id)) return orFail(403, BLOCKED_MESSAGE);
   // OpenRouter's per-user id, for its abuse checks; the account id is opaque.
-  if (endpoint === "chat/completions") body.user = user.id;
+  if (endpoint === "chat/completions" || endpoint === "audio/transcriptions") body.user = user.id;
   // The cheapest provider that's up serves each request (the config's prices
   // assume it); OpenRouter falls back to the next one if it fails.
   if (endpoint === "chat/completions" && body.provider === undefined) body.provider = { sort: "price" };
+  // Speech to text takes no sort, so the cheapest provider is named first (the others still back it up).
+  if (endpoint === "audio/transcriptions" && body.provider === undefined && body.model === AI_CONFIG.roles.stt.model)
+    body.provider = { order: [...AI_CONFIG.roles.stt.providers] };
   const payload = JSON.stringify(body);
 
   for (let attempt = 0; attempt < 2; attempt++) {

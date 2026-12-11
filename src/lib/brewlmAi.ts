@@ -29,6 +29,11 @@ export interface AiConfig {
     background: string;
     research: { planner: string; reader: string };
     tts: { model: string; voices: { host: string; cohost: string } };
+    /** Speech to text (OpenRouter's /audio/transcriptions); configs from before 5.12 have none. */
+    stt?: { model: string; providers?: string[] };
+    /** Reads pictures; configs from before 5.12 have none, and `transcribe` does it. */
+    vision?: string;
+    /** The audio-and-pictures chat model of older configs: used only when stt or vision is missing. */
     transcribe: string;
     image: string;
     embedding: { model: string; dims: number; version: number };
@@ -58,6 +63,8 @@ const BUILT_IN: AiConfig = {
     background: "z-ai/glm-5.3-flash",
     research: { planner: "deepseek/deepseek-v4.1-flash-1017", reader: "z-ai/glm-5.3-flash" },
     tts: { model: "heygen/heygen-voice-1-turbo", voices: { host: "nadine", cohost: "gareth" } },
+    stt: { model: "openai/whisper-large-v3-turbo", providers: ["deepinfra"] },
+    vision: "google/gemini-3.5-flash-lite",
     transcribe: "google/gemini-3.5-flash-lite",
     image: "recraft/recraft-v4.1-flash",
     embedding: { model: "openai/text-embedding-3-small", dims: 512, version: 1 },

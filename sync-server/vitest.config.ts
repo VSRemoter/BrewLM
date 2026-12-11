@@ -43,7 +43,7 @@ const orKeys = new Map<string, { key: string; name: string; limit: number | null
 const orLast = new Map<string, { path: string; auth: string | null; referer: string | null; body: unknown }>();
 let orBroke = false;
 let orCredits = { total: 100, used: 0 };
-const INFERENCE = ["/chat/completions", "/audio/speech", "/embeddings", "/images"];
+const INFERENCE = ["/chat/completions", "/audio/speech", "/audio/transcriptions", "/embeddings", "/images"];
 async function fakeOpenRouter(req: Request, url: URL): Promise<Response> {
   const path = url.pathname.replace(/^\/api\/v1/, "");
   if (path === "/__last") return Response.json(orLast.get(url.searchParams.get("hash") ?? "") ?? null);

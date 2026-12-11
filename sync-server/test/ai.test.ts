@@ -229,6 +229,12 @@ describe("BrewLM AI proxy", () => {
     expect(other.error).toMatch(/doesn't run openai\/gpt-9-ultra/);
     expect((await ask(p.session, { ...chat, models: [AI_CONFIG.tiers.fast.model, "openai/gpt-9-ultra"] }, "chat/completions")).status).toBe(403);
     expect((await ask(p.session, { model: AI_CONFIG.roles.tts.model, input: "hi", voice: "Puck" }, "audio/speech")).status).toBe(200);
+    const stt = { model: AI_CONFIG.roles.stt.model, input_audio: { data: "AAAA", format: "m4a" } };
+    expect((await ask(p.session, stt, "audio/transcriptions")).status).toBe(200);
+    const sentStt = await last((await row(p.id))!.key_hash!);
+    expect(sentStt.body.user).toBe(p.id);
+    expect(sentStt.body.provider).toEqual({ order: AI_CONFIG.roles.stt.providers });
+    expect((await ask(p.session, { ...stt, model: "openai/whisper-1" }, "audio/transcriptions")).status).toBe(403);
     expect((await ask(p.session, EMBED, "keys")).status).toBe(404);
     expect((await ask(p.session, EMBED, "../keys")).status).toBe(404);
     expect((await call("/v1/ai/openrouter/embeddings", { method: "POST", session: p.session, body: "not json" })).status).toBe(400);

@@ -43,6 +43,15 @@ export const AI_CONFIG = {
     research: { planner: "deepseek/deepseek-v4.1-flash-1017", reader: "z-ai/glm-5.3-flash" },
     // HeyGen voices: nadine, tabitha, noelle, meredith, sabrina, bram, gareth, lucian, weston, vincent.
     tts: { model: "heygen/heygen-voice-1-turbo", voices: { host: "nadine", cohost: "gareth" } },
+    /** Speech to text, through OpenRouter's /audio/transcriptions (not a chat model). */
+    stt: { model: "openai/whisper-large-v3-turbo", providers: ["deepinfra"] },
+    /** Reads pictures, scanned pages and slides. */
+    vision: "google/gemini-3.5-flash-lite",
+    /**
+     * Before stt and vision existed, app versions up to 5.11 transcribed audio and
+     * read pictures with this chat model; it stays for them. Newer versions use it
+     * only when the live config has no stt or vision.
+     */
     transcribe: "google/gemini-3.5-flash-lite",
     // Recraft takes no reference picture, so BrewLM AI can't /edit or /remix pictures.
     image: "recraft/recraft-v4.1-flash",
@@ -52,7 +61,7 @@ export const AI_CONFIG = {
 
 /**
  * Rough cost of one of each thing, in US dollars of OpenRouter credit, for the
- * "≈ N left" estimates (prices checked 2026-11-07, cheapest providers first,
+ * "≈ N left" estimates (prices checked 2026-11-07, transcription 2026-12-11; cheapest providers first,
  * rounded up to stay on the safe side). Never sent to the app: it shows
  * counts and a percentage, not dollars.
  */
@@ -60,7 +69,9 @@ export const AI_ESTIMATES = {
   chats: 0.001, // a Fast (GLM 5.3 Flash) reply with ~20k tokens of sources
   audioOverviews: 0.05, // ~10 minutes: ~9,000 characters of HeyGen voice ($4/M) plus the script
   researchRuns: 0.08, // mostly web-search fees
-  transcriptionHours: 0.07,
+  // Whisper Large V3 Turbo: $0.012/hour on DeepInfra, tried first; Groq and Prime Intellect
+  // ($0.04/hour) take over only when it's down. (5.11 and older still use Gemini, ~$0.065/hour.)
+  transcriptionHours: 0.015,
   images: 0.01, // Recraft V4.1 Flash, $0.007
 } as const;
 

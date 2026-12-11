@@ -48,7 +48,7 @@ const OPENROUTER_AUDIO_MODEL = "google/gemini-2.5-flash";
  */
 export async function visionModel(s: Pick<Settings, "provider" | "model" | "localVisionModel">, p: Provider): Promise<string> {
   if (p === "local") return s.localVisionModel.trim();
-  if (p === "brewlm") return aiConfigNow().roles.transcribe;
+  if (p === "brewlm") return aiConfigNow().roles.vision ?? aiConfigNow().roles.transcribe;
   if (p === "openrouter" && s.provider === "openrouter" && (await acceptsImages(s.model))) return s.model.trim();
   return VISION_MODELS[p];
 }
@@ -567,6 +567,8 @@ async function transcribeOnce(s: Settings, p: Provider, blob: Blob, filename: st
   if (p === "local") return s.localSttEngine === "builtin" ? builtinTranscribe(s, blob) : localTranscribe(s, blob, filename);
   if (p === "openai") return openAiTranscribe(keyFor(s, p), blob, filename, pick);
   const data = bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
+  const stt = p === "brewlm" ? aiConfigNow().roles.stt : undefined;
+  if (stt?.model) return speechToText(p, keyFor(s, p), stt.model, data, ext);
   let lastErr: unknown = null;
   const models = p === "brewlm" ? [aiConfigNow().roles.transcribe] : withPick(pick, [OPENROUTER_AUDIO_MODEL]);
   for (const model of models) {
@@ -582,6 +584,55 @@ async function transcribeOnce(s: Settings, p: Provider, blob: Blob, filename: st
     }
   }
   throw lastErr;
+}
+
+/** A Whisper segment in a verbose_json reply (the fields vary by provider). */
+interface SttSegment {
+  text?: string;
+  start?: number;
+  end?: number;
+  no_speech_prob?: number;
+  avg_logprob?: number;
+}
+
+/** A pause this long between segments starts a new paragraph. */
+const PARAGRAPH_PAUSE_SECONDS = 2;
+
+/**
+ * Whisper's segments as paragraphs, split at pauses (its plain `text` is one
+ * long line). Segments Whisper itself would call silence are dropped: on quiet
+ * stretches it tends to invent lines like "Thank you for watching."
+ */
+export function sttParagraphs(json: { text?: unknown; segments?: unknown }): string {
+  const segments = Array.isArray(json.segments) ? (json.segments as SttSegment[]) : [];
+  if (!segments.length) return String(json.text ?? "").trim();
+  const paragraphs: string[][] = [];
+  let lastEnd: number | null = null;
+  for (const seg of segments) {
+    const text = String(seg.text ?? "").trim();
+    if (!text) continue;
+    if ((seg.no_speech_prob ?? 0) > 0.6 && (seg.avg_logprob ?? 0) < -1) continue;
+    const pause = lastEnd !== null && typeof seg.start === "number" ? seg.start - lastEnd : 0;
+    if (!paragraphs.length || pause >= PARAGRAPH_PAUSE_SECONDS) paragraphs.push([]);
+    paragraphs[paragraphs.length - 1].push(text);
+    if (typeof seg.end === "number") lastEnd = seg.end;
+  }
+  return paragraphs.map((words) => words.join(" ")).join("\n\n");
+}
+
+/** A speech-to-text model (Whisper and the like) on OpenRouter's /audio/transcriptions: base64 audio in, text out. */
+async function speechToText(p: Provider, key: string, model: string, data: string, format: string): Promise<string> {
+  const or = openRouterApi(p, key);
+  const res = await platform.fetch(`${or.base}/audio/transcriptions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${or.key}`, ...or.headers },
+    body: JSON.stringify({ model, input_audio: { data, format }, response_format: "verbose_json", timestamp_granularities: ["segment"] }),
+    connectTimeout: 30000,
+  });
+  if (!res.ok) throw await failure(res);
+  const json = await res.json();
+  void recordUsage("sources", p, model, { costUsd: typeof json?.usage?.cost === "number" ? json.usage.cost : undefined });
+  return sttParagraphs(json ?? {});
 }
 
 /** Providers that can transcribe with the configured keys, in the order they're tried. */
