@@ -1,18 +1,17 @@
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AI_TIERS,
   aiBlock,
   aiConfigNow,
-  brewlmModelLabel,
   costLabel,
   costVsFast,
+  FAKE_AI_USAGE,
   fetchAiUsage,
   loadAiConfig,
   TIER_DESCRIPTIONS,
   tierOf,
   type AiConfig,
-  type AiCounts,
   type AiUsage,
 } from "../../lib/brewlmAi";
 import { buyAiTopup, changePlan, getSyncStatus, onSyncStatus, type SyncStatus } from "../../lib/sync";
@@ -28,6 +27,9 @@ export function useAiAccess(): { status: SyncStatus; access: Access } {
   const [status, setStatus] = useState<SyncStatus>(getSyncStatus());
   useEffect(() => onSyncStatus(setStatus), []);
   const plan = status.account?.plan;
+  // Dev preview (VITE_FAKE_AI_USAGE): act as a signed-in Pro subscriber.
+  if (FAKE_AI_USAGE !== null)
+    return { status: { ...status, account: { ...status.account, plan: "pro" } as SyncStatus["account"] }, access: "ok" };
   const access: Access =
     status.state === "off"
       ? "off"
@@ -52,11 +54,15 @@ export function useAiOffered(): boolean {
   }, []);
   // The account's answer once signed in, the public one otherwise.
   const account = status.account;
+  if (FAKE_AI_USAGE !== null) return true;
   return account ? account.aiForSale === true || account.plan === "pro" || account.plan === "max" : forSale;
 }
 
-/** This month's allowance, refetched when the window regains focus (e.g. back from a top-up checkout). */
-function useAiUsage(enabled: boolean): AiUsage | null {
+/**
+ * This month's allowance, refetched when the window regains focus (e.g. back
+ * from a top-up checkout) and whenever `refresh` changes (e.g. an answer ended).
+ */
+function useAiUsage(enabled: boolean, refresh?: unknown): AiUsage | null {
   const [usage, setUsage] = useState<AiUsage | null>(null);
   useEffect(() => {
     if (!enabled) return;
@@ -68,7 +74,7 @@ function useAiUsage(enabled: boolean): AiUsage | null {
       live = false;
       window.removeEventListener("focus", load);
     };
-  }, [enabled]);
+  }, [enabled, refresh]);
   return usage;
 }
 
@@ -92,21 +98,10 @@ function useCostVsFast(models: string[]): Record<string, number> {
 
 const resetsOn = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "long", day: "numeric" });
 
-/** "about 1,200 chats, 6 audio overviews or 2 research reports", with chats counted on `ratio`× Fast's cost. */
-function countsLine(c: AiCounts, ratio = 1): string {
-  const chats = Math.floor(c.chats / Math.max(1, ratio));
-  const parts = [
-    `${chats.toLocaleString()} chat${chats === 1 ? "" : "s"}`,
-    `${c.audioOverviews} audio overview${c.audioOverviews === 1 ? "" : "s"}`,
-    `${c.researchRuns} research report${c.researchRuns === 1 ? "" : "s"}`,
-  ];
-  return `about ${parts[0]}, ${parts[1]} or ${parts[2]}`;
-}
-
 const smallButton =
   "rounded-lg border border-edge bg-panel px-2.5 py-1 text-[12px] font-medium text-ink-2 transition-colors hover:bg-hover disabled:opacity-50";
 
-function TopupButton({ onError }: { onError: (m: string) => void }) {
+function TopupButton({ onError, small }: { onError: (m: string) => void; small?: boolean }) {
   const [busy, setBusy] = useState(false);
   return (
     <button
@@ -117,7 +112,9 @@ function TopupButton({ onError }: { onError: (m: string) => void }) {
           .finally(() => setBusy(false));
       }}
       disabled={busy}
-      className="rounded-lg border border-edge bg-panel px-2.5 py-1 text-[12px] font-medium text-ink-2 transition-colors hover:bg-hover disabled:opacity-50"
+      className={`border border-edge bg-panel font-medium text-ink-2 transition-colors hover:bg-hover disabled:opacity-50 ${
+        small ? "rounded-md px-2 py-0.5 text-[11px]" : "rounded-lg px-2.5 py-1 text-[12px]"
+      }`}
     >
       {busy ? "Opening…" : "Top up…"}
     </button>
@@ -126,13 +123,12 @@ function TopupButton({ onError }: { onError: (m: string) => void }) {
 
 /**
  * Settings → AI Model (and Audio voices) with BrewLM AI picked: whether it's
- * ready, how much of this month is left (as things you can still do, counted
- * on the chat model picked), and a top-up. Never shows dollars.
+ * ready, how much of this month is left (as a percent, never counts or
+ * dollars), when it refills, and a top-up.
  */
-export function BrewLmAiStatusRow({ model }: { model?: string }) {
+export function BrewLmAiStatusRow() {
   const { status, access } = useAiAccess();
   const usage = useAiUsage(access === "ok");
-  const ratio = useCostVsFast(model ? [model] : [])[model ?? ""] ?? 1;
   const [error, setError] = useState<string | null>(null);
 
   let desc: string;
@@ -142,16 +138,14 @@ export function BrewLmAiStatusRow({ model }: { model?: string }) {
     desc = `Included with the Pro and Max plans; you're on ${status.account?.plan === "trial" ? "the free trial" : "a plan without it"}. Choose Pro or Max in Settings → Sync, or pick another provider with your own key.`;
   else if (usage?.paused) desc = "BrewLM AI is paused for a little while. Try again later, or use your own API key meanwhile.";
   else if (!usage?.left) desc = `Included with your ${status.account?.plan === "max" ? "Max" : "Pro"} plan. No API key needed.`;
-  else if (usage.unlocksAt)
-    desc = `Left this week: ${countsLine(usage.left, ratio)}${
-      model && ratio >= 1.5 ? ` on ${brewlmModelLabel(model)}` : ""
-    }. New plans start with part of the month's AI in their first week; the rest unlocks ${resetsOn(usage.unlocksAt)}.`;
-  else
-    desc = `${usage.trial ? "Left in your trial" : "Left this month"}: ${countsLine(usage.left, ratio)}${
-      model && ratio >= 1.5 ? ` on ${brewlmModelLabel(model)}` : ""
-    }. Refills ${resetsOn(usage.resetsAt)}.${
-      usage.topupAdds ? ` A top-up adds ${countsLine(usage.topupAdds, ratio)} and lasts until you use it.` : ""
-    }`;
+  else {
+    const left = 100 - Math.round(Math.min(1, Math.max(0, usage.usedFraction)) * 100);
+    desc = usage.unlocksAt
+      ? `${left}% of this week's AI left. New plans start with part of the month's AI in their first week; the rest unlocks ${resetsOn(usage.unlocksAt)}.`
+      : `${left}% left ${usage.trial ? "in your trial" : "this month"}. Refills ${resetsOn(usage.resetsAt)}.${
+          usage.topupAdds ? " A top-up adds more right away and lasts until you use it." : ""
+        }`;
+  }
 
   const used = usage && access === "ok" ? Math.round(usage.usedFraction * 100) : null;
   return (
@@ -196,6 +190,133 @@ export function BrewLmAiStatusRow({ model }: { model?: string }) {
       </Row>
       {error && <p className="pb-3 text-[12px] text-danger">{error}</p>}
     </>
+  );
+}
+
+/** From this share of the allowance used, the ring turns amber; from the next, red. */
+const RING_WARN = 0.8;
+const RING_DANGER = 0.95;
+
+/**
+ * The chat composer's usage ring: how much of this month's BrewLM AI a paying
+ * Pro or Max subscriber has used, at a glance. Clicking it shows what's left,
+ * when it refills, and a top-up. Hidden for everyone else (signed out, no plan,
+ * the free trial) and while BrewLM AI is paused. `busy` is whether an answer
+ * is being written: the numbers are refetched when it ends.
+ */
+export function BrewLmUsageRing({ busy, onOpenSettings }: { busy: boolean; onOpenSettings: () => void }) {
+  const { status, access } = useAiAccess();
+  // Refetch once each answer ends (busy true → false), not while it streams.
+  const [answered, setAnswered] = useState(0);
+  const wasBusy = useRef(busy);
+  useEffect(() => {
+    if (wasBusy.current && !busy) setAnswered((n) => n + 1);
+    wasBusy.current = busy;
+  }, [busy]);
+  const usage = useAiUsage(access === "ok", answered);
+  const [open, setOpen] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const ref = useRef<HTMLSpanElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => {
+      if (!ref.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const esc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", away);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+
+  if (access !== "ok" || !usage || usage.trial || usage.paused) return null;
+
+  const fraction = Math.min(1, Math.max(0, usage.usedFraction));
+  const used = Math.round(fraction * 100);
+  const left = 100 - used;
+  const tone = fraction >= RING_DANGER ? "text-danger" : fraction >= RING_WARN ? "text-warn" : "text-accent";
+  const bar = fraction >= RING_DANGER ? "bg-danger" : fraction >= RING_WARN ? "bg-warn" : "bg-accent";
+  const plan = status.account?.plan === "max" ? "Max" : "Pro";
+  const ramp = !!usage.unlocksAt;
+  // The ring: r = 4.5 in a 12px box. A clearly visible full track with the share
+  // used filled in from 12 o'clock, so it reads as a gauge, not a loading spinner.
+  const r = 4.5;
+  const around = 2 * Math.PI * r;
+  const label = `BrewLM AI: ${left}% left${ramp ? " this week" : " this month"}`;
+
+  return (
+    <span ref={ref} className="relative inline-flex items-center align-middle">
+      <span aria-hidden="true" className="mx-1">
+        ·
+      </span>
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className="-my-1 flex h-5 w-5 items-center justify-center rounded-full transition-colors hover:bg-hover"
+        aria-label={label}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title={label}
+      >
+        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+          <circle cx="6" cy="6" r={r} fill="none" strokeWidth="1.75" className="text-ink-3" stroke="currentColor" strokeOpacity="0.35" />
+          {fraction > 0 && (
+            <circle
+              cx="6"
+              cy="6"
+              r={r}
+              fill="none"
+              strokeWidth="1.75"
+              stroke="currentColor"
+              className={tone}
+              strokeDasharray={`${Math.max(0.5, fraction * around)} ${around}`}
+              transform="rotate(-90 6 6)"
+            />
+          )}
+        </svg>
+      </button>
+      {open && (
+        <span
+          role="dialog"
+          aria-label="BrewLM AI usage"
+          className="absolute bottom-full left-1/2 z-30 mb-2 block w-56 -translate-x-1/2 rounded-lg border border-edge bg-panel px-3 py-2.5 text-left shadow-md"
+        >
+          <span className="flex items-baseline justify-between gap-2">
+            <span className="text-[12px] text-ink-2">
+              <span className="font-semibold text-ink">{left}% left</span> {ramp ? "this week" : "this month"}
+            </span>
+            <button
+              onClick={() => {
+                setOpen(false);
+                openSettingsAt("ai", "brewlm-ai");
+                onOpenSettings();
+              }}
+              className="shrink-0 text-[10.5px] text-ink-3 underline-offset-2 transition-colors hover:text-ink-2 hover:underline"
+              title={`BrewLM AI ${plan}: usage and top-ups in Settings`}
+            >
+              Usage details
+            </button>
+          </span>
+          <span className="mt-1.5 block h-1 overflow-hidden rounded-full bg-canvas">
+            <span className={`block h-full rounded-full ${bar}`} style={{ width: `${Math.max(2, used)}%` }} />
+          </span>
+          {fraction >= RING_WARN && usage.topupAdds && (
+            <span className="mt-1.5 block text-[11px] leading-snug text-warn">Running low. A top-up lasts until you use it.</span>
+          )}
+          <span className="mt-2 flex items-center justify-between gap-2">
+            <span className="text-[11px] text-ink-3">
+              {ramp && usage.unlocksAt ? `Rest unlocks ${resetsOn(usage.unlocksAt)}` : `Refills ${resetsOn(usage.resetsAt)}`}
+            </span>
+            <TopupButton onError={setError} small />
+          </span>
+          {error && <span className="mt-1.5 block text-[11px] text-danger">{error}</span>}
+        </span>
+      )}
+    </span>
   );
 }
 

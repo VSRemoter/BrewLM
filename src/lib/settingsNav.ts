@@ -13,6 +13,11 @@ export function openSettingsAt(id: SettingsSectionId, anchor?: string): void {
   nextAnchor = anchor ?? null;
 }
 
+/** The part of a section Settings was asked to scroll to, without using it up. */
+export function peekSettingsAnchor(): string | null {
+  return nextAnchor;
+}
+
 /** True once if Settings was opened to scroll to this part of a section. */
 export function takeSettingsAnchor(anchor: string): boolean {
   if (nextAnchor !== anchor) return false;

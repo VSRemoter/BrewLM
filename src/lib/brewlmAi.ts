@@ -238,8 +238,33 @@ export function aiBlock(message: string): "limit" | "ramp" | "plan" | null {
   return null;
 }
 
+/**
+ * Dev builds only: preview the BrewLM AI usage ring and rows without a plan.
+ * `VITE_FAKE_AI_USAGE=0.86 npm run tauri dev` acts as a Pro subscriber who has
+ * used 86% of the month (0–1). Release builds always ignore it.
+ */
+export const FAKE_AI_USAGE: number | null = (() => {
+  const raw = import.meta.env.DEV ? import.meta.env.VITE_FAKE_AI_USAGE : undefined;
+  const v = Number(raw);
+  return raw && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : null;
+})();
+
+function fakeUsage(usedFraction: number): AiUsage {
+  const now = new Date();
+  const counts = { chats: 0, audioOverviews: 0, researchRuns: 0, transcriptionHours: 0, images: 0 };
+  return {
+    plan: "pro",
+    trial: false,
+    usedFraction,
+    resetsAt: new Date(now.getFullYear(), now.getMonth() + 1, 1).getTime(),
+    left: counts,
+    topupAdds: counts,
+  };
+}
+
 /** This month's BrewLM AI allowance; null when signed out or the server can't be reached. */
 export async function fetchAiUsage(): Promise<AiUsage | null> {
+  if (FAKE_AI_USAGE !== null) return fakeUsage(FAKE_AI_USAGE);
   const server = shareServer();
   if (!server) return null;
   try {

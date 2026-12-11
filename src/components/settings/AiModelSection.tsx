@@ -370,7 +370,7 @@ export default function AiModelSection({
           />
         </Row>
         {isBrewlm ? (
-          <BrewLmAiStatusRow model={settings.model} />
+          <BrewLmAiStatusRow />
         ) : isLocal ? (
           <LocalServerRows
             key="local"

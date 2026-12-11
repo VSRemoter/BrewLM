@@ -16,7 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { onSettingsSection, takeSettingsSection } from "../../lib/settingsNav";
+import { onSettingsSection, peekSettingsAnchor, takeSettingsAnchor, takeSettingsSection } from "../../lib/settingsNav";
 import {
   entryById,
   markMatches,
@@ -199,7 +199,11 @@ export default function SettingsPage({
     return searchSettings(query, (e) => visible.has(e.section) && (!e.desktop || platform.kind === "desktop"));
   }, [query, visibleIds]);
   /** The setting picked from search, to scroll to once its section is on screen. */
-  const [reveal, setReveal] = useState<{ id: string } | null>(null);
+  // Opened from elsewhere to show one setting (openSettingsAt(section, "<setting id>")): reveal it the same way.
+  const [reveal, setReveal] = useState<{ id: string } | null>(() => {
+    const id = peekSettingsAnchor();
+    return id && entryById(id) && takeSettingsAnchor(id) ? { id } : null;
+  });
 
   const pick = (e: SettingEntry) => {
     setQuery("");

@@ -103,7 +103,7 @@ import { canPrewarm, isAbortError, prewarmCache, type LlmMessage, type StreamUsa
 import { citeTargetOf, linkCitations, type CiteTarget } from "../lib/citations";
 import { chatExcerpts, excerptCap, wholeNotebookLimit } from "../lib/chatExcerpts";
 import { aiBlock, AI_TIERS, brewlmModelLabel, costLabel, costVsFast, loadAiConfig, TIER_DESCRIPTIONS } from "../lib/brewlmAi";
-import { AiBlockedNotice } from "./settings/BrewLmAi";
+import { AiBlockedNotice, BrewLmUsageRing } from "./settings/BrewLmAi";
 import { CLOUD_BUDGET, contextBudget, ensureServerContext, type ContextBudget } from "../lib/local";
 import {
   imageAlt,
@@ -4566,6 +4566,7 @@ export default function ChatPanel({
                 </span>
               )}
             </span>
+            {settings.provider === "brewlm" && <BrewLmUsageRing busy={streaming !== null} onOpenSettings={onOpenSettings} />}
             {settings.provider !== "brewlm" &&
               ` · ${settings.provider === "local" ? "on your computer" : `via ${settings.provider === "openrouter" ? "OpenRouter" : settings.provider}`}`}
             {settings.provider === "local" && cloudJobs(settings).length > 0 && (
