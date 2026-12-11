@@ -11,6 +11,7 @@
  * desktop's open screens refresh as they do for Sync.
  */
 import { buildSystemParts, buildSystemPrompt, replySourceTitle, selectChatHistory } from "../components/ChatPanel";
+import { afterSummary, summaryPrompt } from "./chatCompact";
 import {
   addArtifact,
   addMessage,
@@ -26,6 +27,7 @@ import {
   getNotebookGrounded,
   listArtifacts,
   listMessages,
+  getChatSummary,
   listSources,
   renameArtifact,
   renameChat,
@@ -797,7 +799,9 @@ async function runChatJob(p: {
       inline: (m) => whole && m.group === "source" && !m.notebookId && sources.some((s) => s.id === m.id && isRetrievable(s)),
     }).catch(() => mentionedRaw);
     const system = buildSystemParts(sources, mentioned, retrieved, { grounded, budget, whole, groups });
-    const turns = selectChatHistory(history, budget.history);
+    // A long chat's earlier part, compacted on the desktop (chatCompact.ts).
+    const summary = await getChatSummary(chatId);
+    const turns = selectChatHistory(afterSummary(history, summary.upto), budget.history);
     let acc = "";
     let thought = "";
     let usage: StreamUsage | null = null;
@@ -853,6 +857,7 @@ async function runChatJob(p: {
           { role: "system", content: system.stable },
           ...(agentRun ? [{ role: "system" as const, content: agentInstructions(agentRun.tools) }] : []),
           ...system.excerptParts.map((content, i, all) => ({ role: "system" as const, content, cacheBreak: i === all.length - 1 })),
+          ...(summary.text ? [{ role: "system" as const, content: summaryPrompt(summary.text) }] : []),
           ...(system.volatile ? [{ role: "system" as const, content: system.volatile }] : []),
           ...turns.map((m, i) => ({
             role: m.role,

@@ -68,6 +68,21 @@ describe("temporary chats", () => {
     expect(await db.listSteps(chat)).toEqual({});
   });
 
+  it("keeps a chat's compaction summary, but never a temporary one's", async () => {
+    const nb = await db.createNotebook("Law");
+    const chat = await db.createChat(nb.id);
+    const before = raw.selectObjects("SELECT updated_at FROM chats WHERE id = '" + chat.id + "'")[0].updated_at;
+    expect(await db.getChatSummary(chat.id)).toEqual({ text: "", upto: 0 });
+    await db.setChatSummary(chat.id, { text: "- consideration", upto: 42 });
+    expect(await db.getChatSummary(chat.id)).toEqual({ text: "- consideration", upto: 42 });
+    // Housekeeping: the chat doesn't jump to the top of Recent chats.
+    expect(raw.selectObjects("SELECT updated_at FROM chats WHERE id = '" + chat.id + "'")[0].updated_at).toBe(before);
+    const temp = newTempId();
+    await db.setChatSummary(temp, { text: "secret", upto: 1 });
+    expect(await db.getChatSummary(temp)).toEqual({ text: "", upto: 0 });
+    expect(raw.selectObjects("SELECT COUNT(*) AS n FROM chats WHERE summary = 'secret'")[0].n).toBe(0);
+  });
+
   it("still saves ordinary chats", async () => {
     const nb = await db.createNotebook("Chem");
     const chat = await db.createChat(nb.id);

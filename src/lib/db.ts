@@ -149,6 +149,14 @@ async function initDb(): Promise<SqlDb> {
   if (!chatCols.some((c) => c.name === "pinned")) {
     await db.execute("ALTER TABLE chats ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0");
   }
+  // Compaction (chatCompact.ts): the running summary of messages a long chat
+  // no longer sends in full, and the created_at of the newest one it covers.
+  if (!chatCols.some((c) => c.name === "summary")) {
+    await db.execute("ALTER TABLE chats ADD COLUMN summary TEXT NOT NULL DEFAULT ''");
+  }
+  if (!chatCols.some((c) => c.name === "summary_upto")) {
+    await db.execute("ALTER TABLE chats ADD COLUMN summary_upto INTEGER NOT NULL DEFAULT 0");
+  }
   const artCols = await db.select<{ name: string }[]>("PRAGMA table_info(artifacts)");
   if (!artCols.some((c) => c.name === "pinned")) {
     await db.execute("ALTER TABLE artifacts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0");
@@ -1257,6 +1265,21 @@ export async function renameChat(id: string, title: string): Promise<void> {
 export async function setChatPinned(id: string, pinned: boolean): Promise<void> {
   const d = await getDb();
   await d.execute("UPDATE chats SET pinned = $1 WHERE id = $2", [pinned ? 1 : 0, id]);
+}
+
+/** A chat's running summary (chatCompact.ts); none for a temporary chat or one that's gone. */
+export async function getChatSummary(id: string): Promise<{ text: string; upto: number }> {
+  if (isTempId(id)) return { text: "", upto: 0 };
+  const d = await getDb();
+  const rows = await d.select<{ summary: string; summary_upto: number }[]>("SELECT summary, summary_upto FROM chats WHERE id = $1", [id]);
+  return { text: rows[0]?.summary ?? "", upto: rows[0]?.summary_upto ?? 0 };
+}
+
+/** Keep a chat's running summary. Housekeeping, so the chat's updated_at stays. */
+export async function setChatSummary(id: string, s: { text: string; upto: number }): Promise<void> {
+  if (isTempId(id)) return;
+  const d = await getDb();
+  await d.execute("UPDATE chats SET summary = $1, summary_upto = $2 WHERE id = $3", [s.text, s.upto, id]);
 }
 
 export async function touchChat(id: string): Promise<void> {

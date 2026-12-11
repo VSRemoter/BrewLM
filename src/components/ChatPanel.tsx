@@ -1,5 +1,6 @@
 import {
   MessageSquareDashed,
+  Minimize2,
   AlignLeft,
   Anchor,
   ArrowDown,
@@ -50,6 +51,8 @@ import {
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
   addMessage,
+  getChatSummary,
+  setChatSummary,
   listFolders,
   listReasoning,
   listSteps,
@@ -111,7 +114,7 @@ import {
   withLibraryImages,
 } from "../lib/genImage";
 import { isImageApiModel } from "../lib/imageApi";
-import { ensureIndexed, inDocumentOrder, isRetrievable, rankChunks, wholeNotebookFits, type RetrievedChunk } from "../lib/rag";
+import { ensureIndexed, inDocumentOrder, isRetrievable, noteModel, rankChunks, wholeNotebookFits, type RetrievedChunk } from "../lib/rag";
 import { catalogToIndex, loadAwayText, loadMentionIndex, lookupRefs, mentionsForTurn, prepareMentions, refItems } from "../lib/mentionLinks";
 import { imageRoute } from "../lib/featureRoute";
 import { cloudJobs, ensureMediaText } from "../lib/media";
@@ -180,6 +183,8 @@ import { openSettingsAt } from "../lib/settingsNav";
 import { CHAT_QUOTES_ANCHOR } from "./settings/ChatQuotesCard";
 import { askPrompt, onAsk, type AskDetail } from "../lib/selectAsk";
 import { usePendingMessage } from "../lib/jump";
+import { commandRows, opensGroup, type MenuRow } from "../lib/commandMenu";
+import { afterSummary, COMPACT_RE, compactNote, foldIntoSummary, NO_SUMMARY, summaryPrompt, toFold, type ChatSummary } from "../lib/chatCompact";
 
 const HISTORY_LIMIT = 16;
 const EMPTY_INDEX: MentionIndex = { notebooks: [], folders: [], items: [] };
@@ -214,6 +219,13 @@ const PICKER_CMD: Record<PickerKind, string> = {
   voicehost: "/voicehost",
   voicecohost: "/voicecohost",
   voice: "/voice",
+};
+
+/** The palette's families (commandMenu.ts): the voice pickers live under /voice. */
+const CMD_GROUPS = { under: { voicehost: "voice", voicecohost: "voice" } };
+/** What a family with no command of its own does, on its collapsed row. */
+const CMD_GROUP_DESC: Record<string, string> = {
+  thinking: "Open or fold each reply's reasoning by default",
 };
 
 /** Registry behind the `/` autocomplete palette. */
@@ -515,6 +527,13 @@ const COMMANDS: ChatCommand[] = [
     takesArgs: false,
   },
   {
+    cmd: "/compact",
+    usage: "/compact",
+    desc: "Fold this long chat into a short summary the AI remembers",
+    icon: Minimize2,
+    takesArgs: false,
+  },
+  {
     cmd: "/star",
     usage: "/star",
     desc: "Star or un-star this notebook",
@@ -677,6 +696,7 @@ Type \`/\` in the composer to browse them (arrow keys + Enter).
 - \`/remove <sources|chats|studios> [type]\` — bulk delete. \`/remove sources\` wipes every source; \`/remove chats\` deletes all chat threads and starts fresh; \`/remove studios\` clears the Studio. Narrow it with a type, e.g. \`/remove sources links\` (text, links, pdf, images, audio, files) or \`/remove studios audios\` (flashcards, quizzes, mindmaps, audios, reports, research, drawings).
 - \`/return\` — goes back to the homepage (everything is saved).
 - \`/clear\` — deletes this chat thread entirely and starts fresh (unlike \`/new\`, which keeps it).
+- \`/compact\` — folds the conversation so far into a short summary the AI keeps instead of the full messages (they stay on screen). Long chats also do this on their own as older messages leave the AI's view, so it never just forgets the start of a session.
 - \`/note <text>\` — pastes text straight into your Sources panel (great for lecture notes) and @-mentions it.
 - \`/url <link>\` — fetches a webpage into your Sources panel and @-mentions it.
 - \`/rename <title>\` — renames this chat thread, e.g. \`/rename "Math notes wk 4"\`.
@@ -1612,12 +1632,27 @@ export default function ChatPanel({
   const cmdHits = useMemo(() => {
     if (cmdQuery === null) return [];
     const q = cmdQuery.query;
-    return q ? COMMANDS.filter((c) => c.cmd.slice(1).startsWith(q)) : COMMANDS;
+    return commandRows(COMMANDS, q, CMD_GROUPS);
   }, [cmdQuery]);
   const cmdActiveIdx = Math.min(cmdQuery?.active ?? 0, Math.max(cmdHits.length - 1, 0));
 
   /** Insert the picked command; arg-commands continue into their own flow. */
-  const acceptCommand = (c: ChatCommand) => {
+  const acceptCommand = (row: MenuRow<ChatCommand>) => {
+    // A collapsed family (/model, /provider…): open it to its options.
+    const open = opensGroup(row, cmdQuery?.query ?? "", CMD_GROUPS);
+    if (open || row.kind === "group") {
+      const name = open ?? (row.kind === "group" ? row.key : "");
+      setDraft(`/${name}`);
+      setCmdQuery({ query: name, active: 0 });
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (!ta) return;
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      });
+      return;
+    }
+    const c = row.command;
     setCmdQuery(null);
     if (c.takesArgs) {
       setDraft(`${c.cmd} `);
@@ -2270,6 +2305,8 @@ export default function ChatPanel({
   useEffect(() => {
     if (!chatId || streaming !== null) return;
     return onRemoteChanges((c) => {
+      // Another device may have compacted a chat: read summaries again.
+      if (c.tables.has("chats")) summariesRef.current.clear();
       if (!c.tables.has("messages") || !c.chatIds.has(chatId)) return;
       void import("../lib/db").then(({ listMessages }) => listMessages(chatId).then(setMsgs));
     });
@@ -2333,6 +2370,74 @@ export default function ChatPanel({
     messagesRef.current =
       typeof next === "function" ? next(messagesRef.current) : next;
     setMessages(messagesRef.current);
+  };
+
+  /* ------------------------------ compaction ------------------------------ */
+
+  /** Each chat's running summary (chatCompact.ts), loaded once; a temporary chat's lives only here. */
+  const summariesRef = useRef(new Map<string, ChatSummary>());
+  /** Compaction work per chat, one after another. */
+  const compactingRef = useRef(new Map<string, Promise<unknown>>());
+  const loadSummary = async (id: string): Promise<ChatSummary> => {
+    const known = summariesRef.current.get(id);
+    if (known) return known;
+    const s = await getChatSummary(id).catch(() => NO_SUMMARY);
+    summariesRef.current.set(id, s);
+    return s;
+  };
+  const keepSummary = async (id: string, s: ChatSummary) => {
+    summariesRef.current.set(id, s);
+    await setChatSummary(id, s);
+  };
+  const queueCompact = <T,>(id: string, job: () => Promise<T>): Promise<T> => {
+    const next = (compactingRef.current.get(id) ?? Promise.resolve()).catch(() => {}).then(job);
+    compactingRef.current.set(id, next);
+    return next;
+  };
+  const foldUsage = (u: StreamUsage) => void recordUsage("chat", settings.provider, noteModel(settings), u);
+  /**
+   * After a reply: the messages the next message's history window will let go
+   * of are folded into the summary now, in the background, so sending isn't held up.
+   */
+  const autoCompact = (id: string, all: ChatMessage[]) =>
+    queueCompact(id, async () => {
+      const s = await loadSummary(id);
+      const visible = afterSummary(all, s.upto);
+      // The next message, as it will be sent: this conversation plus one more.
+      const probe: ChatMessage = { id: "", notebook_id: notebookId, chat_id: id, role: "user", content: "", created_at: Date.now() };
+      const keep = selectChatHistory([...visible, probe], contextBudget(settings).history).length - 1;
+      const fold = toFold(visible, keep);
+      if (!fold.length) return;
+      const text = await foldIntoSummary(settings, s.text, fold, { onUsage: foldUsage });
+      await keepSummary(id, { text, upto: fold[fold.length - 1].created_at });
+    }).catch((e) => console.warn("compact: skipped", e));
+
+  /** /compact: fold everything before it into the summary now, and show that summary. */
+  const runCompact = async (id: string, history: ChatMessage[]) => {
+    streamingRef.current.add(id);
+    setStreaming("");
+    try {
+      const done = await queueCompact(id, async () => {
+        const s = await loadSummary(id);
+        // Everything before this /compact (the command itself isn't conversation).
+        const fold = afterSummary(history.slice(0, -1), s.upto);
+        if (fold.length < 2) {
+          return { note: s.text ? "Already compact: nothing new since the last summary." : "Nothing to compact yet.", text: null };
+        }
+        const text = await foldIntoSummary(settings, s.text, fold, { onUsage: foldUsage });
+        return { note: compactNote(text, fold.length), text };
+      });
+      const msg = await addMessage(id, notebookId, "assistant", done.note);
+      // The summary covers this command and its note too, so neither is sent again.
+      if (done.text !== null) await keepSummary(id, { text: done.text, upto: msg.created_at });
+      setMsgs((prev) => [...prev, msg]);
+    } catch (e) {
+      const msg = await addMessage(id, notebookId, "assistant", `Couldn't compact the conversation: ${e instanceof Error ? e.message : String(e)}`);
+      setMsgs((prev) => [...prev, msg]);
+    } finally {
+      streamingRef.current.delete(id);
+      setStreaming(null);
+    }
   };
 
   const removeFromQueue = (i: number) => {
@@ -2989,6 +3094,14 @@ export default function ChatPanel({
       return;
     }
 
+    // /compact — fold the conversation so far into its summary, now.
+    if (COMPACT_RE.test(text)) {
+      await runCompact(chatId, history);
+      onChatActivity?.(chatId);
+      textareaRef.current?.focus();
+      return;
+    }
+
     // /summarize — LLM call, but with a dedicated notebook-wide prompt.
     const isSummarize = SUMMARIZE_RE.test(text);
 
@@ -3099,6 +3212,9 @@ export default function ChatPanel({
             },
           }
         : null;
+    // Compaction still running from the last reply: wait for it, then send its summary.
+    await compactingRef.current.get(chatId)?.catch(() => {});
+    const summary = await loadSummary(chatId);
     // In prompt order, most stable first, so providers can reuse as much as
     // possible: rules, the tool instructions (fixed for the notebook), the
     // conversation's kept excerpts (only ever added to; a cache breakpoint
@@ -3108,8 +3224,10 @@ export default function ChatPanel({
       { role: "system", content: system.stable },
       ...(agentRun ? [{ role: "system" as const, content: agentInstructions(agentRun.tools) }] : []),
       ...system.excerptParts.map((content, i, all) => ({ role: "system" as const, content, cacheBreak: i === all.length - 1 })),
+      // The earlier conversation, compacted (stable until more is folded in).
+      ...(summary.text ? [{ role: "system" as const, content: summaryPrompt(summary.text) }] : []),
       ...(system.volatile ? [{ role: "system" as const, content: system.volatile }] : []),
-      ...selectChatHistory(history, contextBudget(settings).history).map((m, i, arr) => ({
+      ...selectChatHistory(afterSummary(history, summary.upto), contextBudget(settings).history).map((m, i, arr) => ({
         role: m.role,
         // Image embeds in past turns stay on screen but leave the context
         // (multi-hundred-KB base64 re-sent per turn = silent token burn).
@@ -3192,6 +3310,7 @@ export default function ChatPanel({
         }));
       }
       setMsgs((prev) => [...prev, assistantMsg]);
+      void autoCompact(chatId, [...history, assistantMsg]);
     } catch (e) {
       if (!(isAbortError(e) || ctrl.signal.aborted)) {
         setError(e instanceof Error ? e.message : String(e));
@@ -3715,24 +3834,35 @@ export default function ChatPanel({
           {cmdQuery !== null && cmdHits.length > 0 && (
             <div className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-xl border border-edge bg-panel shadow-lg">
               <div className="max-h-56 overflow-y-auto py-1">
-                {cmdHits.map((c, i) => {
+                {cmdHits.map((row, i) => {
+                  // A collapsed family shows its bare name and what it opens to.
+                  const c = row.kind === "group" ? row.first : row.command;
                   const Icon = c.icon;
+                  const collapsed = row.options.length > 0;
+                  const name = row.kind === "group" ? `/${row.key}` : collapsed ? row.command.cmd : c.usage;
+                  const desc = row.kind === "group" ? CMD_GROUP_DESC[row.key] ?? "" : c.desc;
                   return (
                     <button
-                      key={c.cmd}
+                      key={row.kind === "group" ? `#${row.key}` : c.cmd}
                       onMouseDown={(e) => {
                         e.preventDefault();
-                        acceptCommand(c);
+                        acceptCommand(row);
                       }}
                       ref={i === cmdActiveIdx ? keepInView : undefined}
                       onMouseEnter={() => setCmdQuery((q) => (q ? { ...q, active: i } : q))}
-                      className={`flex w-full items-center gap-2.5 px-3 py-2 text-left ${
+                      className={`flex w-full items-center gap-2.5 py-2 pr-3 text-left ${row.kind === "command" && row.child ? "pl-7" : "pl-3"} ${
                         i === cmdActiveIdx ? "bg-hover" : ""
                       }`}
                     >
                       <Icon size={13} strokeWidth={1.8} className="shrink-0 text-ink-3" />
-                      <span className="shrink-0 font-mono text-[12.5px] font-semibold">{c.usage}</span>
-                      <span className="min-w-0 flex-1 truncate text-[12px] text-ink-3">{c.desc}</span>
+                      <span className="shrink-0 font-mono text-[12.5px] font-semibold">{name}</span>
+                      <span className="min-w-0 flex-1 truncate text-[12px] text-ink-3">{desc}</span>
+                      {collapsed && (
+                        <span className="flex max-w-[40%] shrink-0 items-center gap-0.5 text-[11px] text-ink-3">
+                          <span className="truncate">{row.options.join(" · ")}</span>
+                          <ChevronRight size={12} strokeWidth={2} className="shrink-0" />
+                        </span>
+                      )}
                     </button>
                   );
                 })}
