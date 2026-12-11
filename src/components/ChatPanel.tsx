@@ -177,6 +177,7 @@ import { BrewingStatus, IconButton } from "./ui";
 import { addQuote, parseQuoteArg, pickQuote, QUOTE_AUTHOR_MAX, QUOTE_LIMIT, QUOTE_TEXT_MAX, type ChatQuote } from "../lib/quotes";
 import { openSettingsAt } from "../lib/settingsNav";
 import { CHAT_QUOTES_ANCHOR } from "./settings/ChatQuotesCard";
+import { askPrompt, onAsk, type AskDetail } from "../lib/selectAsk";
 
 const HISTORY_LIMIT = 16;
 const EMPTY_INDEX: MentionIndex = { notebooks: [], folders: [], items: [] };
@@ -852,7 +853,7 @@ export function buildSystemParts(
     opts.role
       ? `# Rules\n${opts.role.rules}`
       : grounded
-      ? `# Default rules\n- Base answers on the user's sources first; say when something isn't covered.\n- Cite sources by title in parentheses, with the page, slide or time when the excerpt shows one, e.g. (Source: Week 4 lecture.pdf, p. 12) or (Source: Lecture 3.m4a, 1:05:00).\n- When a message references @Title, the user is pointing at that material — center the answer on it.\n- ${formatRules}`
+      ? `# Default rules\n- Base answers on the user's sources first; say when something isn't covered.\n- Cite sources in parentheses by title, with the page, slide or time when the excerpt shows one (else the chapter or heading), e.g. (Source: Week 4 lecture.pdf, p. 12), (Source: Lecture 3.m4a, 1:05:00) or (Source: Pharmacology.epub, \"Beta blockers\"). One citation per claim, right after it.\n- When a message references @Title, the user is pointing at that material — center the answer on it.\n- ${formatRules}`
       : `# Default rules\n- Source grounding is OFF in this notebook: answer from your own knowledge. None of the user's documents were sent with this conversation — do not claim to have read or cite specific sources.\n- Only if a message references @Title has the user handed you material — then center the answer on it and cite it.\n- ${formatRules}`
   );
 
@@ -3271,6 +3272,31 @@ export default function ChatPanel({
     void drainQueue();
   };
 
+  /**
+   * Select-to-ask (SelectionAsk.tsx): "Ask about this" quotes the selection
+   * into the composer; Explain more / Give an example send right away (or
+   * wait in the composer while a reply is still coming).
+   */
+  const selectAskRef = useRef<(d: AskDetail) => void>(() => {});
+  selectAskRef.current = ({ mode, text }) => {
+    const prompt = askPrompt(mode, text);
+    if (mode !== "ask" && chatId && streaming === null) {
+      void send(prompt);
+      return;
+    }
+    const next = mode === "ask" && draft.trim() ? `${prompt}${draft.trim()}` : prompt;
+    setDraft(next);
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (!ta) return;
+      autoSize(ta);
+      ta.focus();
+      ta.setSelectionRange(next.length, next.length);
+      ta.scrollTop = ta.scrollHeight;
+    });
+  };
+  useEffect(() => (focused ? onAsk((d) => selectAskRef.current(d)) : undefined), [focused]);
+
   /** Hover actions on a generated picture in a bubble. */
   const onImageAction = (action: string, id: string, alt: string) => {
     if (action === "more") {
@@ -3461,7 +3487,7 @@ export default function ChatPanel({
       {/* messages */}
       {/* No container query on the scroller: WebKit resets its scroll to the top
           when an outside style flips (the composer's placeholder / send button). */}
-      <div ref={scrollRef} className="relative z-10 flex-1 overflow-y-auto">
+      <div ref={scrollRef} data-select-ask className="relative z-10 flex-1 overflow-y-auto">
         {!hasThread ? (
           <div className="flex h-full flex-col items-center justify-center px-6 text-center">
             <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-2xl bg-accent">

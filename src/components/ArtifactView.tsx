@@ -6,6 +6,8 @@ import {
   Download,
   FilePlus2,
   GraduationCap,
+  Layers,
+  ListRestart,
   Loader2,
   Maximize2,
   Minimize2,
@@ -16,7 +18,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { isMediaValue, mediaBytes, mediaExt, mediaSrc } from "../lib/blobs";
-import { addSource } from "../lib/db";
+import { addArtifact, addSource } from "../lib/db";
 import { renderMarkdown } from "../lib/markdown";
 import { getZoom, subscribeZoom } from "../lib/zoom";
 import { artifactText, exportName } from "../lib/mentions";
@@ -39,6 +41,7 @@ import { PlayerControls, usePlayer, type ScriptTurn } from "./AudioPlayer";
 import MindmapView from "./MindmapView";
 import { platform } from "../platform";
 import { ankiText } from "../lib/anki";
+import { estimateTurnStarts, turnAt } from "../lib/audioTurns";
 import { GhostButton, IconButton } from "./ui";
 
 /** Filesystem-safe name for downloads. */
@@ -56,6 +59,7 @@ export default function ArtifactView({
   dark = false,
   showDetails = false,
   onFixInteractive,
+  onOpenArtifact,
 }: {
   artifact: Artifact;
   /** Minimize: back to the Studio tools and saved outputs. */
@@ -71,6 +75,8 @@ export default function ArtifactView({
   showDetails?: boolean;
   /** Repair an interactive page that failed at runtime; resolves to an error message, or null. */
   onFixInteractive?: (problem: string) => Promise<string | null>;
+  /** Open another Studio output in this panel (flashcards just made from a quiz). */
+  onOpenArtifact?: (artifact: Artifact) => void;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const [added, setAdded] = useState(false);
@@ -122,6 +128,19 @@ export default function ArtifactView({
     } catch (e) {
       setExportError(`Couldn't add to sources: ${e instanceof Error ? e.message : String(e)}`);
     }
+  };
+
+  /** The quiz's missed questions as a new Studio flashcards item (question → right answer), then open it. */
+  const missedToCards = async (missed: QuizQuestion[]) => {
+    const cards: Flashcard[] = missed.map((q) => {
+      const answer = q.options[q.answerIndex] ?? "";
+      const card: Flashcard = { front: q.question, back: q.explanation ? `${answer} — ${q.explanation}` : answer };
+      if (q.source) card.source = q.source;
+      return card;
+    });
+    const made = await addArtifact(artifact.notebook_id, "flashcards", `Missed: ${artifact.title}`, JSON.stringify(cards));
+    onArtifactChanged?.();
+    onOpenArtifact?.(made);
   };
 
   /** Flashcards or a quiz as an Anki import file (anki.ts): File → Import in Anki. */
@@ -259,9 +278,9 @@ export default function ArtifactView({
           onFix={onFixInteractive}
         />
       ) : (
-        <div ref={rootRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+        <div ref={rootRef} data-select-ask className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
           {artifact.kind === "flashcards" && <FlashcardView data={artifact.data} />}
-          {artifact.kind === "quiz" && <QuizView data={artifact.data} />}
+          {artifact.kind === "quiz" && <QuizView data={artifact.data} onMissedCards={missedToCards} />}
           {artifact.kind === "notes" && (
             <pre className="whitespace-pre-wrap text-[13px] leading-relaxed">{artifact.data}</pre>
           )}
@@ -489,8 +508,8 @@ function FlashcardView({ data }: { data: string }) {
 
 /* --------------------------------- Quiz --------------------------------- */
 
-function QuizView({ data }: { data: string }) {
-  const questions: QuizQuestion[] = useMemo(() => {
+function QuizView({ data, onMissedCards }: { data: string; onMissedCards?: (missed: QuizQuestion[]) => Promise<void> }) {
+  const all: QuizQuestion[] = useMemo(() => {
     try {
       const parsed = JSON.parse(data);
       return Array.isArray(parsed)
@@ -501,10 +520,15 @@ function QuizView({ data }: { data: string }) {
     }
   }, [data]);
 
+  /** This round's questions: the whole quiz, or the ones missed last time ("Retry missed"). */
+  const [round, setRound] = useState<QuizQuestion[] | null>(null);
+  const questions = round ?? all;
   const [index, setIndex] = useState(0);
   const [picked, setPicked] = useState<number | null>(null);
   const [score, setScore] = useState(0);
+  const [missed, setMissed] = useState<QuizQuestion[]>([]);
   const [done, setDone] = useState(false);
+  const [cards, setCards] = useState<"making" | "error" | null>(null);
 
   if (questions.length === 0) return <ParseError />;
 
@@ -516,6 +540,7 @@ function QuizView({ data }: { data: string }) {
     if (picked !== null) return;
     setPicked(i);
     if (i === correct) setScore((s) => s + 1);
+    else setMissed((m) => [...m, q]);
   };
 
   const next = () => {
@@ -527,11 +552,24 @@ function QuizView({ data }: { data: string }) {
     setPicked(null);
   };
 
-  const restart = () => {
+  const restart = (only: QuizQuestion[] | null = null) => {
+    setRound(only);
     setIndex(0);
     setPicked(null);
     setScore(0);
+    setMissed([]);
     setDone(false);
+    setCards(null);
+  };
+
+  const makeCards = async () => {
+    if (!onMissedCards) return;
+    setCards("making");
+    try {
+      await onMissedCards(missed);
+    } catch {
+      setCards("error");
+    }
   };
 
   if (done) {
@@ -545,9 +583,31 @@ function QuizView({ data }: { data: string }) {
           {score} / {questions.length} correct
         </p>
         <p className="text-[13px] text-ink-3">
+          {round && "Just the ones you missed · "}
           {pct >= 80 ? "Excellent — you know this material well." : pct >= 50 ? "Solid. Review the weak spots and retake." : "Worth another pass through your sources."}
         </p>
-        <GhostButton onClick={restart}>Retake quiz</GhostButton>
+        <GhostButton onClick={() => restart()}>Retake quiz</GhostButton>
+        {missed.length > 0 && (
+          <div className="flex flex-wrap justify-center gap-2">
+            <button
+              onClick={() => restart(missed)}
+              className="flex items-center gap-1.5 rounded-full border border-edge px-3 py-1.5 text-[12px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+            >
+              <ListRestart size={12.5} strokeWidth={1.9} /> Retry missed ({missed.length})
+            </button>
+            {onMissedCards && (
+              <button
+                onClick={() => void makeCards()}
+                disabled={cards === "making"}
+                className="flex items-center gap-1.5 rounded-full border border-edge px-3 py-1.5 text-[12px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink disabled:opacity-50"
+              >
+                {cards === "making" ? <Loader2 size={12.5} className="animate-spin" /> : <Layers size={12.5} strokeWidth={1.9} />}
+                Make flashcards from missed
+              </button>
+            )}
+          </div>
+        )}
+        {cards === "error" && <p className="text-[12px] text-danger">Couldn't save the flashcards — try again.</p>}
       </div>
     );
   }
@@ -709,7 +769,12 @@ function parseAudio(data: string): AudioData | null {
 
 const SPEECH_OK = typeof window !== "undefined" && "speechSynthesis" in window;
 
-/** The overview's player + script. Playback lives in the app-wide player, so it outlives this modal. */
+/**
+ * The overview's player + script. Playback lives in the app-wide player, so it
+ * outlives this modal. Click a turn to play from it; the turn playing is
+ * highlighted. Audio files keep no per-turn timings, so turn starts are
+ * estimated from text length (audioTurns.ts).
+ */
 function AudioView({ id, title, data }: { id: string; title: string; data: string }) {
   const parsed = useMemo(() => parseAudio(data), [data]);
   const player = usePlayer();
@@ -721,11 +786,59 @@ function AudioView({ id, title, data }: { id: string; title: string; data: strin
     return () => setOpenId(null);
   }, [id, setOpenId]);
 
-  if (!parsed) return <ParseError />;
-  const { audio, script, note } = parsed;
   const loaded = player.track?.id === id;
-  const current = loaded ? player.line : null;
-  const start = () => player.play({ id, title, src: audio ? mediaSrc(audio) : null, script });
+  const audio = parsed?.audio ?? null;
+  const script = parsed?.script;
+  const length = loaded && audio ? player.length : 0;
+  const starts = useMemo(() => (script && length > 0 ? estimateTurnStarts(script, length) : null), [script, length]);
+  const current = !loaded ? null : audio ? (starts ? turnAt(starts, player.position) : null) : player.line;
+
+  /** A turn clicked before the audio's length was known: jump there once it is. */
+  const pendingRef = useRef<number | null>(null);
+  useEffect(() => {
+    const turn = pendingRef.current;
+    if (turn == null || !starts) return;
+    pendingRef.current = null;
+    player.seek(starts[turn]);
+  }, [starts, player]);
+
+  // Keep the turn playing in view, gently: only when it changes, only if it's
+  // out of sight, and not while the user is scrolling the transcript themselves.
+  const turnRefs = useRef<(HTMLParagraphElement | null)[]>([]);
+  const userScrollAt = useRef(0);
+  useEffect(() => {
+    const mark = () => (userScrollAt.current = Date.now());
+    window.addEventListener("wheel", mark, { passive: true });
+    window.addEventListener("touchmove", mark, { passive: true });
+    return () => {
+      window.removeEventListener("wheel", mark);
+      window.removeEventListener("touchmove", mark);
+    };
+  }, []);
+  useEffect(() => {
+    if (current == null || !player.playing || Date.now() - userScrollAt.current < 4000) return;
+    turnRefs.current[current]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current]);
+
+  if (!parsed || !script) return <ParseError />;
+  const { note } = parsed;
+  const track = { id, title, src: audio ? mediaSrc(audio) : null, script };
+  const start = () => player.play(track);
+  const canPlay = !!audio || SPEECH_OK;
+
+  const playTurn = (i: number) => {
+    // A drag that selected text isn't a click on the turn.
+    if (window.getSelection()?.toString()) return;
+    if (!audio) return player.play(track, i);
+    if (!loaded || !starts) {
+      pendingRef.current = i;
+      if (!loaded) player.play(track);
+      return;
+    }
+    player.seek(starts[i]);
+    if (!player.playing) player.toggle();
+  };
 
   return (
     <div className="flex flex-col gap-3">
@@ -734,9 +847,10 @@ function AudioView({ id, title, data }: { id: string; title: string; data: strin
           <PlayerControls />
           <p className="mt-1.5 text-[11px] text-ink-3">
             {audio ? "Keeps playing if you minimize or close this — the player stays on screen." : `Read with your device's voices${note ? ` · ${note}` : ""} — keeps playing if you minimize this.`}
+            {" "}Click a line to play from there.
           </p>
         </div>
-      ) : audio || SPEECH_OK ? (
+      ) : canPlay ? (
         <div className="flex items-center gap-3">
           <GhostButton onClick={start}>
             <Play size={11} className="mr-1.5 inline" /> {audio ? "Play" : "Play with system voices"}
@@ -751,15 +865,22 @@ function AudioView({ id, title, data }: { id: string; title: string; data: strin
         </p>
       )}
 
-      <div className="rounded-xl border border-edge-soft bg-canvas p-3.5">
+      <div className="rounded-xl border border-edge-soft bg-canvas p-2">
         {script.map((t, i) => (
           <p
             key={i}
-            onClick={!audio && loaded ? () => player.seek(i) : undefined}
-            title={!audio && loaded ? "Read from here" : undefined}
-            className={`text-[12.5px] leading-relaxed ${
-              current === i ? "-mx-1.5 rounded-md bg-hover-soft px-1.5" : ""
-            } ${!audio && loaded ? "cursor-pointer hover:text-ink" : ""}`}
+            ref={(el) => {
+              turnRefs.current[i] = el;
+            }}
+            onClick={canPlay ? () => playTurn(i) : undefined}
+            onKeyDown={canPlay ? (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), playTurn(i)) : undefined}
+            role={canPlay ? "button" : undefined}
+            tabIndex={canPlay ? 0 : undefined}
+            title={canPlay ? "Play from here" : undefined}
+            aria-current={current === i ? "true" : undefined}
+            className={`rounded-md px-1.5 py-0.5 text-[12.5px] leading-relaxed transition-colors duration-300 ${
+              current === i ? "bg-hover-soft" : ""
+            } ${canPlay ? "cursor-pointer hover:bg-hover-soft/60" : ""}`}
           >
             <span className={`font-semibold ${t.speaker === "Alex" ? "text-accent" : "text-ink"}`}>
               {SPEAKER_LABEL[t.speaker]}:

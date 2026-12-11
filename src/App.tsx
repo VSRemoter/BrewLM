@@ -50,6 +50,7 @@ import { platform } from "./platform";
 import type { Folder, Notebook, Settings } from "./lib/types";
 import { AudioPlayerProvider, MiniPlayerDock } from "./components/AudioPlayer";
 import { confirmAction, ConfirmHost } from "./components/ConfirmDialog";
+import { RecorderChip } from "./components/LectureRecorder";
 import { bootDone, bootStep } from "./lib/boot";
 
 export default function App() {
@@ -475,6 +476,8 @@ export default function App() {
           />
         )}
       </div>
+      {/* A recording running in a notebook that isn't on screen. */}
+      <RecorderChip activeNotebookId={tabs.active ?? null} onOpen={(id) => openTab(id)} />
       <ConfirmHost />
     </AudioPlayerProvider>
   );

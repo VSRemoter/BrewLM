@@ -37,6 +37,17 @@ async function initDb(): Promise<SqlDb> {
       mime TEXT,
       created_at INTEGER NOT NULL
     )`);
+  // Original recordings kept alongside a source's compressed speech copy
+  // (Settings → Keep original audio). On this device only: no sync triggers,
+  // and referencedBlobRefs leaves them out of what Sync uploads.
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS source_originals (
+      source_id TEXT PRIMARY KEY,
+      ref TEXT NOT NULL,
+      name TEXT NOT NULL,
+      bytes INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    )`);
   // Retrieval index: chunked source text + optional embeddings (see rag.ts).
   await db.execute(`
     CREATE TABLE IF NOT EXISTS source_chunks (
@@ -830,6 +841,42 @@ export async function deleteSource(id: string): Promise<void> {
   const d = await getDb();
   await d.execute("DELETE FROM sources WHERE id = $1", [id]);
   await d.execute("DELETE FROM source_chunks WHERE source_id = $1", [id]);
+  await d.execute("DELETE FROM source_originals WHERE source_id = $1", [id]);
+}
+
+/** A recording's original file, kept on this device (Settings → Keep original audio). */
+export interface SourceOriginal {
+  source_id: string;
+  /** brewblob: reference. */
+  ref: string;
+  /** File name as recorded or added. */
+  name: string;
+  bytes: number;
+  created_at: number;
+}
+
+export async function setSourceOriginal(sourceId: string, ref: string, name: string, bytes: number): Promise<void> {
+  const d = await getDb();
+  await d.execute(
+    "INSERT OR REPLACE INTO source_originals (source_id, ref, name, bytes, created_at) VALUES ($1, $2, $3, $4, $5)",
+    [sourceId, ref, name, bytes, Date.now()]
+  );
+}
+
+export async function getSourceOriginal(sourceId: string): Promise<SourceOriginal | null> {
+  const d = await getDb();
+  const rows = await d.select<SourceOriginal[]>("SELECT * FROM source_originals WHERE source_id = $1", [sourceId]);
+  return rows[0] ?? null;
+}
+
+/** Ids of a notebook's sources that have an original kept. */
+export async function sourcesWithOriginals(notebookId: string): Promise<Set<string>> {
+  const d = await getDb();
+  const rows = await d.select<{ source_id: string }[]>(
+    "SELECT o.source_id FROM source_originals o JOIN sources s ON s.id = o.source_id WHERE s.notebook_id = $1",
+    [notebookId]
+  );
+  return new Set(rows.map((r) => r.source_id));
 }
 
 /* ---------------------------- Source chunks (RAG) ---------------------------- */
@@ -1103,6 +1150,8 @@ export async function pruneOrphanImages(): Promise<void> {
  * a file is saved a moment before the row that points at it.
  */
 export async function pruneOrphanBlobs(): Promise<void> {
+  // Originals of sources deleted some other way (a notebook purged, Sync).
+  await (await getDb()).execute("DELETE FROM source_originals WHERE source_id NOT IN (SELECT id FROM sources)");
   const res = await gcBlobs(await referencedBlobRefs());
   if (res.removed > 0)
     console.info(`media: removed ${res.removed} unused file(s), ${(res.freed_bytes / 1e6).toFixed(1)} MB`);
@@ -1134,7 +1183,9 @@ export async function referencedBlobRefs(opts: { synced?: boolean } = {}): Promi
      UNION ALL SELECT content FROM sources WHERE ${has("content")}${ownChild("sources")}
      UNION ALL SELECT data FROM images WHERE ${has("data")}${ownChild("images", true)}
      UNION ALL SELECT data FROM artifacts WHERE ${has("data")}${ownChild("artifacts")}
-     UNION ALL SELECT content FROM messages WHERE ${has("content")}${ownChild("messages", true)}`
+     UNION ALL SELECT content FROM messages WHERE ${has("content")}${ownChild("messages", true)}` +
+      // Kept originals stay on this device: cleanup keeps them, Sync never uploads them.
+      (opts.synced ? "" : `\n     UNION ALL SELECT ref FROM source_originals`)
   );
   return [...new Set(rows.flatMap((r) => blobRefsIn(r.v)))];
 }

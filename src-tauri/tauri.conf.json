@@ -60,6 +60,7 @@
       }
     },
     "macOS": {
+      "entitlements": "./Entitlements.plist",
       "dmg": {
         "background": "installer/dmg-background.png",
         "windowSize": {

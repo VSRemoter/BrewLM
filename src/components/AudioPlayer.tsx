@@ -15,6 +15,7 @@
 import { Pause, Play, RotateCcw, RotateCw, X } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { getSpeed, nextSpeed, setSpeed, speedLabel, usePlaybackSpeed } from "../lib/playbackSpeed";
 import { SPEAKER_LABEL } from "../lib/tts";
 import { BrewIcon } from "./BrewIcon";
 
@@ -46,8 +47,8 @@ interface PlayerState {
 }
 
 interface PlayerApi extends PlayerState {
-  /** Load a track (if it isn't already) and start playing. */
-  play: (track: Track) => void;
+  /** Load a track (if it isn't already) and start playing; system voices can start at script line `line`. */
+  play: (track: Track, line?: number) => void;
   toggle: () => void;
   /** Seconds for audio, a line index for system voices. */
   seek: (to: number) => void;
@@ -141,6 +142,13 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     };
   }, [patch]);
 
+  // The speed pill's choice (shared with every player; system voices pick it up from the next line).
+  const speed = usePlaybackSpeed();
+  useEffect(() => {
+    const a = audioRef.current;
+    if (a) a.playbackRate = a.defaultPlaybackRate = speed;
+  }, [speed]);
+
   /* ----------------------------- system voices ----------------------------- */
 
   const speakFrom = useCallback(
@@ -161,6 +169,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
         }
         patch({ playing: true, line: i, position: i });
         const u = new SpeechSynthesisUtterance(script[i].text);
+        u.rate = getSpeed();
         const voice = script[i].speaker === "Alex" ? va : vb;
         if (voice) u.voice = voice;
         u.onend = () => {
@@ -197,7 +206,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   }, [patch]);
 
   const play = useCallback(
-    (track: Track) => {
+    (track: Track, line?: number) => {
       const a = audioRef.current;
       const fresh = trackRef.current?.id !== track.id;
       if (fresh) {
@@ -208,7 +217,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
         if (track.src && a) a.src = track.src;
       }
       if (track.src) void a?.play();
-      else void speakFrom(fresh ? 0 : (state.line ?? 0));
+      else void speakFrom(line ?? (fresh ? 0 : (state.line ?? 0)));
     },
     [patch, speakFrom, state.line]
   );
@@ -365,7 +374,29 @@ export function PlayerControls({ compact = false }: { compact?: boolean }) {
       <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-3">
         {audio ? `${fmtTime(p.position)} / ${fmtTime(p.length)}` : `Line ${Math.min(value + 1, p.track.script.length)} / ${p.track.script.length}`}
       </span>
+      <SpeedPill />
     </div>
+  );
+}
+
+/**
+ * Playback speed: click to cycle 1× → 1.25× → 1.5× → 1.75× → 2× → 1×. One
+ * remembered speed for every player (playbackSpeed.ts); each player applies it.
+ */
+export function SpeedPill({ className = "" }: { className?: string }) {
+  const speed = usePlaybackSpeed();
+  return (
+    <button
+      type="button"
+      onClick={() => setSpeed(nextSpeed(speed))}
+      title="Playback speed — click to change"
+      aria-label={`Playback speed ${speedLabel(speed)}`}
+      className={`flex h-6 min-w-[42px] shrink-0 items-center justify-center rounded-full border px-1.5 font-mono text-[10.5px] tabular-nums transition-colors ${
+        speed === 1 ? "border-edge text-ink-3 hover:border-ink-3 hover:text-ink-2" : "border-accent text-accent hover:opacity-85"
+      } ${className}`}
+    >
+      {speedLabel(speed)}
+    </button>
   );
 }
 
@@ -490,8 +521,9 @@ function DockedPlayer({ edge }: { edge: boolean }) {
         </button>
       </div>
       {seeking && (
-        <div className="flex px-3.5 pb-2.5">
+        <div className="flex items-center gap-2 px-3.5 pb-2.5">
           <SeekBar />
+          <SpeedPill />
         </div>
       )}
     </div>

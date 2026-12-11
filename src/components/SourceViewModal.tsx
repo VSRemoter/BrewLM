@@ -1,5 +1,5 @@
-import { ChevronLeft, ChevronRight, Landmark, Link2, Trash2 } from "lucide-react";
-import { useDeferredValue, useMemo, useState } from "react";
+import { ChevronLeft, ChevronRight, Highlighter, Landmark, Link2, Trash2 } from "lucide-react";
+import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isMediaValue, mediaSrc } from "../lib/blobs";
 import { MEDIA_NOT_SHARED } from "../lib/share";
 import { deleteSource, updateSource } from "../lib/db";
@@ -8,7 +8,11 @@ import { fmtItemStorage, useItemStorage } from "../lib/storage";
 import type { Source } from "../lib/types";
 import { sectionFor, textSections } from "../lib/textSections";
 import type { CiteTarget } from "../lib/citations";
+import { locateCitation, timeBefore, type CiteLocation } from "../lib/citeMatch";
 import { GhostButton, Modal, PrimaryButton } from "./ui";
+import { SpeedPill } from "./AudioPlayer";
+import { usePlaybackSpeed } from "../lib/playbackSpeed";
+import { onAsk } from "../lib/selectAsk";
 
 /** Words in `text`, counted without splitting it (a textbook is a million characters). */
 function countWords(text: string): number {
@@ -33,13 +37,24 @@ function countWords(text: string): number {
  */
 const PAGED_VIEW_CHARS = 200_000;
 /** Read-only, one section at a time, with a box to jump to any section. */
-function PagedText({ text, tall = false, target }: { text: string; tall?: boolean; target?: CiteTarget }) {
+function PagedText({ text, tall = false, target, loc }: { text: string; tall?: boolean; target?: CiteTarget; loc?: CiteLocation | null }) {
   const sections = useMemo(() => textSections(text), [text]);
-  // A cited page, slide or time opens on its section.
-  const [at, setAt] = useState(() => (target ? sectionFor(text, sections, target) : 0));
+  // A cited page, slide or time opens on its section (on the cited passage, when it was found).
+  const [at, setAt] = useState(() => (loc ? loc.section : target ? sectionFor(text, sections, target) : 0));
   const [jump, setJump] = useState("");
   const i = Math.min(at, sections.length - 1);
   const cur = sections[i];
+  // The cited passage, highlighted when its section is showing, and scrolled to.
+  const hit = loc?.hit && loc.hit.start < cur.end && loc.hit.end > cur.start
+    ? { start: Math.max(cur.start, loc.hit.start), end: Math.min(cur.end, loc.hit.end) }
+    : null;
+  const box = useRef<HTMLDivElement>(null);
+  const mark = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const b = box.current;
+    if (!b) return;
+    b.scrollTop = mark.current ? Math.max(0, mark.current.offsetTop - b.clientHeight / 3) : 0;
+  }, [i, hit?.start]);
   const go = (n: number) => setAt(Math.max(0, Math.min(sections.length - 1, n)));
   const byPage = cur.label.startsWith("Page");
   return (
@@ -90,12 +105,57 @@ function PagedText({ text, tall = false, target }: { text: string; tall?: boolea
         </form>
       </div>
       <div
-        className={`${tall ? "h-[340px]" : "max-h-56"} overflow-y-auto whitespace-pre-wrap rounded-lg border border-edge bg-canvas px-3 py-2 font-mono text-[12px] leading-relaxed text-ink-2`}
+        ref={box}
+        className={`${tall ? "h-[340px]" : loc ? "h-56" : "max-h-56"} relative overflow-y-auto whitespace-pre-wrap rounded-lg border border-edge bg-canvas px-3 py-2 font-mono text-[12px] leading-relaxed text-ink-2`}
       >
-        {text.slice(cur.start, cur.end)}
+        {hit ? (
+          <>
+            {text.slice(cur.start, hit.start)}
+            <mark ref={mark} className="cite-hit">
+              {text.slice(hit.start, hit.end)}
+            </mark>
+            {text.slice(hit.end, cur.end)}
+          </>
+        ) : (
+          text.slice(cur.start, cur.end)
+        )}
       </div>
     </div>
   );
+}
+
+/** "page 12" / "slide 4" / "1:05:00" — the place a citation names. */
+function placeName(t: CiteTarget): string {
+  if (t.page !== undefined) return `page ${t.page}`;
+  if (t.slide !== undefined) return `slide ${t.slide}`;
+  if (t.section) return `“${t.section}”`;
+  if (t.time !== undefined) {
+    const h = Math.floor(t.time / 3600);
+    const m = Math.floor((t.time % 3600) / 60);
+    const s = String(Math.floor(t.time % 60)).padStart(2, "0");
+    return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
+  }
+  return "";
+}
+
+/** The line above a cited source: what was found, and where. */
+function citeNote(t: CiteTarget, loc: CiteLocation | null, text: string): string {
+  const place = placeName(t);
+  if (!loc) return place ? `The reply cites ${place}.` : "The reply cites this source.";
+  if (loc.hit && loc.moved) {
+    const label = textSections(text)[loc.section]?.label.toLowerCase() ?? "another part";
+    return `The reply cites ${place}, but the closest match is on ${label}. It's highlighted below.`;
+  }
+  if (loc.matched) {
+    return place
+      ? `The passage behind the reply, ${t.section ? "in" : "at"} ${place}, is highlighted below.`
+      : "The passage behind the reply is highlighted below.";
+  }
+  if (loc.hit && t.section) return `The reply cites ${place}. The exact sentence wasn't found, so that heading is highlighted below.`;
+  if (loc.hit) return `The reply cites ${place}. That moment is highlighted below and plays from there.`;
+  return place
+    ? `The reply cites ${place}. The exact sentence wasn't found there, so check the page against the reply.`
+    : "The exact passage wasn't found. The reply may be summarizing the whole source.";
 }
 
 export default function SourceViewModal({
@@ -131,19 +191,39 @@ export default function SourceViewModal({
   // Too long to edit here: shown read-only in sections (the title can still change).
   // Opened from a citation, it reads the same way, at the cited place.
   const paged = isTextLike && !isMedia && (source.content.length > PAGED_VIEW_CHARS || !!target);
+  /** Opened from a citation: where the cited passage is in the text the AI reads. */
+  const citedText = isMedia ? source.text : source.content;
+  const loc = useMemo(
+    () => (target && citedText ? locateCitation(citedText, textSections(citedText), target) : null),
+    [target, citedText]
+  );
+  /** A recording plays from the cited time, or from the found passage's timestamp. */
+  const playFrom = target?.time ?? (loc?.hit && citedText ? timeBefore(citedText, loc.hit.start) : undefined);
   /** A cited time in a recording: start playing from it once it can. */
   const seek = (el: HTMLAudioElement | null) => {
-    if (!el || target?.time === undefined || el.dataset.sought) return;
+    if (!el || playFrom === undefined || el.dataset.sought) return;
     el.dataset.sought = "1";
     const start = () => {
-      el.currentTime = target.time!;
+      el.currentTime = playFrom;
       void el.play().catch(() => {});
     };
     if (el.readyState >= 1) start();
     else el.addEventListener("loadedmetadata", start, { once: true });
   };
+  /** The speed pill's choice, applied to the recording. */
+  const speed = usePlaybackSpeed();
+  const audioEl = useRef<HTMLAudioElement | null>(null);
+  useEffect(() => {
+    const a = audioEl.current;
+    if (a) a.playbackRate = a.defaultPlaybackRate = speed;
+  }, [speed]);
   const dirty =
     title.trim() !== source.title || content !== source.content;
+  // Asking about a highlight here: step aside so the chat's answer is in view
+  // (unless there are unsaved edits to keep).
+  const closeRef = useRef(() => {});
+  closeRef.current = () => !dirty && onClose();
+  useEffect(() => onAsk(() => closeRef.current()), []);
 
   const save = async () => {
     if (!dirty) return onClose();
@@ -160,7 +240,7 @@ export default function SourceViewModal({
 
   return (
     <Modal title={isConstitution ? "Notebook constitution" : "Source"} onClose={onClose} wide>
-      <div className="flex flex-col gap-3">
+      <div data-select-ask className="flex flex-col gap-3">
         {isConstitution && (
           <div className="flex items-start gap-2 rounded-lg border border-edge bg-canvas px-3 py-2 text-[12px] leading-relaxed text-ink-2">
             <Landmark size={14} strokeWidth={1.8} className="mt-0.5 shrink-0" />
@@ -207,6 +287,13 @@ export default function SourceViewModal({
           )}
         </div>
 
+        {target && (
+          <div className="flex items-start gap-2 rounded-lg border border-edge bg-canvas px-3 py-2 text-[12px] leading-relaxed text-ink-2">
+            <Highlighter size={14} strokeWidth={1.8} className="mt-0.5 shrink-0" />
+            <span>{citeNote(target, loc, citedText ?? "")}</span>
+          </div>
+        )}
+
         {/* body */}
         {isImage ? (
           <img
@@ -215,7 +302,19 @@ export default function SourceViewModal({
             className="max-h-64 w-auto self-center rounded-lg border border-edge object-contain"
           />
         ) : isAudio ? (
-          <audio ref={seek} controls src={mediaSrc(source.content)} className="w-full" />
+          <div className="flex items-center gap-2">
+            <audio
+              ref={(el) => {
+                audioEl.current = el;
+                if (el) el.playbackRate = el.defaultPlaybackRate = speed;
+                seek(el);
+              }}
+              controls
+              src={mediaSrc(source.content)}
+              className="min-w-0 flex-1"
+            />
+            <SpeedPill />
+          </div>
         ) : null}
 
         {source.content === MEDIA_NOT_SHARED && (
@@ -232,7 +331,7 @@ export default function SourceViewModal({
               What the AI sees
             </span>
             {source.text && (source.text.length > PAGED_VIEW_CHARS || target) ? (
-              <PagedText text={source.text} target={target} />
+              <PagedText text={source.text} target={target} loc={loc} />
             ) : source.text ? (
               <div className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-lg border border-edge bg-canvas px-3 py-2 text-[12px] leading-relaxed text-ink-2">
                 {source.text}
@@ -260,7 +359,7 @@ export default function SourceViewModal({
 
         {paged && (
           <>
-            <PagedText text={source.content} tall target={target} />
+            <PagedText text={source.content} tall target={target} loc={loc} />
             <p className="text-[11px] text-ink-3">
               {source.content.length > PAGED_VIEW_CHARS
                 ? "Too long to edit here, so it opens read-only. You can still rename it."

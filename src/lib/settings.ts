@@ -220,6 +220,7 @@ const DEFAULT_BEHAVIOR = {
   trashRetentionDays: 0,
   updateCheckOnLaunch: true,
   keepRecordings: true,
+  keepOriginalAudio: false,
   figureReading: "slides" as Settings["figureReading"],
 };
 
@@ -305,6 +306,7 @@ const SERIALIZERS: { [K in keyof Settings]: (s: Settings) => string } = {
   trashRetentionDays: (s) => String(s.trashRetentionDays),
   updateCheckOnLaunch: (s) => (s.updateCheckOnLaunch ? "1" : "0"),
   keepRecordings: (s) => (s.keepRecordings ? "1" : "0"),
+  keepOriginalAudio: (s) => (s.keepOriginalAudio ? "1" : "0"),
   smoothScroll: (s) => (s.smoothScroll ? "1" : "0"),
   showDetails: (s) => (s.showDetails ? "1" : "0"),
   showReasoning: (s) => (s.showReasoning ? "1" : "0"),
@@ -336,7 +338,7 @@ export async function loadSettings(): Promise<Settings> {
     imageRunsOn, localImageBaseUrl, localImageKey, localImageModel, localImageApi,
     localSttEngine, builtinWhisperModel, localEmbedBaseUrl, localEmbedKey, localImageWorkflow, localTtsEngine,
     animateBackgrounds, look, myLooks, appIcon, agentTools, agentStudio, chatQuotes, showChatQuotes,
-    figureReading,
+    figureReading, keepOriginalAudio,
   ] = await Promise.all([
     getSetting("openrouterKey"),
     getSetting("openaiKey"),
@@ -412,6 +414,7 @@ export async function loadSettings(): Promise<Settings> {
     getSetting("chatQuotes"),
     getSetting("showChatQuotes"),
     getSetting("figureReading"),
+    getSetting("keepOriginalAudio"),
   ]);
   // Validate what we read — earlier builds may have persisted garbage values.
   const ttsProv: TtsProvider = (Object.keys(TTS_PROVIDER_LABELS) as TtsProvider[]).includes(
@@ -540,6 +543,7 @@ export async function loadSettings(): Promise<Settings> {
     showChatQuotes: showChatQuotes !== "0",
     figureReading: figureReading === "all" || figureReading === "off" ? figureReading : "slides",
     keepRecordings: keepRecordings !== "0",
+    keepOriginalAudio: keepOriginalAudio === "1",
   });
 }
 

@@ -11,13 +11,13 @@ export interface TextSection {
 }
 
 /**
- * Long text in sections: by its `[Page N]` markers (PDFs) or `[Slide N]`
- * markers (decks) when it has them, else about SECTION_CHARS each, ending on
+ * Long text in sections: by its `[Page N]` markers (PDFs), `[Slide N]`
+ * markers (decks) or `[Chapter N]` markers (eBooks) when it has them, else about SECTION_CHARS each, ending on
  * a paragraph break where one is near. Each section keeps its label
  * ("Page 12", "Slide 4", "Section 3").
  */
 export function textSections(text: string): TextSection[] {
-  for (const marker of ["Page", "Slide"]) {
+  for (const marker of ["Page", "Slide", "Chapter"]) {
     const marks = [...text.matchAll(new RegExp(String.raw`\[${marker} (\d+)\]`, "g"))];
     if (marks.length > 1) {
       return marks.map((m, i) => ({

@@ -88,8 +88,27 @@ export default function DataSection({
           <p className="-mt-1 mb-3 flex items-start gap-1.5 text-[11.5px] leading-relaxed text-warn">
             <TriangleAlert size={12} className="mt-[3px] shrink-0" />
             Uses far more storage: about 22 MB per hour of recording, versus under 1 MB for the transcript alone.
-            With Sync on, they're uploaded to your other devices too.
+            With Sync on, they're uploaded to your other devices too, unless your Sync storage is nearly full: then they stay
+            on this device and only the transcript syncs.
           </p>
+        </div>
+        <div>
+          <Row
+            label="Also keep the original audio"
+            desc="Keeps each audio or video file exactly as you added it (any format, up to 1 GB), and ticks Save the raw audio file on new recordings. Export it from the Sources list. On this device only: originals are never synced."
+          >
+            <Toggle
+              label="Also keep the original audio"
+              checked={settings.keepOriginalAudio}
+              onChange={(on) => patch({ keepOriginalAudio: on })}
+            />
+          </Row>
+          {settings.keepOriginalAudio && (
+            <p className="-mt-1 mb-3 flex items-start gap-1.5 text-[11.5px] leading-relaxed text-warn">
+              <TriangleAlert size={12} className="mt-[3px] shrink-0" />
+              Originals take much more space: about 58 MB per hour for recordings made here, and as much as the file itself for ones you add.
+            </p>
+          )}
         </div>
       </Card>
 

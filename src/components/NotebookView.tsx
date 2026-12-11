@@ -34,6 +34,10 @@ import { onSourcesChanged } from "../lib/sourceStatus";
 import { loadChatPick, saveChatPick } from "../lib/chatPick";
 import type { CiteTarget } from "../lib/citations";
 import SourceViewModal from "./SourceViewModal";
+import SelectionAsk from "./SelectionAsk";
+import { onAsk } from "../lib/selectAsk";
+import { onLectureReady, studyGuideAfterRecording } from "../lib/lectureRecorder";
+import { studyCommand } from "../lib/studioCommands";
 import { fetchLinkContent } from "../lib/source";
 import type { Artifact, ArtifactKind, Chat, Notebook, Provider, Settings, Source, SourceType } from "../lib/types";
 import { MiniPlayerDock } from "./AudioPlayer";
@@ -256,6 +260,8 @@ export default function NotebookView({
     };
   }, [phone]);
   const studioRef = useRef<StudioPanelHandle>(null);
+  // Phones: asking about a highlight from Sources or Studio shows the chat that answers.
+  useEffect(() => (phone ? onAsk(() => setTab("chat")) : undefined), [phone]);
 
   // persist layout preferences
   useEffect(() => { localStorage.setItem(LS.left, String(leftW)); }, [leftW]);
@@ -341,6 +347,31 @@ export default function NotebookView({
 
   // Recordings stored or transcribed in the background (ingest.ts).
   useEffect(() => onSourcesChanged((id) => id === notebook.id && void refreshSources()), [notebook.id, refreshSources]);
+
+  /**
+   * A lecture recorded here (Sources → Record) was transcribed: make its study
+   * guide in Studio, unless that's turned off. Waits for the sources list to
+   * hold the transcript, so Studio reads it.
+   */
+  const [guideFor, setGuideFor] = useState<{ sourceId: string; name: string } | null>(null);
+  useEffect(
+    () =>
+      onLectureReady((e) => {
+        if (e.notebookId !== notebook.id || !e.transcribed || readOnly || !studyGuideAfterRecording()) return;
+        setGuideFor({ sourceId: e.sourceId, name: e.name });
+        void refreshSources();
+      }),
+    [notebook.id, readOnly, refreshSources]
+  );
+  useEffect(() => {
+    if (!guideFor || !studioRef.current) return;
+    if (!sources.some((s) => s.id === guideFor.sourceId && s.text)) return;
+    setGuideFor(null);
+    const made = studyCommand({ kind: "report", report: "study-guide", sourceIds: [guideFor.sourceId] });
+    if (typeof made === "string") return;
+    const title = `Study guide: ${guideFor.name}`;
+    if (made.cmd.tool === "report") void studioRef.current.run({ ...made.cmd, label: title, title });
+  }, [guideFor, sources]);
 
   /** Files dropped/picked in chat become notebook sources (+ auto-@mention). */
   const handleChatFiles = useCallback(
@@ -869,6 +900,9 @@ export default function NotebookView({
     />
   );
 
+  /** Highlight text in a reply, a Studio output or a source: ask about it, or keep it as a note. */
+  const selectAsk = <SelectionAsk onSaveNote={readOnly ? undefined : handleAddNote} />;
+
   const shareModal = shareOpen && (
     <ShareDialog
       notebookId={notebook.id}
@@ -932,6 +966,7 @@ export default function NotebookView({
         {pairModal}
         {shareModal}
         {citeModal}
+        {selectAsk}
       </div>
     );
   }
@@ -943,6 +978,7 @@ export default function NotebookView({
       {pairModal}
       {shareModal}
       {citeModal}
+      {selectAsk}
 
       {/* three panels; swapped, Sources and chats sit on the right and Studio on the left */}
       <div className={`flex min-h-0 flex-1 ${swapped ? "flex-row-reverse" : ""}`}>

@@ -629,11 +629,6 @@ textarea {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
-/* A citation of a source (citations.ts): opens it at the page, slide or time. */
-.md a.cite {
-  cursor: pointer;
-  text-decoration-style: dotted;
-}
 /* LLM-generated media: markdown images, svg fences, mermaid diagrams */
 .md img {
   display: block;
@@ -990,3 +985,58 @@ html[data-drawing="full"] .mini-player {
 .brew-sheet td { padding: 3px 8px; border: 1px solid #e5e7eb; max-width: 24rem; overflow: hidden; text-overflow: ellipsis; }
 .brew-sheet td[data-fx] { box-shadow: inset 2px 0 0 #93c5fd; }
 .brew-page a { color: inherit; text-decoration: underline; }
+
+/* Citation pills (citations.ts): open the source at the cited passage. */
+.md a.cite {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  margin: 0 1px;
+  padding: 0 8px 0 6px;
+  border: 1px solid var(--color-edge);
+  border-radius: 999px;
+  background: var(--color-canvas);
+  color: var(--color-ink-2);
+  font-size: 0.8em;
+  font-weight: 500;
+  line-height: 1.75;
+  vertical-align: 0.08em;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.12s, color 0.12s, background-color 0.12s;
+}
+.md a.cite > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.md a.cite:hover {
+  border-color: var(--color-link);
+  color: var(--color-link);
+  background: var(--color-hover);
+}
+.md a.cite .cite-icon {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+/* The cited passage in the source viewer: a highlighter stroke that fades in. */
+mark.cite-hit {
+  background: rgba(250, 204, 21, 0.38);
+  color: inherit;
+  border-radius: 3px;
+  box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.38);
+  animation: cite-hit-in 0.9s ease-out;
+}
+@keyframes cite-hit-in {
+  from {
+    background: rgba(250, 204, 21, 0.85);
+    box-shadow: 0 0 0 4px rgba(250, 204, 21, 0.5);
+  }
+}

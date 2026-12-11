@@ -1,6 +1,7 @@
 import {
   Check,
   CircleAlert,
+  Download,
   FileText,
   File as FileIcon,
   Landmark,
@@ -14,7 +15,8 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { audioFilesOf, fmtBytes, saveAudioFile, type AudioFile } from "../lib/audioExport";
 import { builtinModelReady, refreshWhisperStatus } from "../lib/builtinWhisper";
 import { platform } from "../platform";
 import { retryIndex } from "../lib/rag";
@@ -22,11 +24,13 @@ import { retryVisuals } from "../lib/visualRead";
 import { loadSettings } from "../lib/settings";
 import { openSettingsAt } from "../lib/settingsNav";
 import { type SourceStatus, useSourceStatuses } from "../lib/sourceStatus";
-import { isMediaValue, mediaSrc } from "../lib/blobs";
+import { BLOB_PREFIX, isBlobRef, isMediaValue, mediaFileSize, mediaSrc } from "../lib/blobs";
 import { CONSTITUTION_TITLE } from "../lib/constitution";
 import { ConstitutionPickerModal } from "./ConstitutionPicker";
-import { addSource, deleteSource, setSourcePinned, updateSource } from "../lib/db";
+import { addSource, deleteSource, setSourcePinned, sourcesWithOriginals, updateSource } from "../lib/db";
 import { ingestFiles, RECORDING_PENDING, recordingQueued, retryTranscription } from "../lib/ingest";
+import { TRANSCRIPT_ONLY } from "../lib/media";
+import { MEDIA_NOT_SHARED } from "../lib/share";
 import { parseLinkList } from "../lib/linkList";
 import { ACCEPT_STRING, fetchLinkContent, sourcePreview } from "../lib/source";
 import type { Source } from "../lib/types";
@@ -35,6 +39,7 @@ import SourceViewModal from "./SourceViewModal";
 import { SOURCE_TYPE_ICON } from "./sourceIcons";
 import { IconButton, Modal, PrimaryButton } from "./ui";
 import { LocalOnlyToggle, useLocalOnly } from "./LocalOnly";
+import { RecordButton, RecorderPanel } from "./LectureRecorder";
 
 const TYPE_ICON = SOURCE_TYPE_ICON;
 
@@ -82,6 +87,51 @@ export default function SourcesPanel({
   const [renameDraft, setRenameDraft] = useState("");
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<KindFilter>("all");
+
+  /* ------------------------- saving a recording's audio ------------------------- */
+  /** Sources with an original recording kept on this device. */
+  const [originals, setOriginals] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    let on = true;
+    void sourcesWithOriginals(notebookId)
+      .then((ids) => on && setOriginals(ids))
+      .catch(() => {});
+    return () => {
+      on = false;
+    };
+  }, [notebookId, sources]);
+  const [audioMenu, setAudioMenu] = useState<{ id: string; files: AudioFile[] } | null>(null);
+  const [savingAudio, setSavingAudio] = useState<string | null>(null);
+  // Every recording shows the icon; one whose audio wasn't kept says why when clicked.
+  const canSaveAudio = (s: Source) => s.type === "audio" || originals.has(s.id);
+  const saveAudio = async (s: Source, f: AudioFile) => {
+    setAudioMenu(null);
+    setSavingAudio(s.id);
+    try {
+      await saveAudioFile(f);
+    } catch (e) {
+      setError(`Couldn't save the audio of “${s.title}” (${e instanceof Error ? e.message : String(e)}).`);
+    } finally {
+      setSavingAudio(null);
+    }
+  };
+  /** One file: save it. Original and compressed copy: offer both. */
+  const exportAudio = async (s: Source) => {
+    const files = await audioFilesOf(s);
+    if (files.length === 0)
+      return setError(
+        s.content === TRANSCRIPT_ONLY
+          ? `Only the transcript of “${s.title}” was kept, so there's no audio to save. To keep the audio of future recordings, turn on Settings → Data & Storage → Keep audio & video recordings.`
+          : s.content === MEDIA_NOT_SHARED
+            ? `“${s.title}” was shared without its audio, so there's none to save.`
+            : `“${s.title}” has no audio on this device to save. If it was recorded on another device, it may still be syncing.`
+      );
+    if (files.length === 1) return saveAudio(s, files[0]);
+    // Sizes of the copies (the original's is recorded; the compressed one is measured).
+    for (const f of files)
+      if (f.bytes === undefined && isBlobRef(f.ref)) f.bytes = await mediaFileSize(f.ref.slice(BLOB_PREFIX.length));
+    setAudioMenu({ id: s.id, files });
+  };
 
   /** Sources chat can read (not the constitution, which always applies). */
   const pickable = sources.filter((s) => s.type !== "context");
@@ -192,7 +242,8 @@ export default function SourcesPanel({
         <span className="text-[12px] font-semibold uppercase tracking-wide text-ink-3">
           Sources
         </span>
-        <div className={`relative ${readOnly ? "hidden" : ""}`}>
+        <div className={`relative flex items-center gap-1.5 ${readOnly ? "hidden" : ""}`}>
+          <RecordButton notebookId={notebookId} />
           <IconButton onClick={() => setMenuOpen((v) => !v)} label="Add source">
             <Plus size={16} strokeWidth={2} />
           </IconButton>
@@ -231,6 +282,8 @@ export default function SourcesPanel({
           )}
         </div>
       </div>
+
+      {!readOnly && <RecorderPanel notebookId={notebookId} onAdded={onChanged} />}
 
       <input
         ref={fileInput}
@@ -425,6 +478,43 @@ export default function SourcesPanel({
                   {actionLabel}
                 </button>
               )}
+              {!isRenaming && canSaveAudio(s) && (
+                <span className="relative shrink-0">
+                  <button
+                    onClick={() => void exportAudio(s)}
+                    disabled={savingAudio === s.id}
+                    className={`rounded p-0.5 transition-all hover:text-ink ${
+                      savingAudio === s.id || audioMenu?.id === s.id ? "text-ink" : "text-ink-3 opacity-0 group-hover:opacity-100"
+                    }`}
+                    title="Save the audio as a file"
+                    aria-label={`Save the audio of ${s.title}`}
+                  >
+                    {savingAudio === s.id ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+                  </button>
+                  {audioMenu?.id === s.id && (
+                    <>
+                      <div className="fixed inset-0 z-10" onClick={() => setAudioMenu(null)} />
+                      <div className="anim-menu absolute right-0 top-6 z-20 w-56 overflow-hidden rounded-xl border border-edge bg-panel py-1 shadow-lg">
+                        {audioMenu.files.map((f) => (
+                          <button
+                            key={f.kind}
+                            onClick={() => void saveAudio(s, f)}
+                            className="flex w-full flex-col px-3 py-2 text-left transition-colors hover:bg-hover-soft"
+                          >
+                            <span className="text-[12.5px] font-medium">
+                              {f.kind === "original" ? "Original" : "Compressed"}
+                              {f.bytes ? <span className="font-normal text-ink-3"> · {fmtBytes(f.bytes)}</span> : null}
+                            </span>
+                            <span className="truncate text-[11px] text-ink-3">
+                              {f.kind === "original" ? `As recorded · ${f.name}` : `Smaller, for sharing · .${f.name.split(".").pop()}`}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </span>
+              )}
               {!isRenaming && (
                 <button
                   onClick={async () => {
@@ -486,7 +576,7 @@ export default function SourcesPanel({
       {whisperTip && (
         <div className="border-t border-edge-soft px-3.5 py-2.5 text-[11.5px] leading-snug text-ink-2">
           <p>
-            Transcribe lectures free on this computer: download the built-in speech model. Recordings stay on your computer and
+            Transcribe recordings free on this computer: download the built-in speech model. Recordings stay on your computer and
             don't use your AI allowance.
           </p>
           <div className="mt-1.5 flex gap-3">

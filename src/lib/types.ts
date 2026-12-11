@@ -294,6 +294,12 @@ export interface Settings {
   /** Keep a compressed copy of added audio/video for playback; off = transcript only. */
   keepRecordings: boolean;
   /**
+   * Also keep each recording exactly as recorded or added (higher quality,
+   * any format), on this device only: never synced. Off = only the
+   * compressed speech copy.
+   */
+  keepOriginalAudio: boolean;
+  /**
    * Which documents get their figures and diagrams described by the image
    * reader when added: slide decks and Word documents (the default), also
    * every PDF including books, or none. Scanned pages are always read.

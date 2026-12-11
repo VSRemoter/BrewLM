@@ -984,6 +984,7 @@ const StudioPanel = forwardRef<
           dark={isDarkTheme(activeTheme())}
           showDetails={settings.showDetails}
           onFixInteractive={(problem) => fixInteractive(artifacts.find((x) => x.id === viewing.id) ?? viewing, problem)}
+          onOpenArtifact={setViewing}
         />
       ) : drawing ? (
         <DrawingView

@@ -150,6 +150,8 @@ export interface SyncStatus {
   tooLarge?: number;
   /** The plan's storage is full: changes that don't fit wait; the rest keeps syncing. */
   storageFull?: boolean;
+  /** Recordings kept on this device because they'd fill the plan's storage (fitsInSync). */
+  noRoom?: number;
 }
 
 /** How often the outbox is checked (locally — no request unless there's something to send). */
@@ -733,7 +735,7 @@ async function push(cfg: SyncConfig, keys: VaultKeys, device: string, clock: Clo
     // space, or for the next cycle (this one's upload time ran out).
     let deferred = false;
     for (const [k, names] of filesOf)
-      if (names.some((n) => media.toUpload.has(n) && !media.tooLarge.has(n))) {
+      if (names.some((n) => media.toUpload.has(n) && !media.tooLarge.has(n) && !media.noRoom.has(n))) {
         holdBack(k, full.at > 0);
         deferred ||= full.at === 0;
       }
@@ -800,7 +802,43 @@ const media = {
    * failing the cycle) keeps everything else syncing.
    */
   tooLarge: new Set<string>(),
+  /**
+   * Recordings that would fill the plan's storage (fitsInSync): they stay on
+   * this device, and the rows pointing at them (a transcript) sync without
+   * them. Looked at again each cycle, so they go up once there's room.
+   */
+  noRoom: new Set<string>(),
 };
+
+/** Recordings and videos: big, and the transcript carries what the AI reads. */
+const RECORDING_EXT = /\.(m4a|mp3|wav|ogg|opus|weba|webm|aac|flac|mp4|mov)$/i;
+
+/**
+ * Space always left free for notes, documents and pictures: a recording goes
+ * up only if this much stays free after it (10% of the plan, at most 1 GB).
+ */
+function syncReserve(limitBytes: number): number {
+  return Math.min(1024 ** 3, Math.floor(limitBytes * 0.1));
+}
+
+/**
+ * Whether a recording of `bytes` fits in Sync's storage, leaving the reserve
+ * free; null when there's no plan to check against (Sync off, dev builds).
+ * Too-big recordings stay on this device; the transcript syncs as usual.
+ */
+export function fitsInSync(bytes: number): boolean | null {
+  const a = status.account;
+  if (!a || status.state === "off") return null;
+  if (bytes > MAX_SYNC_FILE_BYTES) return false;
+  return a.usedBytes + bytes <= a.limitBytes - syncReserve(a.limitBytes);
+}
+
+function markNoRoom(name: string, bytes: number): void {
+  if (media.noRoom.has(name)) return;
+  media.noRoom.add(name);
+  log(`recording ${name} (${Math.round(bytes / 1024 / 1024)} MB) would fill your Sync storage: it stays on this device until there's room; its transcript syncs`, true);
+  setStatus({ noRoom: media.noRoom.size });
+}
 
 /** Files on this device too large to sync (Settings → Data & Storage marks them). */
 export function filesTooLargeToSync(): ReadonlySet<string> {
@@ -850,6 +888,14 @@ async function uploadMedia(cfg: SyncConfig, keys: VaultKeys): Promise<void> {
         markTooLarge(name, size);
         continue;
       }
+      // A recording that would (nearly) fill the plan waits on this device; the space stays for everything else.
+      if (RECORDING_EXT.test(name)) {
+        if (fitsInSync(size) === false) {
+          markNoRoom(name, size);
+          continue;
+        }
+        if (media.noRoom.delete(name)) setStatus({ noRoom: media.noRoom.size });
+      }
       let bytes: Uint8Array;
       try {
         bytes = await mediaBytes(`${BLOB_PREFIX}${name}`);
@@ -868,6 +914,11 @@ async function uploadMedia(cfg: SyncConfig, keys: VaultKeys): Promise<void> {
         // The server's own limit (it may be lower than this build knows): skip the file, not the whole cycle.
         if (e instanceof Error && /HTTP 413 blob too large/.test(e.message)) {
           markTooLarge(name, bytes.length);
+          continue;
+        }
+        // No room for a recording: it alone stays here, the rest carries on.
+        if (isStorageFull(e) && RECORDING_EXT.test(name)) {
+          markNoRoom(name, bytes.length);
           continue;
         }
         // No room: this file and the rest wait (with the records pointing at them).

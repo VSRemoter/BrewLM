@@ -2,7 +2,8 @@
 
 import { compressRecording } from "./audioEncode";
 import { MAX_SYNC_FILE_BYTES, putBlob } from "./blobs";
-import { addSource, setSourceContent, setSourceText, sourceExists } from "./db";
+import { addSource, setSourceContent, setSourceOriginal, setSourceText, sourceExists } from "./db";
+import { fitsInSync } from "./sync";
 import { docxImages, extractFileText, pptxSlideImages } from "./extractors";
 import { describeImage, transcribeAudio, transcribeSource } from "./media";
 import { indexInBackground } from "./rag";
@@ -14,6 +15,12 @@ import { queueVisuals, type VisualTask } from "./visualRead";
 
 const MB = 1024 * 1024;
 const MAX_BINARY_BYTES = 8 * MB; // 8 MB for originals kept as-is (images, audio that couldn't be compressed)
+/**
+ * Largest original recording kept beside its speech copy (Settings → Keep
+ * original audio): it's read into memory whole to be stored. 4 hours of the
+ * in-app recorder's high-quality audio is about 230 MB.
+ */
+export const MAX_ORIGINAL_BYTES = 1024 * MB;
 
 /**
  * PDFs, documents and images are read whole into memory before anything
@@ -105,6 +112,21 @@ async function prepareRecording(src: Source, file: File, settings: Settings): Pr
     if (!(await sourceExists(src.id))) return gone(src);
     await setSourceContent(src.id, src.content, src.mime);
     announceSourcesChanged(src.notebook_id);
+    // The file as recorded or added, kept too (this device only) — unless the speech copy is that file.
+    if (settings.keepOriginalAudio && (!recording || recording.bytes.length !== file.size)) {
+      if (file.size <= MAX_ORIGINAL_BYTES) {
+        try {
+          const ext = /\.([a-z0-9]{1,5})$/i.exec(file.name)?.[1]?.toLowerCase() ?? "bin";
+          const ref = await putBlob(new Uint8Array(await file.arrayBuffer()), ext);
+          await setSourceOriginal(src.id, ref, file.name, file.size);
+        } catch (e) {
+          console.warn("ingest: couldn't keep the original recording", e);
+          warnings.push(`${file.name}: added, but its original file couldn't be kept (only the compressed copy is).`);
+        }
+      } else {
+        warnings.push(`${file.name}: added. Its original file is over 1 GB, so only the compressed copy is kept.`);
+      }
+    }
     // Stored: from here a failure is retried from the kept recording.
     if (await transcribeSource(src, settings)) indexInBackground([src]);
     else {
@@ -133,6 +155,11 @@ async function prepareRecording(src: Source, file: File, settings: Settings): Pr
   // Over about 4½ hours the compressed recording passes Sync's file limit: it stays here (sync.ts skips it).
   if (recording && recording.bytes.length > MAX_SYNC_FILE_BYTES) {
     const note = `Its recording is ${hoursMinutes(recording.duration)} (${Math.round(recording.bytes.length / MB)} MB), over Sync's 100 MB limit, so it plays only on this device. The transcript syncs as usual.`;
+    warnings.push(`${file.name}: added. ${note}`);
+    if (src.text) setSourceStatus(src.id, { kind: "note", message: note });
+  } else if (recording && settings.keepRecordings && fitsInSync(recording.bytes.length) === false) {
+    // Sync storage nearly full: the recording waits here (sync.ts), the transcript goes.
+    const note = `Your Sync storage is nearly full, so this ${Math.round(recording.bytes.length / MB)} MB recording stays on this device until there's room. The transcript syncs as usual.`;
     warnings.push(`${file.name}: added. ${note}`);
     if (src.text) setSourceStatus(src.id, { kind: "note", message: note });
   }
@@ -165,14 +192,16 @@ export function retryTranscription(src: Source): Promise<boolean> {
 export async function ingestFiles(
   notebookId: string,
   files: FileList | File[],
-  onBusy?: (name: string | null) => void
+  onBusy?: (name: string | null) => void,
+  /** Settings that differ for these files (the recorder's "Save the raw audio file"). */
+  overrides?: Partial<Settings>
 ): Promise<IngestResult> {
   const added: Source[] = [];
   const errors: string[] = [];
   const recordings: Promise<string[]>[] = [];
   /** Scanned pages, figures and slide pictures being read in the background (visualRead.ts). */
   const visualJobs: Promise<string[]>[] = [];
-  const settings = await loadSettings();
+  const settings = { ...(await loadSettings()), ...overrides };
   for (const file of Array.from(files)) {
     const type = classifyFile(file);
     const refused = tooLargeToRead(type, file.name, file.size);
