@@ -48,14 +48,14 @@ export default function StudioSection({
 
       <SectionTitle title="Flashcards" />
       <Card>
-        <Row label="Number of cards">
+        <Row setting="flashcard-count" label="Number of cards">
           <Segmented
             options={amounts(FLASHCARD_COUNTS)}
             value={settings.defFlashcardsAmount}
             onChange={(v) => patch({ defFlashcardsAmount: v })}
           />
         </Row>
-        <Row label="Difficulty">
+        <Row setting="flashcard-difficulty" label="Difficulty">
           <Segmented
             options={difficulties}
             value={settings.defFlashcardsDifficulty}
@@ -66,14 +66,14 @@ export default function StudioSection({
 
       <SectionTitle title="Quiz" />
       <Card>
-        <Row label="Number of questions">
+        <Row setting="quiz-count" label="Number of questions">
           <Segmented
             options={amounts(QUIZ_COUNTS)}
             value={settings.defQuizAmount}
             onChange={(v) => patch({ defQuizAmount: v })}
           />
         </Row>
-        <Row label="Difficulty">
+        <Row setting="quiz-difficulty" label="Difficulty">
           <Segmented
             options={difficulties}
             value={settings.defQuizDifficulty}
@@ -84,7 +84,7 @@ export default function StudioSection({
 
       <SectionTitle title="Audio overview" />
       <Card>
-        <Row label="Mode">
+        <Row setting="audio-mode" label="Mode">
           <Segmented
             options={(Object.keys(AUDIO_MODE_LABELS) as AudioMode[]).map((id) => ({
               id,
@@ -94,7 +94,7 @@ export default function StudioSection({
             onChange={(v) => patch({ defAudioMode: v })}
           />
         </Row>
-        <Row label="Format">
+        <Row setting="audio-format" label="Format">
           <Segmented
             options={(Object.keys(AUDIO_FORMAT_LABELS) as AudioFormat[]).map((id) => ({
               id,
@@ -104,7 +104,7 @@ export default function StudioSection({
             onChange={(v) => patch({ defAudioFormat: v })}
           />
         </Row>
-        <Row label="Length">
+        <Row setting="audio-length" label="Length">
           <Segmented
             options={(Object.keys(AUDIO_LENGTH_LABELS) as AudioLength[]).map((id) => ({
               id,
@@ -119,7 +119,7 @@ export default function StudioSection({
 
       <SectionTitle title="Report" />
       <Card>
-        <Row label="Default type">
+        <Row setting="report-type" label="Default type">
           <Segmented
             options={(Object.keys(REPORT_TYPE_LABELS) as ReportType[])
               .filter((id) => id !== "custom")

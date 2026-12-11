@@ -57,6 +57,7 @@ export default function SharingSection() {
   return (
     <div>
       <SectionTitle
+        setting="shared-links"
         title="Sharing"
         desc="Read-only links to your notebooks. Anyone with a link can read the notebook and save a copy; to share or update one, open the notebook and press Share."
       />

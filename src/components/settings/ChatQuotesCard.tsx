@@ -80,7 +80,7 @@ export default function ChatQuotesCard({
         desc="An empty chat shows one of these at random. Your list syncs to your other devices. In chat, /quote add saves one too."
       />
       <Card>
-        <Row label="Show a quote on new chats" desc="Off, an empty chat shows just the BrewLM mark.">
+        <Row setting="chat-quotes" label="Show a quote on new chats" desc="Off, an empty chat shows just the BrewLM mark.">
           <Toggle
             label="Show a quote on new chats"
             checked={settings.showChatQuotes}

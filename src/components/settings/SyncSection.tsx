@@ -269,6 +269,7 @@ function SignInCard() {
         <Card>
           {attempt ? (
             <Row
+              setting="sync-signin"
               label="Check your email"
               desc={`We sent a sign-in link to ${email}. Open it, check the page shows this code, and press “Yes, sign in”.`}
               alignTop
@@ -294,6 +295,7 @@ function SignInCard() {
           ) : (
             <>
               <Row
+                setting="sync-signin"
                 label="Sign in"
                 desc="Free for 14 days, no card needed. We'll email you a link — no password for your account."
                 alignTop
@@ -464,7 +466,7 @@ function AccountCard({ account }: { account: AccountInfo }) {
   return (
     <>
       <Card>
-        <Row label={account.email} desc={planLine(account)}>
+        <Row setting="sync-account" label={account.email} desc={planLine(account)}>
           {paid ? (
             <div className="flex gap-1.5">
               <GhostButton onClick={() => setChoosing(true)}>Change plan…</GhostButton>
@@ -480,6 +482,7 @@ function AccountCard({ account }: { account: AccountInfo }) {
         {/* Without a plan the server still reports a limit, but nothing can be uploaded,
             so "of 10 GB" would read as space you can still fill. */}
         <Row
+          setting="sync-storage"
           label="Storage"
           desc={
             account.canSync
@@ -538,6 +541,7 @@ function SetUpCard() {
       <form onSubmit={submit}>
         <Card>
           <Row
+            setting="sync-setup"
             label="Create a sync password"
             desc={`Your library is encrypted with it before it leaves this ${HERE}. You'll enter it once on each new device.`}
             alignTop
@@ -592,6 +596,7 @@ function UnlockCard() {
         <Card>
           {mode === "link" ? (
             <Row
+              setting="sync-unlock"
               label="Code from your other device"
               desc="On a device that's already syncing: Settings → Sync → Add a device."
               alignTop
@@ -607,7 +612,7 @@ function UnlockCard() {
               </div>
             </Row>
           ) : mode === "password" ? (
-            <Row label="Enter your sync password" desc="The one you chose when you turned on sync." alignTop>
+            <Row setting="sync-unlock" label="Enter your sync password" desc="The one you chose when you turned on sync." alignTop>
               <div className="w-72">
                 <input
                   type="password"
@@ -621,7 +626,7 @@ function UnlockCard() {
             </Row>
           ) : (
             <>
-              <Row label="Recovery key" desc="40 characters, like 7K3QX-…" alignTop>
+              <Row setting="sync-unlock" label="Recovery key" desc="40 characters, like 7K3QX-…" alignTop>
                 <div className="w-72">
                   <input
                     value={recovery}
@@ -632,7 +637,7 @@ function UnlockCard() {
                   />
                 </div>
               </Row>
-              <Row label="New sync password" desc="Replaces the forgotten one on all your devices." alignTop>
+              <Row setting="sync-unlock" label="New sync password" desc="Replaces the forgotten one on all your devices." alignTop>
                 <PasswordFields
                   value={newPw}
                   confirm={confirm}
@@ -722,6 +727,7 @@ function OnCard({ status }: { status: SyncStatus }) {
     <>
       <Card>
         <Row
+          setting="sync-status"
           label="Status"
           desc={
             status.error
@@ -738,10 +744,11 @@ function OnCard({ status }: { status: SyncStatus }) {
             className={`inline-block h-2 w-2 rounded-full ${status.error || status.storageFull ? "bg-danger" : "bg-accent"}`}
           />
         </Row>
-        <Row label="Add a device" desc="Show a one-time code to scan or type on your new device, instead of your password.">
+        <Row setting="sync-add-device" label="Add a device" desc="Show a one-time code to scan or type on your new device, instead of your password.">
           <GhostButton onClick={() => setAdding(true)}>Add a device…</GhostButton>
         </Row>
         <Row
+          setting="sync-api-keys"
           label="Sync API keys"
           desc="Your AI provider keys, encrypted like everything else, so other devices work without re-entering them."
         >
@@ -749,6 +756,7 @@ function OnCard({ status }: { status: SyncStatus }) {
         </Row>
         {platform.kind === "desktop" && (
           <Row
+            setting="sync-new-notebooks"
             label="Sync new notebooks"
             desc={`Off: new notebooks start out on this ${HERE} only. Change any notebook in its Edit dialog, and single sources, chats and studio outputs with the cloud icon on their row.`}
           >
@@ -762,7 +770,7 @@ function OnCard({ status }: { status: SyncStatus }) {
             />
           </Row>
         )}
-        <Row label="Sync password" desc="Change it on every device at once." alignTop={changing}>
+        <Row setting="sync-password" label="Sync password" desc="Change it on every device at once." alignTop={changing}>
           {changing ? (
             <form onSubmit={savePassword} className="flex flex-col items-end gap-2">
               <PasswordFields value={pw} confirm={confirm} onChange={setPw} onConfirm={setConfirm} label="New password" />
@@ -777,12 +785,13 @@ function OnCard({ status }: { status: SyncStatus }) {
             <GhostButton onClick={() => setChanging(true)}>Change…</GhostButton>
           )}
         </Row>
-        <Row label="Recovery key" desc="Lost it? Make a new one; the old one stops working.">
+        <Row setting="sync-recovery-key" label="Recovery key" desc="Lost it? Make a new one; the old one stops working.">
           <GhostButton onClick={() => setConfirmNewKey(true)} disabled={busy !== null}>
             New recovery key…
           </GhostButton>
         </Row>
         <Row
+          setting="sync-sign-out"
           label={`Sign out on this ${HERE}`}
           desc={`Stops syncing here and forgets the key${status.account ? `, and signs this ${HERE} out of your account` : ""}. Your notebooks stay on this ${HERE}.`}
         >

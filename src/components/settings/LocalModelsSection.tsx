@@ -109,7 +109,7 @@ export function LocalServerRows({
   return (
     <>
       {detect && (
-        <Row label="Find servers" desc="Looks for Ollama, LM Studio, llama.cpp, Jan and vLLM on their usual ports." alignTop>
+        <Row setting="local-find" label="Find servers" desc="Looks for Ollama, LM Studio, llama.cpp, Jan and vLLM on their usual ports." alignTop>
           <div className="flex w-72 flex-col items-end gap-1.5">
             <button
               onClick={async () => {
@@ -151,7 +151,7 @@ export function LocalServerRows({
           </div>
         </Row>
       )}
-      <Row label="Server" desc="Any app that serves an OpenAI-compatible API on your computer or network.">
+      <Row setting="local-server" label="Server" desc="Any app that serves an OpenAI-compatible API on your computer or network.">
         <div className="grid grid-cols-4 gap-1 rounded-lg border border-edge bg-canvas p-1">
           {LOCAL_PRESETS.map((p) => (
             <button
@@ -181,7 +181,7 @@ export function LocalServerRows({
           </button>
         </div>
       </Row>
-      <Row label="Address" alignTop>
+      <Row setting="local-address" label="Address" alignTop>
         <div className="w-72">
           <input
             ref={addressRef}
@@ -196,7 +196,7 @@ export function LocalServerRows({
           />
         </div>
       </Row>
-      <Row label="API key" desc="Optional. Only needed if your server asks for one." alignTop>
+      <Row setting="local-api-key" label="API key" desc="Optional. Only needed if your server asks for one." alignTop>
         <div className="w-72">
           <input
             type="password"
@@ -207,7 +207,7 @@ export function LocalServerRows({
           />
         </div>
       </Row>
-      <Row label="Connection" alignTop>
+      <Row setting="local-connection" label="Connection" alignTop>
         <div className="flex w-72 flex-col items-end gap-1.5">
           <button
             onClick={() => void test()}
@@ -243,9 +243,12 @@ function RunsOnRow({
   desc,
   settings,
   patch,
+  setting,
 }: {
   feature: MediaFeature;
   label: string;
+  /** Anchor for Settings search. */
+  setting: string;
   desc: string;
   settings: Settings;
   patch: (p: Partial<Settings>) => void;
@@ -264,7 +267,7 @@ function RunsOnRow({
       .map((p) => ({ value: p as RunsOn, label: PROVIDER_LABELS[p] })),
   ];
   return (
-    <Row label={label} desc={desc} alignTop>
+    <Row setting={setting} label={label} desc={desc} alignTop>
       <div className="w-72">
         <select
           value={value}
@@ -354,6 +357,7 @@ function VisionModelRows({
   const rest = candidates.filter((m) => !isVisionModel(m));
   return (
     <Row
+      setting="vision-model"
       label="Vision model"
       desc="A model on your server that can see images, such as qwen2.5vl, gemma3 or llava. It describes each picture and copies out its text."
       alignTop
@@ -422,7 +426,7 @@ function TranscriptionEngineRows({ settings, patch }: { settings: Settings; patc
   const engine = builtinAvailable ? settings.localSttEngine : "server";
   return (
     <>
-      <Row label="Engine" desc="Built in needs no other app: BrewLM runs Whisper itself once its speech model is downloaded." alignTop>
+      <Row setting="stt-engine" label="Engine" desc="Built in needs no other app: BrewLM runs Whisper itself once its speech model is downloaded." alignTop>
         <div className="w-72">
           <div className="grid grid-cols-2 gap-1 rounded-lg border border-edge bg-canvas p-1">
             {(["builtin", "server"] as const).map((e) => (
@@ -497,7 +501,7 @@ function BuiltinWhisperRows({
   };
 
   return (
-    <Row label="Speech model" desc="Downloaded once from Hugging Face and checked before use. Kept on this computer only." alignTop>
+    <Row setting="stt-builtin-model" label="Speech model" desc="Downloaded once from Hugging Face and checked before use. Kept on this computer only." alignTop>
       <div className="flex w-72 flex-col gap-2">
         {(Object.keys(BUILTIN_MODEL_INFO) as BuiltinWhisperModel[]).map((id) => {
           const m = status?.models.find((x) => x.id === id);
@@ -619,7 +623,7 @@ function TranscriptionServerRows({
 
   return (
     <>
-      <Row label="Transcription server" desc="Chat servers like Ollama can't transcribe, so this is its own app: Speaches, whisper.cpp's server or LocalAI." alignTop>
+      <Row setting="stt-server" label="Transcription server" desc="Chat servers like Ollama can't transcribe, so this is its own app: Speaches, whisper.cpp's server or LocalAI." alignTop>
         <div className="flex w-72 flex-col gap-2">
           <div className="grid grid-cols-3 gap-1 rounded-lg border border-edge bg-canvas p-1">
             {LOCAL_STT_PRESETS.map((p) => (
@@ -668,7 +672,7 @@ function TranscriptionServerRows({
           )}
         </div>
       </Row>
-      <Row label="Transcription model" desc="Leave on the server's default if it lists none." alignTop>
+      <Row setting="stt-server-model" label="Transcription model" desc="Leave on the server's default if it lists none." alignTop>
         <div className="flex w-72 flex-col items-end gap-1.5">
           {models && models.length > 0 ? (
             <select
@@ -787,7 +791,7 @@ function PicturesRows({ settings, patch }: { settings: Settings; patch: (p: Part
 
   return (
     <>
-      <Row label="Pictures (/image)" desc="Draws pictures from what you type. Only your prompt is sent — and, to edit one, that picture." alignTop>
+      <Row setting="pictures" label="Pictures (/image)" desc="Draws pictures from what you type. Only your prompt is sent — and, to edit one, that picture." alignTop>
         <div className="w-72">
           <select
             value={settings.imageRunsOn}
@@ -816,7 +820,7 @@ function PicturesRows({ settings, patch }: { settings: Settings; patch: (p: Part
       </Row>
       {localWanted && (
         <>
-          <Row label="Image server" desc="Forge, Automatic1111 or SD.Next started with --api, Draw Things with its API server on, ComfyUI, or LocalAI." alignTop>
+          <Row setting="image-server" label="Image server" desc="Forge, Automatic1111 or SD.Next started with --api, Draw Things with its API server on, ComfyUI, or LocalAI." alignTop>
             <div className="flex w-72 flex-col gap-2">
               <div className="grid grid-cols-3 gap-1 rounded-lg border border-edge bg-canvas p-1">
                 {LOCAL_IMAGE_PRESETS.map((p) => (
@@ -876,6 +880,7 @@ function PicturesRows({ settings, patch }: { settings: Settings; patch: (p: Part
           </Row>
           {settings.localImageApi === "comfyui" && <ComfyWorkflowRow settings={settings} patch={patch} />}
           <Row
+            setting="local-image-model"
             label="Image model"
             desc={
               settings.localImageApi === "comfyui"
@@ -977,6 +982,7 @@ function ComfyWorkflowRow({ settings, patch }: { settings: Settings; patch: (p: 
 
   return (
     <Row
+      setting="comfy-workflow"
       label="Workflow"
       desc="Built in works with single-file checkpoints (SDXL and the like). For newer models such as Flux or Qwen-Image, build or open the model's workflow in ComfyUI, choose Workflow → Export (API), and import that file."
       alignTop
@@ -1028,14 +1034,17 @@ function StatusRow({
   where,
   local,
   goTo,
+  setting,
 }: {
   label: string;
   where: string;
   local: boolean;
   goTo?: { section: SettingsSectionId; label: string };
+  /** Anchor for Settings search. */
+  setting?: string;
 }) {
   return (
-    <Row label={label}>
+    <Row setting={setting} label={label}>
       <div className="flex w-72 flex-col items-end gap-0.5 text-right text-[12.5px]">
         <span className={local ? "text-ok" : "text-ink-2"}>{where}</span>
         {goTo && (
@@ -1156,6 +1165,7 @@ export default function LocalModelsSection({
 
       <Card>
         <RunsOnRow
+          setting="vision-runs-on"
           feature="vision"
           label="Image reading"
           desc="Describes image sources and copies out their text, so the AI can answer questions about them."
@@ -1164,6 +1174,7 @@ export default function LocalModelsSection({
         />
         {staysLocal(settings, "vision") && <VisionModelRows settings={settings} patch={patch} served={served} />}
         <RunsOnRow
+          setting="transcribe-runs-on"
           feature="transcribe"
           label="Transcription"
           desc="Turns audio and video sources into text."
@@ -1179,6 +1190,7 @@ export default function LocalModelsSection({
 
       <Card>
         <StatusRow
+          setting="job-status"
           label="Chat and Studio"
           where={chatLocal ? `This computer · ${settings.model || "no model picked"}` : chatLabel}
           local={chatLocal}

@@ -38,20 +38,20 @@ export default function AboutSection({
       <SectionTitle title="About & Updates" />
 
       <Card>
-        <Row label="BrewLM">
+        <Row setting="version" label="BrewLM">
           <span className="font-mono text-[12.5px] text-ink-2">v{version || "…"}</span>
         </Row>
         {/* The web app is always the latest version: update checks are for the desktop app. */}
         {platform.kind === "desktop" && (
           <>
-            <Row label="Check for updates on launch">
+            <Row setting="check-updates" label="Check for updates on launch">
               <Toggle
                 label="Check for updates on launch"
                 checked={settings.updateCheckOnLaunch}
                 onChange={(v) => patch({ updateCheckOnLaunch: v })}
               />
             </Row>
-            <Row label="Update status">
+            <Row setting="update-status" label="Update status">
               <div className="flex items-center gap-3">
                 <span className="text-[12.5px] text-ink-3">
                   {checking
@@ -82,14 +82,14 @@ export default function AboutSection({
         )}
       </Card>
 
-      <SectionTitle title="Links" />
+      <SectionTitle title="Links" setting="links" />
       <Card>
         {[
           { label: "GitHub repository", href: "https://github.com/VSRemoter/BrewLM" },
           { label: "Releases & installers", href: "https://github.com/VSRemoter/BrewLM/releases" },
           { label: "Apache License 2.0", href: "https://github.com/VSRemoter/BrewLM/blob/main/LICENSE" },
         ].map((l) => (
-          <Row key={l.href} label={l.label}>
+          <Row key={l.href} setting="links" label={l.label}>
             <a
               href={l.href}
               target="_blank"

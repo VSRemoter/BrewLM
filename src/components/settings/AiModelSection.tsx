@@ -170,7 +170,7 @@ function TranscriptionModelCard({
   if (settings.provider === "brewlm" || staysLocal(settings, "transcribe")) return null;
   return (
     <Card>
-      <div className="pt-3">
+      <div className="pt-3" data-setting="transcription-model">
         <div className="text-[13px] font-medium text-ink">Transcription model</div>
         <div className="mt-0.5 pb-3 text-[12px] leading-relaxed text-ink-3">
           Turns audio and video sources into text the AI can read. It's separate from your chat
@@ -352,7 +352,7 @@ export default function AiModelSection({
 
       {/* Provider + key + model */}
       <Card>
-        <Row label="Provider">
+        <Row setting="ai-provider" label="Provider">
           <Segmented<Provider>
             options={providers.map((p) => ({ id: p, label: PROVIDER_LABELS[p] }))}
             value={provider}
@@ -382,7 +382,7 @@ export default function AiModelSection({
             }}
           />
         ) : (
-        <Row label={`${PROVIDER_LABELS[provider]} API key`} alignTop>
+        <Row setting="ai-api-key" label={`${PROVIDER_LABELS[provider]} API key`} alignTop>
           <div className="w-72">
             <input
               type="password"
@@ -412,6 +412,7 @@ export default function AiModelSection({
           <Card>
             <LocalContextRow settings={settings} patch={patch} />
             <Row
+              setting="embedding-model"
               label="Embedding model"
               desc="Finds the passages most related to your question. Leave empty to use keyword search instead."
               alignTop
@@ -432,6 +433,7 @@ export default function AiModelSection({
               </div>
             </Row>
             <Row
+              setting="embedding-server"
               label="Embedding server"
               desc="Leave empty to use the chat server. Set one when your chat engine has no embedding models (Strata, for one) — for example Ollama with nomic-embed-text."
               alignTop
@@ -489,6 +491,7 @@ export default function AiModelSection({
       ) : (
       <Card>
         <Row
+          setting="ai-model"
           label="Model"
           desc={
             isLocal
@@ -536,6 +539,7 @@ export default function AiModelSection({
         {/* Temperature */}
         <Card>
           <Row
+            setting="temperature"
             label="Custom temperature"
             desc="Sampling creativity for chat and Studio generations. Off uses each provider's default — nothing is sent."
           >
@@ -546,7 +550,7 @@ export default function AiModelSection({
             />
           </Row>
           {temp != null && (
-            <Row label="Creativity" desc="0 = precise and deterministic · 1 = creative and varied">
+            <Row setting="temperature-value" label="Creativity" desc="0 = precise and deterministic · 1 = creative and varied">
               <div className="flex items-center gap-3">
                 <Slider
                   label="Temperature"
@@ -571,6 +575,7 @@ export default function AiModelSection({
         {/* Thinking effort + output limit */}
         <Card>
           <Row
+            setting="thinking-effort"
             label="Thinking effort"
             desc={
               isLocal
@@ -586,6 +591,7 @@ export default function AiModelSection({
             />
           </Row>
           <Row
+            setting="output-limit"
             label="Custom output limit"
             desc={
               isLocal
@@ -601,6 +607,7 @@ export default function AiModelSection({
           </Row>
           {settings.maxOutput != null && (
             <Row
+              setting="output-limit-value"
               label="Limit"
               desc={
                 isLocal
@@ -626,6 +633,7 @@ export default function AiModelSection({
         {/* Look deeper (agent.ts): read-only look-ups in big notebooks. */}
         <Card>
           <Row
+            setting="look-deeper"
             label="Look deeper in big notebooks"
             desc={
               isLocal
@@ -641,6 +649,7 @@ export default function AiModelSection({
             />
           </Row>
           <Row
+            setting="study-items"
             label="Make study items from chat"
             desc={
               isLocal
@@ -662,7 +671,7 @@ export default function AiModelSection({
           {/* Image generation (/image); BrewLM AI uses its own image model, a local server is set in Local Models. */}
           {showImage && (
           <Card>
-            <div className="py-3">
+            <div className="py-3" data-setting="image-model">
               <div className="text-[13px] font-medium text-ink">Image model</div>
               <div className="mt-0.5 mb-2.5 text-[12px] leading-relaxed text-ink-3">
                 Used by <code>/image</code>. It runs separately from your chat model and gets only your
@@ -702,7 +711,7 @@ export default function AiModelSection({
           {/* Research model (/research, /search). */}
           {!isBrewlm && (
             <Card>
-              <div className="py-3">
+              <div className="py-3" data-setting="research-model">
                 <div className="text-[13px] font-medium text-ink">Research model</div>
                 <div className="mt-0.5 mb-2.5 text-[12px] leading-relaxed text-ink-3">
                   Used by Deep Research and <code>/search</code>. A research run reads many pages and
@@ -828,6 +837,7 @@ function LocalContextRow({ settings, patch }: { settings: Settings; patch: (p: P
 
   return (
     <Row
+      setting="context-window"
       label="Context window"
       desc={`How much text the model can read at once. ${status} Each question carries up to about ${Math.round(budgetForContext(used).sources / 1000)}k characters of your sources.`}
       alignTop

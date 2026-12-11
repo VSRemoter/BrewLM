@@ -44,7 +44,7 @@ export default function WebSearchCard({
 
   return (
     <Card>
-      <div className="py-3">
+      <div className="py-3" data-setting="web-search">
         <div className="text-[13px] font-medium text-ink">Web search</div>
         <div className="mt-0.5 mb-2.5 text-[12px] leading-relaxed text-ink-3">
           Finds pages for Deep Research, <code>/search</code> and <code>/fetch</code>. Automatic uses your AI

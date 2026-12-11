@@ -64,7 +64,7 @@ function TtsModelPicker({ provider, settings, patch }: SectionProps) {
     if (active === m) patch({ ttsModel: next[0] ?? "" });
   };
   return (
-    <div>
+    <div data-setting="tts-model">
       <label className="mb-1.5 block text-[12.5px] font-medium text-ink-2">TTS model</label>
       <ModelIdInput
         value={value}
@@ -161,7 +161,7 @@ function VoiceLibrary({ provider, settings, patch, suggest }: SectionProps) {
     "w-full rounded-lg border border-edge bg-panel px-3 py-2 text-[12.5px] outline-none placeholder:text-ink-3 focus:border-ink-3";
 
   return (
-    <div>
+    <div data-setting="voices">
       <div className="mb-1.5 flex items-center justify-between">
         <label className="text-[12.5px] font-medium text-ink-2">Voices</label>
         <button
@@ -358,7 +358,7 @@ function LocalSpeechServer({
 
   return (
     <div className="flex flex-col gap-3.5">
-      <div>
+      <div data-setting="speech-server">
         <label className="mb-1.5 block text-[12.5px] font-medium text-ink-2">Speech server</label>
         <div className="grid grid-cols-4 gap-1 rounded-lg border border-edge bg-canvas p-1">
           {LOCAL_TTS_PRESETS.map((p) => (
@@ -502,7 +502,7 @@ function BuiltinVoice({ settings }: { settings: Settings }) {
     "flex items-center gap-1.5 rounded-lg border border-edge bg-panel px-3 py-1.5 text-[12.5px] font-medium text-ink-2 transition-colors hover:bg-hover disabled:opacity-40";
 
   return (
-    <div className="flex flex-col gap-2.5">
+    <div className="flex flex-col gap-2.5" data-setting="builtin-voice">
       <p className="text-[11.5px] leading-relaxed text-ink-3">
         Kokoro, a small open voice model, runs inside BrewLM: no speech server to install, and nothing leaves your
         computer. English voices. On a recent computer an overview takes about as long to make as to listen to — a speech
@@ -561,7 +561,7 @@ function KeyRow({
   onChange: (v: string) => void;
 }) {
   return (
-    <div>
+    <div data-setting="tts-key">
       <div className="mb-1.5 flex items-center justify-between">
         <label className="text-[12.5px] font-medium text-ink-2">{label}</label>
         <a
@@ -607,6 +607,7 @@ export default function AudioSection({
       <Card>
         <div className="py-3">
           <div
+            data-setting="voice-provider"
             className="grid gap-1 rounded-lg border border-edge bg-canvas p-1"
             style={{ gridTemplateColumns: `repeat(${ttsProviders.length}, minmax(0, 1fr))` }}
           >
@@ -662,7 +663,7 @@ export default function AudioSection({
               />
               <TtsModelPicker provider="openai" settings={settings} patch={patch} />
               <VoiceLibrary provider="openai" settings={settings} patch={patch} />
-              <div>
+              <div data-setting="host-instructions">
                 <label className="mb-1.5 block text-[12.5px] font-medium text-ink-2">
                   How should the hosts sound?
                 </label>
@@ -697,7 +698,7 @@ export default function AudioSection({
 
           {settings.ttsProvider === "local" && (
             <div className="mt-3.5 flex flex-col gap-3.5">
-              <div>
+              <div data-setting="local-voices-from">
                 <label className="mb-1.5 block text-[12.5px] font-medium text-ink-2">Voices from</label>
                 <div className="grid grid-cols-2 gap-1 rounded-lg border border-edge bg-canvas p-1">
                   {(

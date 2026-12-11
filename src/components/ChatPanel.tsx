@@ -48,7 +48,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
   addMessage,
   getChatSummary,
@@ -184,6 +184,7 @@ import { CHAT_QUOTES_ANCHOR } from "./settings/ChatQuotesCard";
 import { askPrompt, onAsk, type AskDetail } from "../lib/selectAsk";
 import { usePendingMessage } from "../lib/jump";
 import { commandRows, opensGroup, type MenuRow } from "../lib/commandMenu";
+import { createChatQueues, queueLabel, type ChatQueueState } from "../lib/chatQueue";
 import { afterSummary, COMPACT_RE, compactNote, foldIntoSummary, NO_SUMMARY, summaryPrompt, toFold, type ChatSummary } from "../lib/chatCompact";
 
 const HISTORY_LIMIT = 16;
@@ -613,7 +614,7 @@ const COMMANDS: ChatCommand[] = [
   {
     cmd: "/queue",
     usage: "/queue <prompt or command>",
-    desc: "Line up a prompt/command to run when the current task finishes",
+    desc: "Line up a prompt/command to run when the current task finishes (or just press Enter while it answers)",
     icon: ListPlus,
     takesArgs: true,
   },
@@ -700,7 +701,7 @@ Type \`/\` in the composer to browse them (arrow keys + Enter).
 - \`/note <text>\` — pastes text straight into your Sources panel (great for lecture notes) and @-mentions it.
 - \`/url <link>\` — fetches a webpage into your Sources panel and @-mentions it.
 - \`/rename <title>\` — renames this chat thread, e.g. \`/rename "Math notes wk 4"\`.
-- \`/queue <prompt or command>\` — lines up work while the AI is busy. Stackable: \`/queue /url <link>\` then \`/queue /summarize\` then \`/queue "Explain Bayes' theorem"\` run one after another, in order. Remove items from the queue bar that appears above the composer.
+- \`/queue <prompt or command>\` — lines up work while the AI is busy (pressing Enter while it answers does the same). Stackable: \`/queue /url <link>\` then \`/queue /summarize\` then \`/queue "Explain Bayes' theorem"\` run one after another, in order. Remove items from the queue bar that appears above the composer.
 
 **AI actions** (use your provider):
 - \`/summarize\` — a well-structured summary of the whole notebook, right here in chat.
@@ -1059,6 +1060,10 @@ export function selectChatHistory(all: ChatMessage[], maxChars = CLOUD_BUDGET.hi
   }
   return all.slice(plain);
 }
+
+/** Every chat's queue of messages waiting for the answer before them (shared by all panes). */
+const chatQueues = createChatQueues<MentionRef>();
+const NO_QUEUE: ChatQueueState<MentionRef> = { items: [], paused: false };
 
 /** Grow the textarea with its content, up to ~20 lines.
  *  Keep overflow hidden whenever the content fits: WebKit counts textarea
@@ -2327,7 +2332,10 @@ export default function ChatPanel({
       // setMsgs matters, not setMessages: messagesRef must follow the switch,
       // or the next send resurrects the previous chat's history.
       listMessages(chatId).then((ms) => {
-        if (!cancelled) setMsgs(ms);
+        if (cancelled) return;
+        setMsgs(ms);
+        // Back in a chat with messages still queued: carry on now that its own history is loaded.
+        if (chatQueues.ready(chatId)) void drainQueue();
       })
     );
     listReasoning(chatId).then((r) => {
@@ -2344,15 +2352,31 @@ export default function ChatPanel({
 
   /* ------------------------------ /queue state ------------------------------ */
 
-  /** FIFO of queued prompts/commands. Ref mirrors state for drain loops. */
-  const queueRef = useRef<string[]>([]);
-  /** @ menu picks for queued payloads, by payload text. */
-  const queuedRefsRef = useRef(new Map<string, MentionRef[]>());
-  const [queue, setQueue] = useState<string[]>([]);
+  /** The open chat's queue (Enter while answering, or /queue): lives in `chatQueues`, per chat. */
+  const queueState = useSyncExternalStore(
+    chatQueues.subscribe,
+    () => (chatId ? chatQueues.get(chatId) : NO_QUEUE)
+  );
+  const queue = queueState.items;
   /** Chats with a reply in flight — mirrors `streams` synchronously so chained sends aren't blocked by a stale closure. */
   const streamingRef = useRef(new Set<string>());
-  /** Chats whose queue is draining. */
-  const drainingRef = useRef(new Set<string>());
+  /** Chats whose last send failed (cleared when the next one starts): pauses their queue. */
+  const failedRef = useRef(new Set<string>());
+  /** A send's error: shown, and the chat's queue holds until the user resumes it. */
+  const failSend = (e: unknown) => {
+    if (chatId) failedRef.current.add(chatId);
+    setError(e instanceof Error ? e.message : String(e));
+  };
+  /** Chats with a composer send under way (between Enter and the reply starting to stream). */
+  const sendingRef = useRef(new Set<string>());
+  /** False once this panel is gone: a drain loop left running must not send any more. */
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   /** Controllers for in-flight LLM streams, by chat; the stop button aborts the open chat's. */
   const abortRef = useRef(new Map<string, AbortController>());
   /** Latest messages — drainQueue needs fresh history, not the stale render closure. */
@@ -2440,21 +2464,13 @@ export default function ChatPanel({
     }
   };
 
-  const removeFromQueue = (i: number) => {
-    queueRef.current.splice(i, 1);
-    setQueue([...queueRef.current]);
+  const removeFromQueue = (id: string) => {
+    if (chatId) chatQueues.remove(chatId, id);
   };
 
   const clearQueue = () => {
-    queueRef.current = [];
-    setQueue([]);
+    if (chatId) chatQueues.clear(chatId);
   };
-
-  // The queue is per-chat: switching threads drops pending items.
-  useEffect(() => {
-    queueRef.current = [];
-    setQueue([]);
-  }, [chatId]);
 
   /* ------------------------------ scroll follow ------------------------------ */
 
@@ -2640,6 +2656,7 @@ export default function ChatPanel({
   const runSend = async (text: string, opts?: { imageId?: string; refs?: MentionRef[] }): Promise<void> => {
     if (!text || !chatId || streamingRef.current.has(chatId)) return;
     setError(null);
+    failedRef.current.delete(chatId);
     // First "real" user message = first that isn't a /queue command — lets a
     // queued payload (not the "/queue …" wrapper) auto-title a fresh chat.
     const isFirst = !messagesRef.current.some(
@@ -2950,7 +2967,7 @@ export default function ChatPanel({
         await say(reply);
       } catch (e) {
         if (!(isAbortError(e) || ctrl.signal.aborted)) {
-          setError(e instanceof Error ? e.message : String(e));
+          failSend(e);
         }
       } finally {
         abortRef.current.delete(chatId);
@@ -2975,7 +2992,7 @@ export default function ChatPanel({
         await say(await fetchTurn({ request, settings, signal: ctrl.signal }));
       } catch (e) {
         if (!(isAbortError(e) || ctrl.signal.aborted)) {
-          setError(e instanceof Error ? e.message : String(e));
+          failSend(e);
         }
       } finally {
         abortRef.current.delete(chatId);
@@ -3013,7 +3030,7 @@ export default function ChatPanel({
         );
       } catch (e) {
         if (!(isAbortError(e) || ctrl.signal.aborted)) {
-          setError(e instanceof Error ? e.message : String(e));
+          failSend(e);
         }
         // aborted → nothing saved (user pressed stop)
       } finally {
@@ -3028,6 +3045,7 @@ export default function ChatPanel({
 
     // /clear — delete this thread entirely (unlike /new, which saves it).
     if (/^\/clear(\s|$)/i.test(text)) {
+      chatQueues.clear(chatId); // the thread is going: so is what was waiting in it
       await onClearChat();
       return;
     }
@@ -3313,7 +3331,7 @@ export default function ChatPanel({
       void autoCompact(chatId, [...history, assistantMsg]);
     } catch (e) {
       if (!(isAbortError(e) || ctrl.signal.aborted)) {
-        setError(e instanceof Error ? e.message : String(e));
+        failSend(e);
         if (acc) {
           const assistantMsg = await addMessage(chatId, notebookId, "assistant", acc);
           await keepReasoning(assistantMsg.id);
@@ -3336,89 +3354,121 @@ export default function ChatPanel({
     onChatActivity?.(chatId, isFirst ? (isSummarize ? "Notebook summary" : text) : undefined);
   };
 
-  /** Drain the FIFO queue — one payload at a time, continuing after LLM streams. */
+  /**
+   * Send the open chat's queue, one message at a time, each after the answer
+   * before it. Stops when the user leaves the chat (it carries on when they come
+   * back) and pauses when an answer fails, so a broken key or a dropped
+   * connection doesn't run through the whole queue.
+   */
   const drainQueue = async () => {
-    if (!chatId || drainingRef.current.has(chatId)) return;
-    drainingRef.current.add(chatId);
+    if (!chatId || !chatQueues.startDrain(chatId)) return;
+    const id = chatId;
     try {
-      // The queue belongs to the open chat; a drain from a chat left behind stops.
-      while (chatIdRef.current === chatId && queueRef.current.length > 0 && !streamingRef.current.has(chatId)) {
-        const next = queueRef.current.shift()!;
-        setQueue([...queueRef.current]);
-        const refs = queuedRefsRef.current.get(next);
-        if (!queueRef.current.includes(next)) queuedRefsRef.current.delete(next);
-        // runSend resets streamingRef synchronously when an LLM stream starts,
-        // so the loop naturally waits for it before the next item.
-        await runSend(next, { refs });
+      while (mountedRef.current && chatIdRef.current === id && !streamingRef.current.has(id) && !sendingRef.current.has(id)) {
+        const next = chatQueues.take(id);
+        if (!next) break;
+        try {
+          // runSend marks the chat busy before its reply streams, so this
+          // waits for the whole answer before taking the next one.
+          await runSend(next.text, { refs: next.refs, imageId: next.imageId });
+        } catch (e) {
+          failSend(e);
+        }
+        if (failedRef.current.has(id)) {
+          chatQueues.pause(id);
+          break;
+        }
       }
     } finally {
-      drainingRef.current.delete(chatId);
+      chatQueues.endDrain(id);
     }
   };
 
-  /** Stop the open chat's in-flight LLM generation; the partial answer is discarded. */
+  /** "Resume" on a queue paused by a failed answer. */
+  const resumeQueue = () => {
+    if (!chatId) return;
+    chatQueues.resume(chatId);
+    void drainQueue();
+  };
+
+  /** Stop the open chat's in-flight LLM generation; the partial answer is discarded. The queue carries on. */
   const stopGenerating = () => {
     if (chatId) abortRef.current.get(chatId)?.abort();
   };
 
-  /** Composer entry: /queue enqueues while busy, everything else sends (then drains). */
+  /**
+   * Composer entry. While the chat is busy (an answer coming, or messages
+   * already waiting) the message joins the chat's queue and the composer
+   * clears; otherwise it sends now. `/queue <text>` always queues.
+   */
   const send = async (direct?: string) => {
     const text = (direct ?? draft).trim();
     if (!text || !chatId) return;
 
-    const queueMatch = /^\/queue\s*([\s\S]*)$/i.exec(text);
-    if (queueMatch) {
+    const clearComposer = () => {
+      setDraft("");
       setMention(null);
       setCmdQuery(null);
       setMoveQuery(null);
       setThemeQuery(null);
+      setFontQuery(null);
       setModelQuery(null);
-      setDraft("");
-      const payload = stripOuterQuotes(queueMatch[1].trim());
+      setImageTarget(null);
+      setDraftRefs([]);
+      const ta = textareaRef.current;
+      if (ta) requestAnimationFrame(() => autoSize(ta));
+    };
+
+    const queueMatch = /^\/queue(?:\s+([\s\S]*))?$/i.exec(text);
+    const busy =
+      streamingRef.current.has(chatId) ||
+      sendingRef.current.has(chatId) ||
+      chatQueues.isDraining(chatId) ||
+      chatQueues.ready(chatId);
+
+    if (queueMatch || busy) {
+      const payload = queueMatch ? stripOuterQuotes((queueMatch[1] ?? "").trim()) : text;
+      const imageId = /^\/(edit|remix)(\s|$)/i.test(payload) ? imageTarget?.id : undefined;
+      // A message sent straight from a button (direct) has no menu picks.
+      const refs = direct === undefined ? keptRefs(draftRefs, payload) : [];
+      clearComposer();
       if (!payload) {
         const replyMsg = await addMessage(
           chatId,
           notebookId,
           "assistant",
-          "Queue what? e.g. `/queue /summarize`, `/queue /url <link>`, or `/queue \"Explain Bayes' theorem\"`."
+          "Queue what? e.g. `/queue /summarize`, `/queue /url <link>`, or `/queue \"Explain Bayes' theorem\"`. While an answer is coming you can also just press Enter: the message waits its turn."
         );
         setMsgs((prev) => [...prev, replyMsg]);
         textareaRef.current?.focus();
         return;
       }
-      queueRef.current.push(payload);
-      const picked = keptRefs(draftRefs, payload);
-      if (picked.length) queuedRefsRef.current.set(payload, picked);
-      setQueue([...queueRef.current]);
-      const pos = queueRef.current.length;
-      const replyMsg = await addMessage(
-        chatId,
-        notebookId,
-        "assistant",
-        `Queued **${payload.length > 60 ? payload.slice(0, 60).trimEnd() + "…" : payload}** (position ${pos}).${streamingRef.current.has(chatId) ? " I'll run it when the current task finishes." : ""}`
-      );
-      setMsgs((prev) => [...prev, replyMsg]);
-      onChatActivity?.(chatId, messagesRef.current.length === 0 ? "Queued work" : undefined);
+      chatQueues.enqueue(chatId, payload, { refs, imageId });
       textareaRef.current?.focus();
       void drainQueue();
       return;
     }
 
-    if (streaming !== null) return;
     setError(null);
-    setDraft("");
-    setMention(null);
-    setCmdQuery(null);
-    setMoveQuery(null);
-    setThemeQuery(null);
-    setModelQuery(null);
-    // modelQuery cleared above
     const target = /^\/(edit|remix)(\s|$)/i.test(text) ? imageTarget?.id : undefined;
-    setImageTarget(null);
-    // A message sent straight from a button (direct) has no menu picks.
     const refs = direct === undefined ? keptRefs(draftRefs, text) : [];
-    setDraftRefs([]);
-    await runSend(text, { imageId: target, refs });
+    clearComposer();
+    const id = chatId;
+    sendingRef.current.add(id);
+    try {
+      await runSend(text, { imageId: target, refs });
+    } catch (e) {
+      failSend(e);
+    } finally {
+      sendingRef.current.delete(id);
+    }
+    // A failed answer holds the queue (its chips stay); one that goes through
+    // shows the AI is answering again, so a held queue carries on.
+    if (failedRef.current.has(id)) {
+      chatQueues.pause(id);
+      return;
+    }
+    chatQueues.resume(id);
     void drainQueue();
   };
 
@@ -3779,39 +3829,58 @@ export default function ChatPanel({
             </button>
           </div>
         )}
-        {/* queue bar (in flow, above the composer; autocomplete popups layer above it) */}
+        {/* queued messages (in flow, above the composer; autocomplete popups layer above them) */}
         {queue.length > 0 && (
-          <div className="chat-column mx-auto mb-2 overflow-hidden rounded-xl border border-edge bg-panel shadow-lg">
-            <div className="flex items-center gap-2 border-b border-edge-soft px-3 py-1.5">
-              <ListPlus size={12} strokeWidth={1.8} className="shrink-0 text-ink-3" />
-              <span className="flex-1 text-[10.5px] font-semibold uppercase tracking-wide text-ink-3">
-                Queue · {queue.length}
+          <div className="chat-column mx-auto mb-2 flex flex-col gap-1" role="region" aria-label="Queued messages">
+            <div className="flex items-center gap-2 px-1 text-[10.5px] text-ink-3">
+              <ListPlus size={11} strokeWidth={1.8} className="shrink-0" />
+              <span className="min-w-0 flex-1 truncate" aria-live="polite">
+                {queueState.paused
+                  ? "Queue paused: the last answer failed"
+                  : streaming !== null
+                    ? queue.length > 1
+                      ? `${queue.length} queued · sent in order when the answer finishes`
+                      : "Queued · sent when the answer finishes"
+                    : "Sending the next one…"}
               </span>
-              <button
-                onClick={clearQueue}
-                className="text-[10.5px] font-medium text-ink-3 transition-colors hover:text-danger"
-              >
-                Clear all
-              </button>
+              {queueState.paused && (
+                <button
+                  onClick={resumeQueue}
+                  className="font-medium text-accent transition-opacity hover:opacity-80"
+                  title="Send the queued messages now"
+                >
+                  Resume
+                </button>
+              )}
+              {queue.length > 1 && (
+                <button onClick={clearQueue} className="font-medium transition-colors hover:text-danger">
+                  Clear all
+                </button>
+              )}
             </div>
-            <div className="max-h-28 overflow-y-auto py-1">
+            <ol className="flex max-h-[6.5rem] flex-col gap-1 overflow-y-auto">
               {queue.map((q, i) => (
-                <div key={`${i}-${q}`} className="group flex w-full items-center gap-2.5 px-3 py-1.5">
-                  <span className="shrink-0 font-mono text-[10px] text-ink-3">{i + 1}.</span>
-                  <span className="min-w-0 flex-1 truncate text-[12.5px]">{q}</span>
+                <li
+                  key={q.id}
+                  className={`anim-fade-up flex min-w-0 items-center gap-2 rounded-lg border border-edge bg-panel py-1 pl-2.5 pr-1 shadow-sm ${
+                    queueState.paused ? "opacity-70" : ""
+                  }`}
+                >
+                  {queue.length > 1 && <span className="shrink-0 font-mono text-[10px] tabular-nums text-ink-3">{i + 1}</span>}
+                  <span className="min-w-0 flex-1 truncate text-[12.5px] text-ink-2" title={q.text}>
+                    {queueLabel(q.text)}
+                  </span>
                   <button
-                    onClick={() => removeFromQueue(i)}
+                    onClick={() => removeFromQueue(q.id)}
+                    aria-label="Remove from queue"
                     title="Remove from queue"
-                    className="shrink-0 rounded p-0.5 text-ink-3 opacity-0 transition-all hover:text-danger group-hover:opacity-100"
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-3 transition-colors hover:bg-hover hover:text-ink"
                   >
-                    <Trash2 size={11} />
+                    <X size={12} strokeWidth={2} />
                   </button>
-                </div>
+                </li>
               ))}
-            </div>
-            <p className="border-t border-edge-soft px-3 py-1.5 text-[10.5px] text-ink-3">
-              Runs in order when the current task finishes · cleared if you switch chats
-            </p>
+            </ol>
           </div>
         )}
         <div className="chat-column relative mx-auto">
@@ -4370,7 +4439,9 @@ export default function ChatPanel({
               }}
               rows={1}
               placeholder={
-                temporary
+                streaming !== null
+                  ? "Type a follow-up — Enter queues it for after this answer…"
+                  : temporary
                   ? "Ask in a temporary chat (not saved)…"
                   : sources.length > 0
                   ? narrow || onClosePane

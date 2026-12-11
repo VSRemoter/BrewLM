@@ -156,7 +156,7 @@ export function BrewLmAiStatusRow({ model }: { model?: string }) {
   const used = usage && access === "ok" ? Math.round(usage.usedFraction * 100) : null;
   return (
     <>
-      <Row label="BrewLM AI" desc={desc} alignTop>
+      <Row setting="brewlm-ai" label="BrewLM AI" desc={desc} alignTop>
         <div className="w-40 pt-1 text-right">
           {used !== null ? (
             <>
@@ -236,7 +236,7 @@ export function BrewLmTierRow({ settings, patch }: { settings: Settings; patch: 
       : TIER_DESCRIPTIONS[config.defaultTier];
   return (
     <>
-      <Row label="Model" desc={desc} alignTop>
+      <Row setting="brewlm-ai-model" label="Model" desc={desc} alignTop>
         <div className="grid w-72 grid-cols-3 gap-1 rounded-lg border border-edge bg-canvas p-1">
           {AI_TIERS.map((t) => (
             <button

@@ -76,6 +76,7 @@ export default function DataSection({
         {/* One block, so the warning sits under its toggle instead of behind a divider. */}
         <div>
           <Row
+            setting="keep-recordings"
             label="Keep audio & video recordings"
             desc="Saves each recording you add as compressed audio (video is dropped), so you can play it back and it can be re-transcribed. Off keeps only the transcript."
           >
@@ -94,6 +95,7 @@ export default function DataSection({
         </div>
         <div>
           <Row
+            setting="keep-original-audio"
             label="Also keep the original audio"
             desc="Keeps each audio or video file exactly as you added it (any format, up to 1 GB), and ticks Save the raw audio file on new recordings. Export it from the Sources list. On this device only: originals are never synced."
           >
@@ -117,6 +119,7 @@ export default function DataSection({
       <Card>
         <div>
           <Row
+            setting="figure-reading"
             label="Describe figures and diagrams"
             desc="When you add a slide deck, Word document or PDF, BrewLM's image reader describes its pictures, diagrams and charts so the AI can use them. Scanned pages are always read."
             alignTop
@@ -142,7 +145,7 @@ export default function DataSection({
         <>
           {/* Storage location */}
           <Card>
-            <Row label="Database" desc={dbPath || "…"} alignTop>
+            <Row setting="database" label="Database" desc={dbPath || "…"} alignTop>
               <button
                 onClick={() => void revealDataFolder()}
                 className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-ink-2 transition-colors hover:bg-hover-soft"
@@ -155,7 +158,7 @@ export default function DataSection({
           {/* Backup & restore */}
           <SectionTitle title="Backup & Restore" />
           <Card>
-            <Row label="Export backup" desc="A self-contained .zip of your notebooks and their media you can archive or move to another machine.">
+            <Row setting="export-backup" label="Export backup" desc="A self-contained .zip of your notebooks and their media you can archive or move to another machine.">
               <button
                 onClick={() => void doExport()}
                 disabled={busy === "export"}
@@ -164,7 +167,7 @@ export default function DataSection({
                 <Download size={13} /> {busy === "export" ? "Exporting…" : "Export"}
               </button>
             </Row>
-            <Row label="Import backup" desc="Replaces ALL current data with a backup file, then reloads the app.">
+            <Row setting="import-backup" label="Import backup" desc="Replaces ALL current data with a backup file, then reloads the app.">
               <button
                 onClick={() => setImportOpen(true)}
                 className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-ink-2 transition-colors hover:bg-hover-soft"
@@ -182,6 +185,7 @@ export default function DataSection({
       <SectionTitle title="Trash" />
       <Card>
         <Row
+          setting="auto-empty-trash"
           label="Auto-empty Trash"
           desc="Permanently delete notebooks after they've been in the Trash this long. Runs at launch."
         >
@@ -201,7 +205,7 @@ export default function DataSection({
       {/* Danger zone */}
       <SectionTitle title="Danger Zone" />
       <Card>
-        <Row label="Factory reset" desc="Erase every notebook, source, chat, studio output, pairing, and setting on this machine.">
+        <Row setting="factory-reset" label="Factory reset" desc="Erase every notebook, source, chat, studio output, pairing, and setting on this machine.">
           <button
             onClick={() => setResetOpen(true)}
             className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-danger transition-colors hover:bg-danger-bg"

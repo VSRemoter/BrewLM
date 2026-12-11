@@ -1,10 +1,12 @@
 /** Shared building blocks for the settings page sections. */
 import { Check, ChevronRight, Plus, X } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { onOpenSettingsGroup, takeOpenGroup } from "../../lib/settingsIndex";
 
-export function SectionTitle({ title, desc }: { title: string; desc?: string }) {
+/** `setting` is its anchor for Settings search (an id in settingsIndex.ts). */
+export function SectionTitle({ title, desc, setting }: { title: string; desc?: string; setting?: string }) {
   return (
-    <div className="mb-3">
+    <div className="mb-3" data-setting={setting}>
       <h2 className="text-[17px] font-semibold tracking-tight text-ink">{title}</h2>
       {desc && <p className="mt-1 text-[12.5px] leading-relaxed text-ink-3">{desc}</p>}
     </div>
@@ -40,12 +42,23 @@ export function Disclosure({
 }) {
   const key = `brewlm.settings.open.${id}`;
   const [open, setOpen] = useState(() => {
+    // Settings search asked for a setting inside: start open.
+    if (takeOpenGroup(id)) return true;
     try {
       return localStorage.getItem(key) === "1";
     } catch {
       return false;
     }
   });
+  useEffect(
+    () =>
+      onOpenSettingsGroup((asked) => {
+        if (asked !== id) return;
+        takeOpenGroup(id);
+        setOpen(true);
+      }),
+    [id]
+  );
   const toggle = () => {
     setOpen((v) => {
       try {
@@ -89,21 +102,27 @@ export function GroupLabel({ children }: { children: ReactNode }) {
   return <p className="mt-8 mb-1 px-0.5 text-[12.5px] font-medium text-ink-3">{children}</p>;
 }
 
-/** Label (+ optional description) on the left, control on the right. */
+/**
+ * Label (+ optional description) on the left, control on the right.
+ * `setting` is its anchor for Settings search: an id in settingsIndex.ts.
+ */
 export function Row({
   label,
   desc,
   children,
   alignTop,
+  setting,
 }: {
   label: string;
   desc?: string;
   children: ReactNode;
   alignTop?: boolean;
+  setting?: string;
 }) {
   return (
     // Phones: a control too wide to sit beside its label wraps onto its own line.
     <div
+      data-setting={setting}
       className={`flex flex-wrap justify-between gap-x-6 gap-y-2 py-3 md:flex-nowrap ${
         alignTop ? "items-start" : "items-center"
       }`}

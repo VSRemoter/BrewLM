@@ -71,6 +71,7 @@ export default function LargestItems() {
     <div>
       <div className="flex items-start justify-between gap-3">
         <SectionTitle
+          setting="largest-items"
           title="Largest items"
           desc={
             synced

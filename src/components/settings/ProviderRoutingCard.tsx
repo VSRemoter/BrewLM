@@ -153,7 +153,7 @@ export default function ProviderRoutingCard({
             privacy terms.
           </div>
         </div>
-        <Row label="Priority">
+        <Row setting="routing-priority" label="Priority">
           <div className="grid grid-cols-4 gap-1 rounded-lg border border-edge bg-canvas p-1">
             {(Object.keys(SORT_LABELS) as RoutingSort[]).map((s) => (
               <button
@@ -169,6 +169,7 @@ export default function ProviderRoutingCard({
           </div>
         </Row>
         <Row
+          setting="routing-no-training"
           label="Don't let providers train on my data"
           desc="Skips providers that may store your prompts or use them for training. Some free models have no provider left with this on."
         >
@@ -179,12 +180,13 @@ export default function ProviderRoutingCard({
           />
         </Row>
         <Row
+          setting="routing-zdr"
           label="Zero data retention only"
           desc="Only providers that keep nothing once they've answered. Far fewer models qualify."
         >
           <Toggle label="Zero data retention only" checked={routing.zdr} onChange={(on) => setRouting({ zdr: on })} />
         </Row>
-        <Row label="Blocked providers" desc="Never used, for any model. A provider you pin for a model is still used for it." alignTop>
+        <Row setting="routing-blocked" label="Blocked providers" desc="Never used, for any model. A provider you pin for a model is still used for it." alignTop>
           <div className="w-72">
             <div className="flex gap-1.5">
               <input
@@ -243,7 +245,7 @@ export default function ProviderRoutingCard({
         </Row>
 
         {/* Pins: one model at a time, since each model has its own providers. */}
-        <div className="py-3">
+        <div className="py-3" data-setting="routing-pins">
           <div className="text-[13px] font-medium text-ink">Pin providers for a model</div>
           <div className="mt-0.5 text-[12px] leading-relaxed text-ink-3">
             Pinned providers are tried first, in order, and replace Priority for that model.

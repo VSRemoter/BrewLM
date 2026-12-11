@@ -169,7 +169,7 @@ export default function AppearanceSection({
       <Card>
         {/* Text size — preview the number while dragging, apply on release so
             the UI (slider included) doesn't rescale under the cursor. */}
-        <Row label="Text size">
+        <Row setting="text-size" label="Text size">
           <div className="flex items-center gap-3">
             <Slider
               label="Text size"
@@ -191,7 +191,7 @@ export default function AppearanceSection({
             )}
           </div>
         </Row>
-        <Row label="Feel" desc="Corners, spacing, line spacing and reading width in one slider.">
+        <Row setting="feel" label="Feel" desc="Corners, spacing, line spacing and reading width in one slider.">
           <div className="flex items-center gap-3">
             <span className="text-[11px] text-ink-3">Roomy</span>
             <Slider
@@ -210,6 +210,7 @@ export default function AppearanceSection({
           </div>
         </Row>
         <Row
+          setting="match-system"
           label="Match system light and dark"
           desc={
             look.matchSystem
@@ -223,6 +224,7 @@ export default function AppearanceSection({
 
       {/* Looks */}
       <SectionTitle
+        setting="look"
         title="Look"
         desc="A complete style in one pick: colors, fonts, corners, spacing and chat style."
       />
@@ -266,6 +268,7 @@ export default function AppearanceSection({
 
       {/* Theme */}
       <SectionTitle
+        setting="theme"
         title="Theme"
         desc={look.matchSystem ? "Pick one light and one dark theme; BrewLM follows your computer between them." : undefined}
       />
@@ -335,7 +338,7 @@ export default function AppearanceSection({
       {/* Custom theme's colors — only while that theme is on */}
       {(settings.theme === "custom" || (look.matchSystem && look.darkTheme === "custom")) && (
         <>
-          <div className="mb-3 flex items-center justify-between">
+          <div className="mb-3 flex items-center justify-between" data-setting="custom-colors">
             <h2 className="text-[17px] font-semibold tracking-tight text-ink">Custom colors</h2>
             <button
               onClick={() => saveCustom({ ...custom, bg: custom.text, text: custom.bg })}
@@ -348,7 +351,7 @@ export default function AppearanceSection({
           </div>
           <Card>
             {(["bg", "text", "accent"] as const).map((k) => (
-              <Row key={k} label={CUSTOM_LABELS[k]}>
+              <Row key={k} setting="custom-colors" label={CUSTOM_LABELS[k]}>
                 <ColorField
                   label={CUSTOM_LABELS[k]}
                   value={custom[k]}
@@ -375,29 +378,31 @@ export default function AppearanceSection({
           title="Fonts"
           summary={`${nameOf(FONTS, settings.font)} · ${readFontName} for reading · ${nameOf(CODE_FONTS, look.codeFont)} for code`}
         >
-          <p className="mb-2 text-[12px] text-ink-3">Interface</p>
-          <div className="mb-3 grid grid-cols-3 gap-2">
-            {FONTS.map((f) => {
-              const active = settings.font === f.id;
-              return (
-                <button
-                  key={f.id}
-                  onClick={() => update({ font: f.id })}
-                  className={`flex items-center gap-2.5 rounded-xl border px-2.5 py-2 text-left transition-all ${
-                    active ? "border-accent shadow-sm" : "border-edge hover:border-ink-3"
-                  }`}
-                >
-                  <span className="text-[16px] leading-none" style={{ fontFamily: f.stack }}>
-                    Ag
-                  </span>
-                  <span className={`text-[12px] leading-tight ${active ? "font-semibold" : "font-medium"}`}>{f.name}</span>
-                  {active && <Check size={12} strokeWidth={3} className="ml-auto shrink-0 text-accent" />}
-                </button>
-              );
-            })}
+          <div data-setting="font">
+            <p className="mb-2 text-[12px] text-ink-3">Interface</p>
+            <div className="mb-3 grid grid-cols-3 gap-2">
+              {FONTS.map((f) => {
+                const active = settings.font === f.id;
+                return (
+                  <button
+                    key={f.id}
+                    onClick={() => update({ font: f.id })}
+                    className={`flex items-center gap-2.5 rounded-xl border px-2.5 py-2 text-left transition-all ${
+                      active ? "border-accent shadow-sm" : "border-edge hover:border-ink-3"
+                    }`}
+                  >
+                    <span className="text-[16px] leading-none" style={{ fontFamily: f.stack }}>
+                      Ag
+                    </span>
+                    <span className={`text-[12px] leading-tight ${active ? "font-semibold" : "font-medium"}`}>{f.name}</span>
+                    {active && <Check size={12} strokeWidth={3} className="ml-auto shrink-0 text-accent" />}
+                  </button>
+                );
+              })}
+            </div>
           </div>
           <Card>
-            <Row label="Reading" desc="Chat replies, your messages and Studio reports.">
+            <Row setting="reading-font" label="Reading" desc="Chat replies, your messages and Studio reports.">
               <SelectMenu
                 label="Reading font"
                 value={look.readFont || "ui"}
@@ -408,7 +413,7 @@ export default function AppearanceSection({
                 ]}
               />
             </Row>
-            <Row label="Code">
+            <Row setting="code-font" label="Code">
               <SelectMenu
                 label="Code font"
                 value={look.codeFont}
@@ -425,16 +430,16 @@ export default function AppearanceSection({
           summary={`${nameOf(SHAPES, look.shape)} corners · ${nameOf(DENSITIES, look.density)} · ${nameOf(WIDTHS, look.width)} column`}
         >
           <Card>
-            <Row label="Corners">
+            <Row setting="corners" label="Corners">
               <Segmented label="Corners" value={look.shape} options={SHAPES} onChange={(shape) => updateLook({ shape })} />
             </Row>
-            <Row label="Density" desc="How much room buttons, lists and panels get.">
+            <Row setting="density" label="Density" desc="How much room buttons, lists and panels get.">
               <Segmented label="Density" value={look.density} options={DENSITIES} onChange={(density) => updateLook({ density })} />
             </Row>
-            <Row label="Line spacing" desc="In the chat.">
+            <Row setting="line-spacing" label="Line spacing" desc="In the chat.">
               <Segmented label="Line spacing" value={look.leading} options={LEADINGS} onChange={(leading) => updateLook({ leading })} />
             </Row>
-            <Row label="Reading width" desc="How wide the chat column gets.">
+            <Row setting="reading-width" label="Reading width" desc="How wide the chat column gets.">
               <Segmented label="Reading width" value={look.width} options={WIDTHS} onChange={(width) => updateLook({ width })} />
             </Row>
           </Card>
@@ -446,7 +451,7 @@ export default function AppearanceSection({
           summary={`${nameOf(CHAT_STYLES, look.chatStyle)} · ${nameOf(CODE_THEMES, look.codeTheme)} code blocks`}
         >
           <Card>
-            <Row label="Chat style" desc="How your messages look.">
+            <Row setting="chat-style" label="Chat style" desc="How your messages look.">
               <Segmented
                 label="Chat style"
                 value={look.chatStyle}
@@ -455,56 +460,58 @@ export default function AppearanceSection({
               />
             </Row>
             {look.chatStyle !== "transcript" && (
-              <Row label="Your messages sit on the">
+              <Row setting="chat-side" label="Your messages sit on the">
                 <Segmented label="Message side" value={look.chatSide} options={CHAT_SIDES} onChange={(chatSide) => updateLook({ chatSide })} />
               </Row>
             )}
-            <Row label="Code blocks" desc="Theme follows your colors; the others stay the same in every theme.">
+            <Row setting="code-blocks" label="Code blocks" desc="Theme follows your colors; the others stay the same in every theme.">
               <Segmented label="Code blocks" value={look.codeTheme} options={CODE_THEMES} onChange={(codeTheme) => updateLook({ codeTheme })} />
             </Row>
           </Card>
         </Disclosure>
 
         <Disclosure id="look.css" title="Custom CSS" summary={look.customCss.trim() ? "On" : "Off"}>
-          <p className="mb-2 text-[12px] leading-relaxed text-ink-3">
-            For tinkerers: your own CSS on top of everything else, using the same color variables as the themes
-            (like <code className="font-mono">--color-accent</code>). Anything that would load from the internet
-            (url(), @import) is left out. Your own CSS stays out of shared Looks.
-          </p>
-          <textarea
-            value={cssDraft}
-            onChange={(e) => setCssDraft(e.target.value.slice(0, CSS_MAX))}
-            rows={6}
-            spellCheck={false}
-            placeholder={".md h2 {\n  color: var(--color-accent);\n}"}
-            aria-label="Custom CSS"
-            className="w-full resize-y rounded-lg border border-edge bg-panel px-3 py-2 font-mono text-[12px] text-ink outline-none focus:border-accent/70 focus:ring-3 focus:ring-accent/15"
-          />
-          <div className="mt-2 flex justify-end gap-2">
-            {look.customCss && (
+          <div data-setting="custom-css">
+            <p className="mb-2 text-[12px] leading-relaxed text-ink-3">
+              For tinkerers: your own CSS on top of everything else, using the same color variables as the themes
+              (like <code className="font-mono">--color-accent</code>). Anything that would load from the internet
+              (url(), @import) is left out. Your own CSS stays out of shared Looks.
+            </p>
+            <textarea
+              value={cssDraft}
+              onChange={(e) => setCssDraft(e.target.value.slice(0, CSS_MAX))}
+              rows={6}
+              spellCheck={false}
+              placeholder={".md h2 {\n  color: var(--color-accent);\n}"}
+              aria-label="Custom CSS"
+              className="w-full resize-y rounded-lg border border-edge bg-panel px-3 py-2 font-mono text-[12px] text-ink outline-none focus:border-accent/70 focus:ring-3 focus:ring-accent/15"
+            />
+            <div className="mt-2 flex justify-end gap-2">
+              {look.customCss && (
+                <button
+                  onClick={() => {
+                    setCssDraft("");
+                    updateLook({ customCss: "" });
+                  }}
+                  className="rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-ink-3 hover:bg-hover hover:text-ink"
+                >
+                  Remove
+                </button>
+              )}
               <button
-                onClick={() => {
-                  setCssDraft("");
-                  updateLook({ customCss: "" });
-                }}
-                className="rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-ink-3 hover:bg-hover hover:text-ink"
+                onClick={() => updateLook({ customCss: cssDraft })}
+                disabled={cssDraft === look.customCss}
+                className="rounded-lg bg-accent px-3 py-1.5 text-[12px] font-medium text-accent-ink disabled:opacity-50"
               >
-                Remove
+                Apply
               </button>
-            )}
-            <button
-              onClick={() => updateLook({ customCss: cssDraft })}
-              disabled={cssDraft === look.customCss}
-              className="rounded-lg bg-accent px-3 py-1.5 text-[12px] font-medium text-accent-ink disabled:opacity-50"
-            >
-              Apply
-            </button>
+            </div>
           </div>
         </Disclosure>
       </div>
 
       {/* App icon */}
-      <SectionTitle title="App icon" desc={iconWhere} />
+      <SectionTitle setting="app-icon" title="App icon" desc={iconWhere} />
       <div className="mb-6 grid grid-cols-5 gap-2 sm:grid-cols-9">
         {APP_ICONS.map((v) => {
           const active = settings.appIcon === v.id;
@@ -534,13 +541,13 @@ export default function AppearanceSection({
       {/* Accessibility */}
       <SectionTitle title="Accessibility" />
       <Card>
-        <Row label="High contrast" desc="Darker secondary text and stronger borders, in any theme.">
+        <Row setting="high-contrast" label="High contrast" desc="Darker secondary text and stronger borders, in any theme.">
           <Toggle label="High contrast" checked={look.contrast} onChange={(contrast) => updateLook({ contrast })} />
         </Row>
-        <Row label="Strong focus rings" desc="A bold outline on whatever the keyboard is on.">
+        <Row setting="focus-rings" label="Strong focus rings" desc="A bold outline on whatever the keyboard is on.">
           <Toggle label="Strong focus rings" checked={look.focusRings} onChange={(focusRings) => updateLook({ focusRings })} />
         </Row>
-        <Row label="Reduce motion" desc="No animations, even if your system allows them. Moving backgrounds hold still.">
+        <Row setting="reduce-motion" label="Reduce motion" desc="No animations, even if your system allows them. Moving backgrounds hold still.">
           <Toggle label="Reduce motion" checked={look.reduceMotion} onChange={(reduceMotion) => updateLook({ reduceMotion })} />
         </Row>
       </Card>
@@ -548,7 +555,7 @@ export default function AppearanceSection({
       {/* Display behaviors */}
       <SectionTitle title="Display" />
       <Card>
-        <Row label="Smooth scrolling">
+        <Row setting="smooth-scrolling" label="Smooth scrolling">
           <Toggle
             label="Smooth scrolling"
             checked={settings.smoothScroll}
@@ -559,6 +566,7 @@ export default function AppearanceSection({
           />
         </Row>
         <Row
+          setting="animate-backgrounds"
           label="Animate backgrounds"
           desc="GIF and video chat backgrounds play on a loop. Off, they stay on their first frame. Only for this device; they also stop when your system asks for reduced motion."
         >
@@ -569,12 +577,14 @@ export default function AppearanceSection({
           />
         </Row>
         <Row
+          setting="response-details"
           label="Response details"
           desc="Token counts and cost under each AI reply and at the foot of each Studio output. /details in chat toggles this too."
         >
           <Toggle label="Response details" checked={settings.showDetails} onChange={(on) => patch({ showDetails: on })} />
         </Row>
         <Row
+          setting="open-reasoning"
           label="Open reasoning"
           desc="Reasoning models' thinking sits folded above each reply; on, it starts open. /thinking show and /thinking hide in chat switch this too."
         >

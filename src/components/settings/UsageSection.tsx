@@ -161,7 +161,7 @@ export default function UsageSection() {
       {/* Header */}
       <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
         <div>
-          <SectionTitle title="Usage & Cost" />
+          <SectionTitle setting="usage" title="Usage & Cost" />
         </div>
         <div className="mb-3 flex items-center gap-1.5">
           <Segmented options={RANGE_LABELS} value={range} onChange={setRange} />

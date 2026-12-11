@@ -1056,3 +1056,17 @@ mark.cite-hit {
     box-shadow: 0 0 0 8px rgba(250, 204, 21, 0);
   }
 }
+
+/* A setting opened from Settings search: a brief glow around its row. */
+[data-setting] {
+  scroll-margin: 24px;
+  transition:
+    background-color 0.6s ease,
+    box-shadow 0.6s ease;
+}
+[data-setting].setting-hit {
+  border-radius: 10px;
+  background-color: color-mix(in srgb, var(--color-accent) 12%, transparent);
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--color-accent) 12%, transparent);
+  transition: none;
+}
