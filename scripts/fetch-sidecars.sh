@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Downloads cloudflared binaries and lays them out as Tauri sidecars
 # (binaries/cloudflared-<target-triple>). Run before `tauri build`, locally
-# or in CI. cloudflared is BSD-3-Clause © Cloudflare — see README.
+# or in CI. cloudflared is Apache-2.0 © Cloudflare — see README.
 set -euo pipefail
 
 VERSION="${CLOUDFLARED_VERSION:-2026.8.2}"

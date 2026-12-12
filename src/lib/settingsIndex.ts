@@ -170,7 +170,7 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   { id: "version", section: "about", label: "Version", help: "Which version of BrewLM you're running.", keywords: "about release build" },
   { id: "check-updates", section: "about", label: "Check for updates on launch", help: "Look for a new version each time BrewLM opens.", keywords: "update upgrade automatic", desktop: true },
   { id: "update-status", section: "about", label: "Update status", help: "Check for a new version now and install it.", keywords: "update upgrade download install", desktop: true },
-  { id: "links", section: "about", label: "Links", help: "GitHub repository, releases and license.", keywords: "github source code license download" },
+  { id: "links", section: "about", label: "Links", help: "GitHub repository, releases, license and third-party notices.", keywords: "github source code license agpl open source credits download" },
 ];
 
 export interface SettingHit {

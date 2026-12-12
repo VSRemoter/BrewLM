@@ -31,7 +31,7 @@
     "publisher": "BrewLM",
     "copyright": "© 2026 BrewLM contributors",
     "homepage": "https://brewlm.com",
-    "license": "Apache-2.0",
+    "license": "AGPL-3.0-only",
     "category": "Productivity",
     "shortDescription": "Your personal research copilot",
     "longDescription": "BrewLM is a local-first, NotebookLM-style research and study app. Add PDFs, web pages, YouTube videos, notes, images and audio, ask questions with cited answers, and turn your sources into flashcards, quizzes, mind maps, reports, deep research and podcast-style audio overviews — with the AI model of your choice. Everything stays on your computer.",

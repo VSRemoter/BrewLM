@@ -202,6 +202,6 @@ Still to come: live updates (WebSocket).
 
 This server is released under the GNU Affero General Public License v3.0
 (AGPL-3.0-only); see `LICENSE`. If you run a modified copy where others can
-reach it over a network, you must offer them its source. Versions before this
-change were released under Apache 2.0. The rest of BrewLM (the app and its
-sync client) is Apache 2.0; see the root `LICENSE`.
+reach it over a network, you must offer them its source. The rest of BrewLM
+(the apps and the sync client) is under the same license; see the root
+`LICENSE`.

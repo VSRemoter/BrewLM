@@ -149,7 +149,7 @@ npm run tauri build
 ```
 Produces a native bundle for your OS in `src-tauri/target/release/bundle/` (`.dmg` on macOS, `.msi`/`.exe` on Windows, `.AppImage`/`.deb` on Linux).
 
-**Maintainers:** phone pairing tunnels run through [cloudflared](https://github.com/cloudflare/cloudflared) (BSD-3-Clause © Cloudflare), bundled as a Tauri sidecar. Run `bash scripts/fetch-sidecars.sh` once before `tauri build` (the CI release workflow does this automatically). Built-in transcription runs [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT © The ggml authors), also a sidecar: run `bash scripts/build-whisper.sh` once before `tauri dev` or `tauri build` (it needs cmake; CI runs it too). Its speech models aren't bundled: the app downloads them on request from Hugging Face and checks them against SHA-256 sums pinned in `src-tauri/src/whisper.rs`. In dev (`tauri dev`) any `cloudflared` on PATH works — e.g. `brew install cloudflared`; Windows builds currently fall back to PATH (see the script header). Pushing a tag like `v5.9.0` runs the *Release* workflow (`.github/workflows/release.yml`), which builds macOS, Windows and Linux installers in CI and attaches them to a draft GitHub Release. Review the draft, then publish.
+**Maintainers:** phone pairing tunnels run through [cloudflared](https://github.com/cloudflare/cloudflared) (Apache-2.0 © Cloudflare), bundled as a Tauri sidecar. Run `bash scripts/fetch-sidecars.sh` once before `tauri build` (the CI release workflow does this automatically). Built-in transcription runs [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT © The ggml authors), also a sidecar: run `bash scripts/build-whisper.sh` once before `tauri dev` or `tauri build` (it needs cmake; CI runs it too). Its speech models aren't bundled: the app downloads them on request from Hugging Face and checks them against SHA-256 sums pinned in `src-tauri/src/whisper.rs`. In dev (`tauri dev`) any `cloudflared` on PATH works — e.g. `brew install cloudflared`; Windows builds currently fall back to PATH (see the script header). Pushing a tag like `v5.9.0` runs the *Release* workflow (`.github/workflows/release.yml`), which builds macOS, Windows and Linux installers in CI and attaches them to a draft GitHub Release. Review the draft, then publish.
 
 **In-app updates:** the desktop app updates itself (Settings → About & Updates, or the banner on the homepage) from the `latest.json` each release carries. The bundles are signed with the updater key whose public half is in `tauri.conf.json` (`plugins.updater.pubkey`); CI reads the private key from the `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` repository secrets. A local `tauri build` needs the same two environment variables set, or it stops at the signing step. Losing the private key means installed apps can no longer update in place, so keep a backup of it.
 
@@ -220,14 +220,16 @@ Type `/` in chat to open the palette with autocomplete.
 
 ## License
 
-BrewLM is released under the **Apache License 2.0**. See `LICENSE` for the full text.
+BrewLM is free and open source under the **GNU Affero General Public License v3.0** (AGPL-3.0-only); see [`LICENSE`](LICENSE). That covers the desktop app, the web app and the sync server in [`sync-server/`](sync-server/).
 
-The BrewLM Sync server in `sync-server/` is the exception: from this commit on it is released under the **GNU Affero General Public License v3.0** (see `sync-server/LICENSE`). If you run a modified copy as a service, you must offer its source to the people using it. Earlier versions of `sync-server/` remain available under Apache 2.0. The desktop app, web app, and their sync client code stay Apache 2.0. Drawings are powered by [Excalidraw](https://github.com/excalidraw/excalidraw) (MIT).
+In short: you can use, study, change and share BrewLM, including commercially. If you give people a modified version, or let them use one over a network, you must offer them its source code under the same license. The license text is what counts, not this summary.
+
+The BrewLM name and logo aren't part of that license; see [`TRADEMARKS.md`](TRADEMARKS.md). Other projects BrewLM ships, and their licenses, are listed in [`public/third-party-notices.txt`](public/third-party-notices.txt), which is included in every build (`npm run notices` rebuilds it after a dependency change).
 
 ---
 
 ## Contributing
 
-Issues and PRs are welcome. The codebase is small and single-purpose: sources → chat → Studio. If you add a slash command, also add it to the palette registry and the `/help` guide in `src/components/ChatPanel.tsx`.
+Issues and PRs are welcome. The codebase is small and single-purpose: sources → chat → Studio. If you add a slash command, also add it to the palette registry and the `/help` guide in `src/components/ChatPanel.tsx`. See [`CONTRIBUTING.md`](CONTRIBUTING.md) before you open a pull request.
 
 Questions, ideas, or want to chat with other users? Join the [BrewLM Discord](https://discord.gg/RYRPU7pTkd).

@@ -87,7 +87,8 @@ export default function AboutSection({
         {[
           { label: "GitHub repository", href: "https://github.com/VSRemoter/BrewLM" },
           { label: "Releases & installers", href: "https://github.com/VSRemoter/BrewLM/releases" },
-          { label: "Apache License 2.0", href: "https://github.com/VSRemoter/BrewLM/blob/main/LICENSE" },
+          { label: "License (AGPL-3.0)", href: "https://github.com/VSRemoter/BrewLM/blob/main/LICENSE" },
+          { label: "Third-party notices", href: "https://github.com/VSRemoter/BrewLM/blob/main/public/third-party-notices.txt" },
         ].map((l) => (
           <Row key={l.href} setting="links" label={l.label}>
             <a
