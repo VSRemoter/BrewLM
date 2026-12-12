@@ -115,7 +115,7 @@ Grab the latest build from [**GitHub Releases**](https://github.com/VSRemoter/Br
 
 | Platform | Download | Notes |
 |---|---|---|
-| **macOS** | `BrewLM_…_universal.dmg` | Intel + Apple Silicon in one image. Unsigned, so first launch: **right-click → Open → Open**. If macOS reports the app as "damaged", run `xattr -cr /Applications/BrewLM.app` once. |
+| **macOS** | `BrewLM_…_universal.dmg` | Intel + Apple Silicon in one image. Unsigned, so macOS blocks the first launch: try to open it once, then **System Settings → Privacy & Security → Open Anyway** (macOS 14 and earlier: right-click → Open → Open). If macOS reports the app as "damaged", run `xattr -cr /Applications/BrewLM.app` once. |
 | **Windows** | `BrewLM_…_x64-setup.exe` (or the `.msi`) | SmartScreen warns on unsigned installers: **More info → Run anyway**. |
 | **Linux** | `BrewLM_…_amd64.AppImage` or `…_amd64.deb` | AppImage: `chmod +x` then run. Debian/Ubuntu: `sudo apt install ./BrewLM_*.deb`. |
 
