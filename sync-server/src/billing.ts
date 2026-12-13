@@ -19,14 +19,17 @@
  *   (aiGuard.ts blocks) can't buy Pro, Max or top-ups. Paid plan orders are
  *   kept (plan_orders) so GET /v1/admin/billing/refund-quote?email= can say
  *   what to refund: the payment minus the larger of the time used and the AI
- *   used (valued at the top-up's price). Polar sends no webhook for disputes:
- *   block the account by hand (POST /v1/admin/ai/block).
+ *   used (valued at the top-up's price).
+ * - Cancelling and the refund button are in refunds.ts; payment disputes,
+ *   which block the account, in disputes.ts.
  */
 import { applyTopup, monthlyAllowance, planSpentSince, reconcile, refundPlanOrder, refundTopup } from "./ai";
 import { AI_TOPUP_CREDIT, AI_TOPUP_PRICE, AI_TOPUP_WAIT_DAYS, AI_TOPUPS_PER_MONTH } from "./aiConfig";
-import { BLOCKED_MESSAGE, isBlocked } from "./aiGuard";
+import { BLOCKED_MESSAGE, isBlocked, purchasesBlocked, PURCHASES_BLOCKED_MESSAGE } from "./aiGuard";
 import { isAdmin, page, type User } from "./auth";
+import { disputeEvent } from "./disputes";
 import { sendAdminEmail } from "./email";
+import { polar, PolarError } from "./polar";
 
 const DAY = 86_400_000;
 const longDate = (ms: number) => new Date(ms).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
@@ -117,26 +120,6 @@ function planForProduct(env: Env, productId: string): { plan: PaidPlan; interval
   return null;
 }
 
-class PolarError extends Error {
-  constructor(
-    readonly status: number,
-    message: string
-  ) {
-    super(message);
-  }
-}
-
-async function polar(env: Env, path: string, body: unknown, method = "POST"): Promise<Record<string, unknown>> {
-  if (!env.POLAR_ACCESS_TOKEN) throw new PolarError(503, "billing isn't configured on this server");
-  const res = await fetch(`${env.POLAR_API_URL.replace(/\/$/, "")}${path}`, {
-    method,
-    headers: { authorization: `Bearer ${env.POLAR_ACCESS_TOKEN}`, "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new PolarError(res.status, `Polar HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  return res.json();
-}
-
 const isPaidPlan = (p: string): p is PaidPlan => (PAID_PLANS as string[]).includes(p);
 const isInterval = (i: string): i is Interval => i === "month" || i === "year";
 
@@ -200,6 +183,7 @@ export async function checkout(req: Request, env: Env, user: User): Promise<Resp
   const body = await req.json<{ plan?: unknown; interval?: unknown }>().catch(() => ({}) as Record<string, unknown>);
   const plan = String(body.plan ?? "");
   const interval = String(body.interval ?? "");
+  if (await purchasesBlocked(env, user.id)) return json({ error: PURCHASES_BLOCKED_MESSAGE }, 403);
   let product: string | undefined;
   let kind = "subscription";
   if (plan === "topup") {
@@ -247,6 +231,7 @@ export async function changePlan(req: Request, env: Env, user: User): Promise<Re
   if (!isPaidPlan(plan) || !isInterval(interval)) return json({ error: "bad plan" }, 400);
   const product = productFor(env, plan, interval);
   if (!product) return json({ error: "That plan isn't set up on this server yet." }, 503);
+  if (await purchasesBlocked(env, user.id)) return json({ error: PURCHASES_BLOCKED_MESSAGE }, 403);
   const sub = await liveSubscription(env, user.id);
   if (!sub) return json({ error: "You don't have a plan to change. Choose one instead." }, 409);
   // Before launch, only early access (or someone already on an AI plan) may move to one.
@@ -383,6 +368,8 @@ export async function polarWebhook(req: Request, env: Env): Promise<Response> {
   else if (event.type?.startsWith("subscription.")) res = await subscriptionEvent(env, event.data as PolarSubscription);
   else if (event.type === "order.paid" || event.type === "order.refunded" || event.type === "order.updated")
     res = await orderEvent(env, event.data as PolarOrder);
+  else if (event.type === "dispute.created" || event.type === "dispute.updated")
+    res = await disputeEvent(env, event.data as Parameters<typeof disputeEvent>[1]);
   else res = json({ ok: true, ignored: event.type });
   // Not handled: forget the delivery so Polar's retry isn't taken for a duplicate.
   if (res.status >= 500) await env.DB.prepare("DELETE FROM webhook_events WHERE id = ?").bind(req.headers.get("webhook-id")).run();
@@ -522,8 +509,9 @@ async function subscriptionEvent(env: Env, sub: PolarSubscription): Promise<Resp
  * allowance; a refund takes back the refunded share (never below what's
  * already spent). A refunded Pro or Max payment takes back that share of
  * what's left of this month's plan allowance (ai.ts refundPlanOrder). To stop
- * AI in later months too, revoke the subscription in Polar (Polar does that
- * itself when it refunds to head off a chargeback); its webhook ends the plan.
+ * AI in later months too, revoke the subscription in Polar (the refund button
+ * does, and so does Polar when it refunds to head off a chargeback); its
+ * webhook ends the plan.
  */
 async function orderEvent(env: Env, order: PolarOrder): Promise<Response> {
   const topupProduct = envString(env, "POLAR_PRODUCT_AI_TOPUP");

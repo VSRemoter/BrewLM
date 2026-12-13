@@ -220,10 +220,9 @@ describe("BrewLM AI proxy", () => {
     expect(ok.text).toContain("[DONE]");
     const sent = await last((await row(p.id))!.key_hash!);
     expect(sent.body.user).toBe(p.id);
-    expect(sent.referer).toBe("https://brewlm.app");
+    expect(sent.referer).toBe("https://brewlm.com");
 
     expect((await ask(p.session, { ...chat, model: `${AI_CONFIG.tiers.smart.model}:online` }, "chat/completions")).status).toBe(200);
-    expect((await ask(p.session, { ...chat, model: AI_CONFIG.more[0].model }, "chat/completions")).status).toBe(200);
     const other = await ask(p.session, { ...chat, model: "openai/gpt-9-ultra" }, "chat/completions");
     expect(other.status).toBe(403);
     expect(other.error).toMatch(/doesn't run openai\/gpt-9-ultra/);
@@ -238,6 +237,33 @@ describe("BrewLM AI proxy", () => {
     expect((await ask(p.session, EMBED, "keys")).status).toBe(404);
     expect((await ask(p.session, EMBED, "../keys")).status).toBe(404);
     expect((await call("/v1/ai/openrouter/embeddings", { method: "POST", session: p.session, body: "not json" })).status).toBe(400);
+  });
+
+  it("answers for a retired model with its tier's current one", async () => {
+    const p = await account("proxy-retired@example.com", "pro");
+    for (const [old, tier] of Object.entries(AI_CONFIG.retired)) {
+      const now = AI_CONFIG.tiers[tier].model;
+      for (const suffix of ["", ":online"]) {
+        const chat = { model: old + suffix, messages: [{ role: "user", content: "hi" }] };
+        expect((await ask(p.session, chat, "chat/completions")).status).toBe(200);
+        expect((await last((await row(p.id))!.key_hash!)).body.model).toBe(now + suffix);
+      }
+    }
+  });
+
+  it("asks for a tier's thinking level only when the app sends none", async () => {
+    const p = await account("proxy-effort@example.com", "pro");
+    const send = async (body: Record<string, unknown>) => {
+      expect((await ask(p.session, { messages: [{ role: "user", content: "hi" }], ...body }, "chat/completions")).status).toBe(200);
+      return (await last((await row(p.id))!.key_hash!)).body.reasoning;
+    };
+    const best = AI_CONFIG.tiers.best;
+    expect(await send({ model: best.model })).toEqual({ effort: best.effort });
+    expect(await send({ model: `${best.model}:online` })).toEqual({ effort: best.effort });
+    // The user's own pick, and the app's thinking budgets, win.
+    expect(await send({ model: best.model, reasoning: { effort: "low" } })).toEqual({ effort: "low" });
+    expect(await send({ model: best.model, reasoning: { max_tokens: 1000 } })).toEqual({ max_tokens: 1000 });
+    expect(await send({ model: AI_CONFIG.tiers.smart.model })).toBeUndefined();
   });
 
   it("says when the month's allowance is used up, and blames nobody when BrewLM's credit is", async () => {

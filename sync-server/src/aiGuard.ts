@@ -128,6 +128,14 @@ export async function isBlocked(env: Env, userId: string): Promise<boolean> {
   return !!(await env.DB.prepare("SELECT 1 AS b FROM ai_blocks WHERE user_id = ?").bind(userId).first());
 }
 
+/** Is the account stopped from buying anything at all (a payment dispute, disputes.ts)? */
+export async function purchasesBlocked(env: Env, userId: string): Promise<boolean> {
+  return !!(await env.DB.prepare("SELECT 1 AS b FROM ai_blocks WHERE user_id = ? AND purchases = 1").bind(userId).first());
+}
+
+export const PURCHASES_BLOCKED_MESSAGE =
+  "This account can't buy or change plans, because a payment was disputed with the bank. If that's a mistake, write to contact@brewlm.com.";
+
 /* ------------------------------- spend watch ------------------------------ */
 
 const pauseCmd = (env: Env, paused: boolean) =>

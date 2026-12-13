@@ -293,6 +293,13 @@ export async function applyTopup(env: Env, userId: string, orderId: string, cred
   }
 }
 
+/** Dollars of top-up credit the account hasn't used (the plan's allowance is spent first). */
+export async function topupLeft(env: Env, userId: string): Promise<number> {
+  const row = await load(env, userId);
+  if (!row || row.topup <= 0) return 0;
+  return usd(Math.min(row.topup, Math.max(0, row.cap + row.topup - (await spentThisCycle(env, row)))));
+}
+
 /** A (partial) refund of a top-up order takes back its share — never below what's already spent. */
 export async function refundTopup(env: Env, userId: string, orderId: string, refundedAmount: number, now = Date.now()): Promise<void> {
   const t = await env.DB.prepare("SELECT credit, net_amount, refunded_amount FROM ai_topups WHERE order_id = ? AND user_id = ?")
@@ -425,15 +432,31 @@ export const ALLOWED_MODELS: ReadonlySet<string> = (() => {
     } else if (v && typeof v === "object") Object.values(v).forEach(walk);
   };
   walk(AI_CONFIG.tiers);
-  walk(AI_CONFIG.more);
   walk(AI_CONFIG.roles);
   return out;
 })();
+
+/** A chat model BrewLM AI no longer offers → its tier's current model (AI_CONFIG.retired); anything else as it is. */
+function currentModel(model: unknown): unknown {
+  if (typeof model !== "string") return model;
+  const suffix = MODEL_SUFFIXES.find((s) => model.endsWith(s)) ?? "";
+  const tier = new Map<string, keyof typeof AI_CONFIG.tiers>(Object.entries(AI_CONFIG.retired)).get(model.slice(0, model.length - suffix.length));
+  return tier ? AI_CONFIG.tiers[tier].model + suffix : model;
+}
 
 export function modelAllowed(model: unknown): boolean {
   if (typeof model !== "string") return false;
   const suffix = MODEL_SUFFIXES.find((s) => model.endsWith(s));
   return ALLOWED_MODELS.has(suffix ? model.slice(0, -suffix.length) : model);
+}
+
+/** The thinking level the config sets for a tier's model, if any (used only when the app sends none). */
+function defaultEffort(model: unknown): string | undefined {
+  if (typeof model !== "string") return undefined;
+  const suffix = MODEL_SUFFIXES.find((s) => model.endsWith(s));
+  const id = suffix ? model.slice(0, -suffix.length) : model;
+  const tiers: { model: string; effort?: string }[] = Object.values(AI_CONFIG.tiers);
+  return tiers.find((t) => t.model === id)?.effort;
 }
 
 /** Errors in OpenRouter's shape ({ error: { message, code } }), which the app already reads. */
@@ -515,6 +538,10 @@ async function proxy(req: Request, env: Env, user: User, endpoint: string, now =
   } catch {
     return orFail(400, "The request isn't valid JSON.");
   }
+  if (endpoint === "chat/completions") {
+    body.model = currentModel(body.model);
+    if (Array.isArray(body.models)) body.models = body.models.map(currentModel);
+  }
   if (!modelAllowed(body.model)) return orFail(403, `BrewLM AI doesn't run ${typeof body.model === "string" ? body.model : "that model"}. Pick a model in Settings → AI Model, or use your own API key.`);
   // Fallback lists would let a request reach other models.
   if (Array.isArray(body.models) && !body.models.every(modelAllowed)) return orFail(403, "BrewLM AI doesn't run one of those models.");
@@ -526,6 +553,11 @@ async function proxy(req: Request, env: Env, user: User, endpoint: string, now =
   // The cheapest provider that's up serves each request (the config's prices
   // assume it); OpenRouter falls back to the next one if it fails.
   if (endpoint === "chat/completions" && body.provider === undefined) body.provider = { sort: "price" };
+  // Thinking effort on Auto: the tier's own level, where the config sets one.
+  if (endpoint === "chat/completions" && body.reasoning === undefined) {
+    const effort = defaultEffort(body.model);
+    if (effort) body.reasoning = { effort };
+  }
   // Speech to text takes no sort, so the cheapest provider is named first (the others still back it up).
   if (endpoint === "audio/transcriptions" && body.provider === undefined && body.model === AI_CONFIG.roles.stt.model)
     body.provider = { order: [...AI_CONFIG.roles.stt.providers] };
@@ -539,7 +571,7 @@ async function proxy(req: Request, env: Env, user: User, endpoint: string, now =
       headers: {
         authorization: `Bearer ${acct.key}`,
         "content-type": "application/json",
-        "http-referer": "https://brewlm.app",
+        "http-referer": "https://brewlm.com",
         "x-title": "BrewLM",
       },
       body: payload,

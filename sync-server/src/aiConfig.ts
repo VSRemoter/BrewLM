@@ -17,25 +17,32 @@ export const AI_CONFIG = {
   tiers: {
     fast: { label: "Fast", model: "z-ai/glm-5.3-flash" },
     smart: { label: "Smart", model: "deepseek/deepseek-v4.1-flash-1017" },
-    best: { label: "Best", model: "openai/gpt-6.1-sol" },
+    /**
+     * `effort`: the thinking level the proxy asks for when the app sends none
+     * (Thinking effort on Auto). Muse Ember's own default is max, which is slow
+     * and thinks through far more tokens; a level the user picks still wins.
+     */
+    best: { label: "Best", model: "meta/muse-ember", effort: "high" },
   },
   /** The tier new subscribers start on. */
-  defaultTier: "fast",
+  defaultTier: "smart",
   /**
-   * Settings → AI Model → More models: other capable chat models, none
-   * pricier than Best. The app shows each one's cost next to Fast's from
-   * OpenRouter's public prices. Checked against the catalog 2026-11-06.
+   * Chat models the app used to offer, and the tier that answers for each, so
+   * a choice saved in any app version keeps working (ai.ts swaps the model).
+   * When a tier's model changes, add the old one here.
    */
-  more: [
-    { label: "GPT-6 Luna", model: "openai/gpt-6-luna" },
-    { label: "Qwen3.8 Flash", model: "qwen/qwen3.8-flash" },
-    { label: "Mistral Large 4", model: "mistralai/mistral-large-4-0" },
-    { label: "Gemini 3.8 Flash", model: "google/gemini-3.8-flash" },
-    { label: "GPT-6.1 Terra", model: "openai/gpt-6.1-terra" },
-    { label: "Grok 4.7", model: "x-ai/grok-4.7" },
-    { label: "Gemini 4 Argon", model: "google/gemini-4-argon" },
-    { label: "Kimi K3.1 Pro", model: "moonshotai/kimi-k3.1-pro" },
-  ],
+  retired: {
+    "google/gemini-4-hydrogen": "best",
+    "openai/gpt-6.1-sol": "best",
+    "openai/gpt-6.1-terra": "best",
+    "x-ai/grok-4.7": "best",
+    "google/gemini-4-argon": "best",
+    "moonshotai/kimi-k3.1-pro": "best",
+    "openai/gpt-6-luna": "smart",
+    "qwen/qwen3.8-flash": "smart",
+    "mistralai/mistral-large-4-0": "smart",
+    "google/gemini-3.8-flash": "smart",
+  },
   /** Fixed jobs; users don't choose these. */
   roles: {
     /** Titles, chunk summaries, condensing: always cheap, whatever tier is picked. */

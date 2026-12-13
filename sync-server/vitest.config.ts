@@ -36,7 +36,9 @@ async function fakeSite(req: Request, url: URL): Promise<Response> {
  * credit, POST /__credits { total, used } sets what GET /credits reports.
  */
 /** Polar calls that change something (plan changes), for tests to inspect via GET https://polar.test/__calls. */
-const polarCalls: { path: string; body: unknown }[] = [];
+const polarCalls: { method: string; path: string; body: unknown }[] = [];
+/** What each fake Polar order has left to refund (POST /__order { id, refundable }). */
+const polarOrders = new Map<string, number>();
 
 const orKeys = new Map<string, { key: string; name: string; limit: number | null; usage: number; disabled: boolean; expires_at: string }>();
 /** The last inference request per key hash (test files run at once, so never one shared "last"). */
@@ -201,15 +203,37 @@ export default defineConfig(async () => ({
           if (url.host === "challenges.cloudflare.com") return fakeTurnstile(req);
           if (url.host !== "polar.test") return new Response("no network in tests", { status: 503 });
           if (url.pathname === "/__calls") return Response.json(polarCalls);
-          const body = (await req.json()) as Record<string, unknown>;
+          const text = await req.text();
+          const body = (text ? JSON.parse(text) : {}) as Record<string, unknown>;
+          if (url.pathname === "/__order") {
+            polarOrders.set(body.id as string, body.refundable as number);
+            return Response.json({ ok: true });
+          }
+          const order = /^\/v1\/orders\/([^/]+)$/.exec(url.pathname);
+          if (order && req.method === "GET") {
+            if (order[1].includes("noscope")) return Response.json({ error: "insufficient_scope" }, { status: 403 });
+            return Response.json({ id: order[1], refundable_amount: polarOrders.get(order[1]) ?? 0 });
+          }
+          if (url.pathname === "/v1/refunds/") {
+            polarCalls.push({ method: req.method, path: url.pathname, body });
+            polarOrders.set(body.order_id as string, polarOrders.get(body.order_id as string)! - (body.amount as number));
+            return Response.json({ id: "refund", status: "succeeded" }, { status: 201 });
+          }
           // Plan changes (POST /v1/billing/change). A subscription id containing
           // "declined" fails like a card that won't take the prorated charge.
           const sub = /^\/v1\/subscriptions\/([^/]+)$/.exec(url.pathname);
           if (sub && req.method === "PATCH") {
-            polarCalls.push({ path: url.pathname, body });
+            polarCalls.push({ method: req.method, path: url.pathname, body });
             if (sub[1].includes("declined") && body.product_id)
               return Response.json({ detail: "payment failed" }, { status: 422 });
             return Response.json({ id: sub[1], ...body });
+          }
+          if (sub && req.method === "DELETE") {
+            polarCalls.push({ method: req.method, path: url.pathname, body });
+            // "stuck" fails the first time only, for the cron's retry.
+            if (sub[1].includes("stuck") && polarCalls.filter((c) => c.method === "DELETE" && c.path === url.pathname).length === 1)
+              return Response.json({ detail: "try later" }, { status: 500 });
+            return Response.json({ id: sub[1], status: "canceled" });
           }
           if (url.pathname === "/v1/checkouts/")
             return Response.json({

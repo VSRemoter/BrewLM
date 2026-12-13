@@ -16,7 +16,9 @@ GET    /v1/me                          → plan, trial, storage used/limit
 POST   /v1/billing/checkout            { plan, interval } or { plan: "topup" } → { url }   (Polar)
 POST   /v1/billing/change              { plan, interval } → { when: "now"|"renewal" }
 POST   /v1/billing/portal              → { url }
-POST   /v1/webhooks/polar              Standard Webhooks-signed subscription and order events
+POST   /v1/billing/cancel              { resume? } → { ok }   (stop renewing, or undo that)
+POST   /v1/billing/refund              → { result: "refunded"|"asked" }
+POST   /v1/webhooks/polar              Standard Webhooks-signed subscription, order and dispute events
 
 GET    /v1/ai/config                   public: which model does each job (src/aiConfig.ts)
 POST   /v1/ai/openrouter/<endpoint>    Pro/Max: chat/completions, audio/speech, embeddings or images,
@@ -138,8 +140,12 @@ npx wrangler secret put REPORT_EMAIL                 # where admin emails go
 Set the `POLAR_PRODUCT_*` ids in `wrangler.jsonc` (they're public; an empty
 one isn't for sale), then `npm run deploy`. Cloudflare attaches
 `sync.brewlm.com` and its certificate. In Polar, add a webhook to
-`https://sync.brewlm.com/v1/webhooks/polar` for the `subscription.*` events
-and `order.paid`, `order.updated` and `order.refunded` (AI top-ups). Never set
+`https://sync.brewlm.com/v1/webhooks/polar` for the `subscription.*` events,
+`order.paid`, `order.updated` and `order.refunded` (plan payments and AI
+top-ups), and `dispute.created` and `dispute.updated`. The access token needs
+the scopes `checkouts:write`, `customer_sessions:write`,
+`subscriptions:write`, `orders:read` and `refunds:write` (the last two for
+the refund button). Never set
 `SYNC_DEV_TOKEN` in production (the server ignores it there anyway).
 
 Polar settings for BrewLM AI: give Pro and Max a trial on the product (it
@@ -149,6 +155,22 @@ which charges upgrades before they apply). A refunded Pro or Max payment
 takes back that share of the month's remaining AI allowance (`order.refunded`);
 to stop AI in later months too, revoke the subscription (Polar does when it
 refunds to head off a chargeback).
+
+### Refunds, cancelling and disputes (src/refunds.ts, src/disputes.ts)
+
+- **Cancel** (Settings → Sync) stops the plan renewing; it stays until the
+  period ends, and can be undone until then.
+- **Refund**: within 14 days of an account's first plan payment, the button
+  refunds everything in Polar, ends the plan and emails a confirmation, with
+  no approval, once per person (aliases of one inbox count as one), and only while they've used less than
+  half of a month's AI. Anything else emails you the request with
+  a suggested amount; refund it in Polar (which doesn't end the plan: cancel
+  that there too). If ending a refunded plan fails, the hourly cron retries.
+- **Dispute**: the first webhook of a dispute turns off the account's AI,
+  stops it buying or changing plans, and stops its plan renewing. You're
+  emailed at each change of status with the deadline and the account's
+  history for evidence. Unblock it with the block route (`"blocked":false`);
+  that sticks, even if the same dispute changes again.
 
 ### Protecting BrewLM AI (src/aiGuard.ts)
 

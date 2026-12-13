@@ -10,8 +10,10 @@
  *   POST   /v1/billing/checkout      { plan, interval } or { plan: "topup" } → { url }   (Polar-hosted)
  *   POST   /v1/billing/change        { plan, interval } → { ok, when }   (switch plans; upgrades now, downgrades at renewal)
  *   POST   /v1/billing/portal        → { url }
+ *   POST   /v1/billing/cancel        { resume? } → { ok }   (stop renewing, or undo that; refunds.ts)
+ *   POST   /v1/billing/refund        → { result: "refunded"|"asked" }   (refunds.ts)
  *   GET    /v1/billing/done          "return to BrewLM" page
- *   POST   /v1/webhooks/polar        subscription updates from Polar
+ *   POST   /v1/webhooks/polar        subscriptions, orders and disputes (disputes.ts) from Polar
  *   POST   /v1/fetch                 { url, method?, headers?, body? } → the page   (fetch.ts; web app)
  *   /v1/shares…                      shared notebook links (shares.ts)
  *   /v1/ai/…                         BrewLM AI: model config, the proxy to OpenRouter, usage (ai.ts)
@@ -49,6 +51,7 @@ import { pollSignIn, signOut, startSignIn, userForSession, verifySignIn, type Us
 import { aiForSale, billingAdminRoutes, billingDone, changePlan, checkout, entitlement, polarWebhook, portal } from "./billing";
 import { fetchFail, pageFetch } from "./fetch";
 import { overLimit, sweepRequestDays } from "./limits";
+import { cancelPlan, finishRefunds, refundOption, requestRefund } from "./refunds";
 import { retentionSweep } from "./retention";
 import { sharedBytes, shareRoutes, sweepShares } from "./shares";
 import { HLC_RE, MAX_ENVELOPE, MAX_KEY, MAX_PAYLOAD, MAX_PULL, MAX_PUSH, type Change, Vault } from "./vault";
@@ -151,7 +154,7 @@ async function accountRoutes(req: Request, env: Env, path: string): Promise<Resp
   if (path === "/v1/billing/done" && req.method === "GET") return billingDone();
   if (path === "/v1/webhooks/polar" && req.method === "POST") return polarWebhook(req, env);
 
-  const signedIn = ["/v1/auth/session", "/v1/me", "/v1/billing/checkout", "/v1/billing/change", "/v1/billing/portal"];
+  const signedIn = ["/v1/auth/session", "/v1/me", "/v1/billing/checkout", "/v1/billing/change", "/v1/billing/portal", "/v1/billing/cancel", "/v1/billing/refund"];
   if (!signedIn.includes(path)) return null;
   const user = await userForSession(env, bearer(req));
   if (!user) return fail(401, "unauthorized");
@@ -162,6 +165,8 @@ async function accountRoutes(req: Request, env: Env, path: string): Promise<Resp
   if (path === "/v1/billing/checkout" && req.method === "POST") return checkout(req, env, user);
   if (path === "/v1/billing/change" && req.method === "POST") return changePlan(req, env, user);
   if (path === "/v1/billing/portal" && req.method === "POST") return portal(env, user);
+  if (path === "/v1/billing/cancel" && req.method === "POST") return cancelPlan(req, env, user);
+  if (path === "/v1/billing/refund" && req.method === "POST") return requestRefund(env, user);
   return fail(405, "method not allowed");
 }
 
@@ -171,7 +176,16 @@ async function me(env: Env, user: User): Promise<Response> {
   const shared = await sharedBytes(env, user.id);
   // Whether the app shows BrewLM AI and the Pro and Max plans to this account (billing.ts aiForSale).
   const aiOffered = aiForSale(env, user) || ent.plan === "pro" || ent.plan === "max";
-  return json({ email: user.email, vault: user.id, ...ent, usedBytes: usage.total + shared, sharedBytes: shared, aiForSale: aiOffered });
+  // What the refund button does (refunds.ts); only paid plans have one.
+  const paid = ent.plan !== "none" && ent.plan !== "trial";
+  // Null when it can't be told just now: the app then offers no refund, but the plan still shows.
+  const refund = paid
+    ? await refundOption(env, user.id).catch((e) => {
+        console.error(`refund option ${user.id}: ${e instanceof Error ? e.message : String(e)}`);
+        return null;
+      })
+    : null;
+  return json({ email: user.email, vault: user.id, ...ent, usedBytes: usage.total + shared, sharedBytes: shared, aiForSale: aiOffered, refund });
 }
 
 /** The request's origin if CORS_ORIGINS allows it. */
@@ -208,7 +222,8 @@ export default {
   /**
    * wrangler.jsonc triggers. Hourly: expired and abandoned shared links, AI
    * allowances and keys, (once a day) the BrewLM AI summary, old request
-   * counts, and lapsed accounts' data (retention.ts). Every 10
+   * counts, lapsed accounts' data (retention.ts), and refunded plans still to
+   * end (refunds.ts). Every 10
    * minutes: BrewLM AI's spend against the daily alert and ceiling.
    */
   async scheduled(event, env, ctx) {
@@ -220,6 +235,7 @@ export default {
     ctx.waitUntil(sweepShares(env).then((r) => r.removed && console.log(`shares: removed ${r.removed}`)));
     ctx.waitUntil(reconcileAll(env).then((r) => r.checked && console.log(`ai: checked ${r.checked}, failed ${r.failed}`)));
     ctx.waitUntil(dailySummary(env).catch(log("ai daily summary")).then(() => {}));
+    ctx.waitUntil(finishRefunds(env).catch(log("finish refunds")));
     ctx.waitUntil(sweepRequestDays(env).catch(log("request counts")));
     ctx.waitUntil(
       retentionSweep(env)
