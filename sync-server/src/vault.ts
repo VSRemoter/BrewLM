@@ -66,6 +66,14 @@ const ACCOUNTING_VERSION = 2;
 export const MAX_RECORD_BYTES = 2 * 1024 ** 3;
 /** Uploads let in per day (UTC): far above a real library's, and a cap on what a flood of them costs. */
 export const MAX_UPLOADS_PER_DAY = 20_000;
+/**
+ * Files looked up in R2 per vault per day (UTC) by "which of these are
+ * missing?". Each lookup is a billed read and one request asks about up to
+ * 1,000 files, so without this a script could cost $36 a day. Past it the
+ * vault's own list answers (`checkFiles`): a first upload of a big library can
+ * get here, and must not stop.
+ */
+export const MAX_LOOKUPS_PER_DAY = 200_000;
 
 // Type aliases (not interfaces) so they satisfy SqlStorage's row constraint.
 export type Change = {
@@ -345,9 +353,22 @@ export class Vault extends DurableObject<Env> {
     return { blobs, keys: out };
   }
 
-  /** Which of these files are counted. */
-  counted(ids: string[]): string[] {
-    return ids.filter((id) => this.sql.exec("SELECT 1 FROM blobs WHERE id = ?", id).toArray().length > 0);
+  /**
+   * Which of these files are counted, and whether the caller may look them up
+   * in R2 (`lookup`; taken off today's MAX_LOOKUPS_PER_DAY). When it may not,
+   * `counted` is the answer: nearly always the same as R2's.
+   */
+  checkFiles(ids: string[], now = Date.now()): { counted: string[]; lookup: boolean } {
+    const counted = ids.filter((id) => this.sql.exec("SELECT 1 FROM blobs WHERE id = ?", id).toArray().length > 0);
+    const day = `lookups:${new Date(now).toISOString().slice(0, 10)}`;
+    if (this.counter(day) + ids.length > MAX_LOOKUPS_PER_DAY) return { counted, lookup: false };
+    if (ids.length > 0)
+      this.ctx.storage.transactionSync(() => {
+        // One counter per day; earlier days' go.
+        this.sql.exec("DELETE FROM usage WHERE k LIKE 'lookups:%' AND k != ?", day);
+        this.sql.exec("INSERT INTO usage (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = v + excluded.v", day, ids.length);
+      });
+    return { counted, lookup: true };
   }
 
   private epoch(): number {

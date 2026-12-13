@@ -75,6 +75,10 @@ counted, and any file found in R2 that isn't counted starts counting.
 Records count their key and a fixed overhead too. Every pull, push, upload
 and sweep returns `usedBytes`, so the app's storage figure is always current.
 
+"Which files are missing?" looks each file up in R2, a billed read, so a vault
+gets 200,000 lookups a day (`MAX_LOOKUPS_PER_DAY`, src/vault.ts). Past that the
+vault's own list of stored files answers, so a long first upload never stops.
+
 BrewLM AI (src/ai.ts): each Pro/Max account gets a monthly allowance in
 dollars of OpenRouter credit (src/aiConfig.ts), spent through an OpenRouter
 key this server creates with that limit (src/openrouter.ts) and stores

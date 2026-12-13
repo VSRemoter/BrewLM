@@ -300,9 +300,12 @@ async function route(req: Request, env: Env): Promise<Response> {
     const ids = body.ids;
     if (!Array.isArray(ids) || ids.length > MAX_MISSING || !ids.every((id) => typeof id === "string" && BLOB_RE.test(id)))
       return fail(400, "bad ids");
+    const check = await stub.checkFiles(ids);
+    const counted = new Set(check.counted);
+    // Past the day's R2 lookups: the vault's own list answers.
+    if (!check.lookup) return json({ missing: ids.filter((id) => !counted.has(id)) });
     const heads = await Promise.all(ids.map((id) => env.BLOBS.head(`${vault}/${id}`)));
     // A stored file the vault doesn't count (its upload's bookkeeping was lost) counts now.
-    const counted = new Set(await stub.counted(ids));
     for (const [i, obj] of heads.entries())
       if (obj && !counted.has(ids[i])) await stub.adoptBlob(ids[i], obj.size, obj.uploaded.getTime());
     return json({ missing: ids.filter((_, i) => !heads[i]) });

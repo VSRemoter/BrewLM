@@ -314,6 +314,58 @@ describe("abuse limits", () => {
     expect(big.full).toBe(true);
   });
 
+  it("caps R2 lookups per day, answering from the vault's own list past it", async () => {
+    const stub = (name: string) => env.VAULT.get(env.VAULT.idFromName(name));
+    const missing = async (name: string, ids: string[]) => {
+      const res = await call(`/v1/vaults/${name}/blobs/missing`, {
+        method: "POST",
+        headers: { authorization: "Bearer test-token" },
+        body: JSON.stringify({ ids }),
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { missing: string[] }).missing;
+    };
+    const lookups = (name: string) =>
+      runInDurableObject(stub(name), (_obj, state) =>
+        state.storage.sql.exec<{ k: string; v: number }>("SELECT k, v FROM usage WHERE k LIKE 'lookups:%'").toArray()
+      );
+    const day = `lookups:${new Date().toISOString().slice(0, 10)}`;
+    const vault = stub("abuse-look");
+
+    // `listed` is only in the vault's list and `stored` only in R2, so the answer shows which one was asked.
+    await vault.adoptBlob("listed", 1, Date.now());
+    await env.BLOBS.put("abuse-look/stored", "x");
+    await env.BLOBS.put("abuse-look/stored2", "x");
+    expect(await missing("abuse-look", ["listed", "stored"])).toEqual(["listed"]);
+    expect(await lookups("abuse-look")).toEqual([{ k: day, v: 2 }]);
+
+    // Two lookups left: a request for three is over, one for two still fits.
+    await runInDurableObject(vault, (_obj, state) => {
+      state.storage.sql.exec("UPDATE usage SET v = 199998 WHERE k = ?", day);
+    });
+    expect(await missing("abuse-look", ["listed", "stored", "stored2"])).toEqual(["stored2"]);
+    expect(await lookups("abuse-look")).toEqual([{ k: day, v: 199_998 }]);
+    expect(await missing("abuse-look", ["listed", "stored"])).toEqual(["listed"]);
+    expect(await lookups("abuse-look")).toEqual([{ k: day, v: 200_000 }]);
+    expect(await missing("abuse-look", ["listed", "stored2"])).toEqual(["stored2"]);
+
+    // Uploads carry on, and are seen at once.
+    const put = await call("/v1/vaults/abuse-look/blobs/fresh", {
+      method: "PUT",
+      headers: { authorization: "Bearer test-token", "content-length": "1" },
+      body: "x",
+    });
+    expect(put.status).toBe(200);
+    expect(await missing("abuse-look", ["fresh"])).toEqual([]);
+
+    // Other vaults aren't affected, and tomorrow it starts again.
+    await env.BLOBS.put("abuse-look-2/stored", "x");
+    expect(await missing("abuse-look-2", ["stored"])).toEqual([]);
+    const tomorrow = Date.now() + 24 * 60 * 60 * 1000;
+    expect((await vault.checkFiles(["stored2"], tomorrow)).lookup).toBe(true);
+    expect((await lookups("abuse-look")).map((r) => r.v)).toEqual([1]);
+  });
+
   it("refuses a push too big to handle in one go", async () => {
     const changes = Array.from({ length: 15 }, (_, i) => ({ key: `k${i}`, hlc: hlc(i + 1), payload: "x".repeat(1_400_000) }));
     const res = await call("/v1/vaults/abuse-push/push", {
