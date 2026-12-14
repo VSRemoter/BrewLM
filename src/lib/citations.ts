@@ -9,6 +9,8 @@
  * "Notes" in a sentence is left alone).
  */
 
+import { truePlace, type Places } from "./citePlaces";
+
 export interface CiteTarget {
   page?: number;
   slide?: number;
@@ -21,6 +23,9 @@ export interface CiteTarget {
   /** Opened from a ⌘K search for these words (the viewer says so instead of "the reply cites"). */
   search?: string;
 }
+
+/** A source a reply may cite; `places` (citePlaces.ts) drops a page, slide or time it can't have. */
+type Citable = { id: string; title: string; places?: Places };
 
 /** Seconds in a timestamp as transcripts write them: m:ss or h:mm:ss. */
 export function clockToSeconds(t: string): number {
@@ -89,7 +94,7 @@ const OPENS = /\((?:\s*(?:sources?|see|cf\.)\s*:?\s*)?$/i;
  * <a class="cite" data-cite-source="id" data-cite-page/slide/time>. Text in
  * code, links and existing citations is left alone.
  */
-export function linkCitations(html: string, sources: { id: string; title: string }[]): string {
+export function linkCitations(html: string, sources: Citable[]): string {
   const named = sources.filter((s) => s.title.trim().length >= 3);
   if (named.length === 0 || typeof document === "undefined") return html;
   // Longest first, so "Lecture 12.pdf" wins over "Lecture 1".
@@ -112,6 +117,7 @@ export function linkCitations(html: string, sources: { id: string; title: string
   const nodes: Text[] = [];
   for (let n = walker.nextNode(); n; n = walker.nextNode()) nodes.push(n as Text);
   const titleOf = new Map(named.map((s) => [s.id, s.title]));
+  const placesOf = new Map(named.map((s) => [s.id, s.places]));
   for (const node of nodes) {
     const text = node.data;
     re.lastIndex = 0;
@@ -120,7 +126,8 @@ export function linkCitations(html: string, sources: { id: string; title: string
       const form = byText.get(m[1].toLowerCase());
       const target = targetOf(m, 2);
       if (!form || (form.needsLocation && !target.page && !target.slide && target.time === undefined)) continue;
-      found.push({ start: m.index, end: m.index + m[0].length, id: form.id, target, text: m[0] });
+      const real = truePlace(target, placesOf.get(form.id));
+      found.push({ start: m.index, end: m.index + m[0].length, id: form.id, target: real, text: real === target ? m[0] : m[1] });
     }
     if (found.length === 0) continue;
 
@@ -233,7 +240,7 @@ function placeOf(rest: string): CiteTarget | null {
 }
 
 /** Which source a "(Source: …)" item names, and the place after the name. */
-function resolveItem(item: string, sources: { id: string; title: string }[]): { id: string; name: string; target: CiteTarget } | null {
+export function resolveItem(item: string, sources: Citable[]): { id: string; name: string; target: CiteTarget } | null {
   const titleOf = new Map(sources.map((s) => [s.id, s.title]));
   const text = item.trim().replace(/^["“'‘*_]+|["”'’*_.]+$/g, "");
   const n = norm(text);
@@ -279,7 +286,7 @@ function resolveItem(item: string, sources: { id: string; title: string }[]): { 
  * each item naming a source, even by a shortened title, becomes a pill. The
  * whole parenthetical is replaced only when every item resolves.
  */
-function linkSourceParens(root: DocumentFragment, sources: { id: string; title: string }[]): boolean {
+function linkSourceParens(root: DocumentFragment, sources: Citable[]): boolean {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode: (n) => (n.parentElement?.closest("code, pre, a, .cite") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
   });
@@ -293,14 +300,19 @@ function linkSourceParens(root: DocumentFragment, sources: { id: string; title: 
     let last = 0;
     for (const m of text.matchAll(re)) {
       const items = m[1].split(/\s*;\s*/).filter(Boolean);
-      const resolved = items.map((it) => resolveItem(it, sources));
+      const resolved = items.map((it) => {
+        const r = resolveItem(it, sources);
+        if (!r) return null;
+        const target = truePlace(r.target, sources.find((s) => s.id === r.id)?.places);
+        return { ...r, target, cited: target === r.target ? it : r.name };
+      });
       if (resolved.some((r) => !r)) continue;
       out.push(text.slice(last, m.index).replace(/\s+$/, " "));
       resolved.forEach((r, k) => {
         if (k) out.push(" ");
         const where = r!.target.section ? `${r!.name} · ${r!.target.section}` : pillLabel(r!.name, r!.target);
         const label = where.length > 60 ? `${where.slice(0, 58).trimEnd()}…` : where;
-        out.push(makePill(r!.id, r!.target, label, items[k]));
+        out.push(makePill(r!.id, r!.target, label, r!.cited));
       });
       last = (m.index ?? 0) + m[0].length;
     }

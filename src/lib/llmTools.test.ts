@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../platform", () => ({ platform: { fetch: vi.fn() } }));
 vi.mock("./db", () => ({ getSetting: async () => "" }));
 vi.mock("./local", () => ({
-  budgetForContext: () => ({ maxOutput: 4096 }),
+  replyCap: () => 4096,
   loadLocalServer: async () => null,
   localHeaders: () => ({}),
   ensureServerContext: async () => {},

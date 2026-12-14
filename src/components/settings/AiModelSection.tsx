@@ -1,10 +1,10 @@
-import { MAX_TOOL_ROUNDS } from "../../lib/agent";
+import { MAX_TOOL_ROUNDS, MIN_WINDOW } from "../../lib/agent";
 import { ArrowRight, ExternalLink, Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 import { AUTO_OUTPUT_TOKENS, supportsTemperature } from "../../lib/llm";
 import { acceptsAudio, AUTO_TRANSCRIBE_MODEL, transcribeProviders } from "../../lib/media";
 import { staysLocal } from "../../lib/featureRoute";
-import { AUTO_CONTEXT, budgetForContext, isEmbeddingModel, listLocalModels, normalizeBaseUrl, readServerContext, type ServerContext } from "../../lib/local";
+import { AUTO_CONTEXT, budgetForContext, isEmbeddingModel, isRerankModel, listLocalModels, normalizeBaseUrl, readServerContext, replyCap, type ServerContext } from "../../lib/local";
 import { goToSettingsSection } from "../../lib/settingsNav";
 import {
   DEFAULT_IMAGE_MODEL,
@@ -316,6 +316,13 @@ export default function AiModelSection({
   const serverCtx = useServerContext(settings);
   const localWindow = windowFor(settings, serverCtx);
   const tokens = (n: number) => n.toLocaleString();
+  const modelTools = serverCtx && serverCtx !== "checking" ? serverCtx.tools : undefined;
+  const toolsNote =
+    modelTools === undefined || !settings.model.trim()
+      ? ""
+      : modelTools
+        ? ` Your server says ${settings.model} can.`
+        : ` Your server says ${settings.model} can't.`;
 
   /* What the optional groups show while closed. */
   const behaviorSummary = [
@@ -426,7 +433,7 @@ export default function AiModelSection({
                   className={inputClass}
                 />
                 <datalist id="local-embed-models">
-                  {(settings.localEmbedBaseUrl ? embedServed : served).filter(isEmbeddingModel).map((m) => (
+                  {(settings.localEmbedBaseUrl ? embedServed : served).filter((m) => isEmbeddingModel(m) && !isRerankModel(m)).map((m) => (
                     <option key={m} value={m} />
                   ))}
                 </datalist>
@@ -595,7 +602,7 @@ export default function AiModelSection({
             label="Custom output limit"
             desc={
               isLocal
-                ? `The most a reply can be. Off gives replies about ${tokens(budgetForContext(localWindow).maxOutput)} tokens, a quarter of the ${tokens(localWindow)}-token window. A custom limit can use more, up to what the window has left after your sources.`
+                ? `The most a reply can be. Off allows up to ${tokens(replyCap(localWindow))} tokens with your ${tokens(localWindow)}-token window, less when your sources fill it. A custom limit can use more, up to what the window has left after the prompt.`
                 : `The most a reply can be, thinking included. Off uses up to ${AUTO_OUTPUT_TOKENS / 1000}K tokens, within what each model allows. You only pay for what's written.`
             }
           >
@@ -637,7 +644,7 @@ export default function AiModelSection({
             label="Look deeper in big notebooks"
             desc={
               isLocal
-                ? "Not available with local models yet: small models use tools unreliably. Your setting is kept for cloud models."
+                ? `When a notebook is too big to send whole, the AI can search and read more of its sources before answering: up to ${MAX_TOOL_ROUNDS} extra rounds per message, each shown above the reply. Needs a model that can call tools and a window of at least ${tokens(MIN_WINDOW.deeper)} tokens; otherwise replies work as usual.${toolsNote}`
                 : `When a notebook is too big to send whole, the AI can search and read more of its sources before answering: up to ${MAX_TOOL_ROUNDS} extra rounds per message, each shown above the reply and counted in its cost. It can only read this notebook's sources. It can't change, delete or send anything.`
             }
             alignTop
@@ -653,7 +660,7 @@ export default function AiModelSection({
             label="Make study items from chat"
             desc={
               isLocal
-                ? "Not available with local models yet. Your setting is kept for cloud models."
+                ? `Ask in your own words for flashcards, a quiz, a mind map, a report or a document, and the AI sets it up. Nothing is made until you click Make it, and it makes one at most per message. Needs a model that can call tools and a window of at least ${tokens(MIN_WINDOW.study)} tokens; the Studio panel and commands like /quiz work with any model.`
                 : "Ask in your own words for flashcards, a quiz, a mind map, a report or a document (Word, PowerPoint, Excel or Markdown), and the AI sets it up. Nothing is made until you click Make it, and it makes one at most per message. Audio overviews and deep research stay in the Studio panel."
             }
             alignTop

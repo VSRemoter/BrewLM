@@ -17,13 +17,13 @@ import { platform } from "../platform";
 import { compressRecording, type Recording, splitRecording, toTranscribeWav } from "./audioEncode";
 import { isBlobRef, isMediaValue, mediaBlob } from "./blobs";
 import { setSourceContent, setSourceText, sourceText, updateSource } from "./db";
-import type { StreamUsage } from "./llm";
+import { localThinkingFields, stripThinking, type StreamUsage } from "./llm";
 import { openRouterPrefs, routingError } from "./routing";
 import { aiConfigNow, brewlmSession, openRouterApi, planHasAi, speaksOpenRouter } from "./brewlmAi";
 import { cloudJobsWhileLocal, featureProviders, type MediaFeature, runsOn, staysLocal } from "./featureRoute";
 import { encodeWav } from "./audioClips";
 import { builtinModelReady, refreshWhisperStatus, transcribeBuiltin } from "./builtinWhisper";
-import { localHeaders, normalizeBaseUrl } from "./local";
+import { localHeaders, normalizeBaseUrl, visionServer } from "./local";
 import { loadOpenRouterCatalog } from "./modelLimits";
 import { loadSettings } from "./settings";
 import type { Provider, Settings, Source } from "./types";
@@ -205,41 +205,56 @@ function toVisionJpeg(src: Blob | string, maxSide = 1600): Promise<string> {
   });
 }
 
-/** One image and one instruction to the local server's chat endpoint. */
+/**
+ * One image and one instruction to the local vision model's chat endpoint.
+ * Many vision models now think first (Qwen3.5 and later, Gemma 4), which can
+ * use up the whole reply on a page of text, so they're asked not to; a strict
+ * server that doesn't know the fields for that is asked again without them.
+ */
 async function localVisionCall(s: Settings, jpeg: string, prompt: string): Promise<{ text: string; usage: StreamUsage }> {
-  const base = normalizeBaseUrl(s.localBaseUrl);
+  const { baseUrl: base, key } = visionServer(s);
   const model = s.localVisionModel.trim();
   if (!base) throw new Error("no local server address is set");
   if (!model) throw new Error("no local vision model is picked");
-  let res: Response;
-  try {
-    res = await platform.fetch(`${base}/chat/completions`, {
-      method: "POST",
-      headers: localHeaders(s.localKey),
-      body: JSON.stringify({
-        model,
-        max_tokens: LOCAL_VISION_MAX_TOKENS,
-        stream: false,
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: prompt },
-              { type: "image_url", image_url: { url: jpeg } },
-            ],
-          },
-        ],
-      }),
-      connectTimeout: 10000,
-    });
-  } catch {
-    throw new Error(`couldn't reach your local server at ${base}. Is it running?`);
-  }
+  const ask = async (extra: Record<string, unknown> | null): Promise<Response> => {
+    try {
+      return await platform.fetch(`${base}/chat/completions`, {
+        method: "POST",
+        headers: localHeaders(key),
+        body: JSON.stringify({
+          model,
+          max_tokens: LOCAL_VISION_MAX_TOKENS,
+          stream: false,
+          ...extra,
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: prompt },
+                { type: "image_url", image_url: { url: jpeg } },
+              ],
+            },
+          ],
+        }),
+        connectTimeout: 10000,
+      });
+    } catch {
+      throw new Error(`couldn't reach your local server at ${base}. Is it running?`);
+    }
+  };
+  let res = await ask(localThinkingFields("off"));
+  if (res.status === 400 || res.status === 422) res = await ask(null);
   if (!res.ok) {
     const err = await failure(res);
     throw new Error(`${err.message}. Check that “${model}” can read images`);
   }
-  return readCompletion(await res.json());
+  const json = await res.json();
+  if (json?.error) throw new Error(`${json.error.message ?? json.error}. Check that “${model}” can read images`);
+  const out = readCompletion(json);
+  out.text = stripThinking(out.text);
+  if (!out.text.trim() && json?.choices?.[0]?.finish_reason === "length")
+    throw new Error(`“${model}” spent its whole reply thinking. Use a vision model that doesn't think first`);
+  return out;
 }
 
 async function visionCall(s: Settings, p: Provider, model: string, jpeg: string, prompt = IMAGE_PROMPT): Promise<string> {
@@ -426,8 +441,8 @@ export async function testLocalVision(s: Settings): Promise<VisionTest> {
     return {
       ok: false,
       message: text.trim()
-        ? `It answered “${text.trim().slice(0, 80)}” instead of ${code}, so it probably can't read images. Try a vision model such as qwen2.5vl, gemma3 or llava.`
-        : "It sent back an empty answer, so it probably can't read images. Try a vision model such as qwen2.5vl, gemma3 or llava.",
+        ? `It answered “${text.trim().slice(0, 80)}” instead of ${code}, so it probably can't read images. Try a vision model such as qwen3-vl, gemma3 or llava.`
+        : "It sent back an empty answer, so it probably can't read images. Try a vision model such as qwen3-vl, gemma3 or llava.",
     };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);

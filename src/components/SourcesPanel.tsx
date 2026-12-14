@@ -205,6 +205,7 @@ export default function SourcesPanel({
 
   return (
     <div
+      data-tour="sources"
       className="relative flex min-h-0 flex-1 flex-col"
       onDragEnter={(e) => {
         if (!hasDraggedFiles(e)) return;
@@ -244,9 +245,11 @@ export default function SourcesPanel({
         </span>
         <div className={`relative flex items-center gap-1.5 ${readOnly ? "hidden" : ""}`}>
           <RecordButton notebookId={notebookId} />
-          <IconButton onClick={() => setMenuOpen((v) => !v)} label="Add source">
-            <Plus size={16} strokeWidth={2} />
-          </IconButton>
+          <span data-tour="add-source" className="flex">
+            <IconButton onClick={() => setMenuOpen((v) => !v)} label="Add source">
+              <Plus size={16} strokeWidth={2} />
+            </IconButton>
+          </span>
           {menuOpen && (
             <>
               <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />

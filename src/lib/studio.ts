@@ -11,6 +11,7 @@
 
 // Canonical definitions live in types.ts (Settings references them); re-exported
 // here so existing imports from this module keep working.
+import { SOURCE_FIELD } from "./citePlaces";
 import type {
   Amount,
   AudioFormat,
@@ -170,7 +171,6 @@ const DIFFICULTY_HINTS: Record<Difficulty, { flashcards: string; quiz: string }>
 };
 
 /** Where each card or question says it comes from, so it can be checked (studyDeck.ts) and looked up. */
-const SOURCE_FIELD = `"source": "the source title and page, slide or time it comes from, e.g. Robbins.pdf p. 412"`;
 
 export function buildFlashcardsPrompt(opts: FlashcardsOptions): string {
   const count = clampCount(opts.count, MAX_FLASHCARDS) ?? FLASHCARD_COUNTS[opts.amount];
@@ -185,17 +185,17 @@ Return ONLY a JSON array, no commentary, shaped exactly like:
 export function buildQuizPrompt(opts: QuizOptions): string {
   const count = clampCount(opts.count, MAX_QUIZ_QUESTIONS) ?? QUIZ_COUNTS[opts.amount];
   return `Create exactly ${count} multiple-choice questions covering the most important concepts in my sources.
-Difficulty: ${opts.difficulty} — aim for ${DIFFICULTY_HINTS[opts.difficulty].quiz}.${
+Difficulty: ${opts.difficulty} — aim for ${DIFFICULTY_HINTS[opts.difficulty].quiz}. Give each one four options, without A/B/C/D labels.${
     opts.description ? `\nFocus especially on: ${opts.description}.` : ""
   }
 Return ONLY a JSON array, no commentary, shaped exactly like:
-[{"question": "...", "options": ["A", "B", "C", "D"], "answerIndex": 0, "explanation": "why the answer is correct", ${SOURCE_FIELD}}]`;
+[{"question": "the question", "options": ["first answer", "second answer", "third answer", "fourth answer"], "answer": "the correct answer, copied exactly from options", "explanation": "why the answer is correct", ${SOURCE_FIELD}}]`;
 }
 
 /** Outline contract for mind maps (generation and revision) — see lib/mindmap.ts. */
 export const MINDMAP_FORMAT = `Format: a nested markdown bullet outline. Use "-" bullets and indent each nested level by exactly two spaces.
 - Exactly one top-level bullet: the central topic. Under it, 3-6 main branches, going 2-4 levels deeper where the sources support it.
-- Write every node as "Label: definition" — a short label (6 words max), a colon, then a one-line definition or explanation from the sources (20 words max).`;
+- Write every node as its name (6 words max), a colon, then a one-line definition or explanation from the sources (20 words max).`;
 
 export function buildMindmapPrompt(description: string): string {
   return `Create a mind map of the key ideas in my sources.${
@@ -343,7 +343,7 @@ ${position}${previousLines ? `\n\nThe previous part ended with:\n${previousLines
 /* ------------------------------ report builder ----------------------------- */
 
 /** Grounding rules shared by every report prompt (also used by the default formats). */
-export const REPORT_RULES = `Rules: output ONLY the document itself in GitHub-flavored markdown — no preface, no "here is", no trailing questions. Use ## headings, bullets, and **bold** for key terms. Ground everything in the sources; cite specific facts with the source title in parentheses, e.g. (Source: Week 4 lecture.pdf). Never invent facts.`;
+export const REPORT_RULES = `Rules: output ONLY the document itself in GitHub-flavored markdown — no preface, no "here is", no trailing questions. Use ## headings, bullets, and **bold** for key terms. Ground everything in the sources; cite specific facts with the source's title in parentheses, as in the rules above. Never invent facts.`;
 
 export const PROMPT_STUDY_GUIDE = `Create a study guide for my sources with: ## Key concepts (each with a short explanation), ## Important terms & definitions, ## Example questions (with answers folded in), and ## Study checklist. ${REPORT_RULES}`;
 

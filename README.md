@@ -41,7 +41,7 @@ BrewLM turns your own materials — PDFs, web pages, YouTube videos, notes, imag
 - **@mention** sources, Studio outputs or whole notebooks mid-prompt to focus the context, **from any notebook**: the @ menu searches them all (type `Notebook/` or `Folder/` to browse inside one). Mentions are saved by id, so renamed items still resolve, and a long mention sends its most relevant parts.
 - **Side-by-side chats** — open up to three chats at once, each with **its own model** (`/model` or the model menu under the composer). Drag a chat by its title to rearrange, drag the dividers to resize, or pick a preset layout (side by side, stacked, one wide on top…); the layout is saved per notebook.
 - **Look deeper**: in a notebook too big to send whole, the AI can search and read more of its sources before answering (read-only, at most 3 extra rounds per message, each look-up shown above the reply and counted in its cost).
-- **Study items from chat**: ask in plain words ("make me a hard quiz on chapter 3") and the AI sets up flashcards, a quiz, a mind map, a report or a document. A card shows exactly what will be made, and nothing happens until you click **Make it** (one per message; audio overviews and deep research stay in Studio). Both features are on by default for cloud models and can be turned off in Settings → AI Model.
+- **Study items from chat**: ask in plain words ("make me a hard quiz on chapter 3") and the AI sets up flashcards, a quiz, a mind map, a report or a document. A card shows exactly what will be made, and nothing happens until you click **Make it** (one per message; audio overviews and deep research stay in Studio). Both features are on by default and can be turned off in Settings → AI Model. Local models get them too when they can call tools and have the window for it (16K tokens to look deeper, 8K for study items).
 - **/ground** toggles source grounding per notebook — off means free-form answers from the model's own knowledge (no sources sent, no retrieval cost).
 - **/fetch <what you want to learn>** — finds web sources to learn from and lists them as cards: open any in your browser, add the ones you want to Sources (or Add all), ignore the rest.
 - **/search <query>** — one-shot web answer inline with numbered source links (provider web search, billed per query).
@@ -71,7 +71,7 @@ Every output is saved to the Studio panel and can be viewed, revised, downloaded
 - Audio overviews play in an **app-wide player**: minimize it and a **mini player** keeps going while you chat, change notebooks, open Settings or draw — with play/pause, ±15 s, seeking and stop.
 
 ### Models & voices
-- **Providers**: OpenRouter, OpenAI, Anthropic, or **Local** — any OpenAI-compatible server such as **Ollama, LM Studio or llama.cpp**, with a local embedding model and context-window setting for fully offline use.
+- **Providers**: OpenRouter, OpenAI, Anthropic, or **Local** — any OpenAI-compatible server, on this computer or your network: **Ollama, LM Studio, llama.cpp, Strata, vLLM, SGLang, KoboldCpp, TabbyAPI, Jan, MLX** and others. BrewLM reads the server's real context window and fits requests to it. Embeddings, image reading, transcription, voices and pictures can each use their own local server (or the built-in Whisper and Kokoro), so everything but Sync and the web itself runs without a cloud service.
 - **Separate models per job**, each with its own saved list in Settings and slash commands: the main **chat model** (`/model`), an **Image model** (`/imagemodel`), and a **Research model** for Deep Research and `/search` (`/researchmodel`, defaults to your main model).
 - **Voices**: a saved voice library per TTS provider (OpenAI and OpenRouter voice names, or ElevenLabs voice IDs with friendly names). Pick the Host and Co-Host voices in Settings → Audio Voices or with `/voicehost`, `/voicecohost` and `/voice swap`.
 
@@ -138,7 +138,9 @@ npm run tauri dev
 The app opens as a desktop window (Vite dev server on port 1420). `npm install` also copies Excalidraw's fonts into `public/excalidraw/` so Drawings work offline.
 
 ### First launch
-1. **Pick a model** — Settings (⚙) → AI Model → choose a provider and paste a key (or choose **Local** and connect your server), then pick a model. The OpenRouter default is `openai/gpt-4o-mini`.
+A three-minute tour opens on a new library: it helps you turn on the AI, then walks through a sample notebook. Skip it at any step, and replay it from **Settings → About & Updates**. To set things up yourself:
+
+1. **Turn on the AI** — sign in with OpenRouter or paste a key in the tour, or use Settings (⚙) → AI Model (choose **Local** to connect your own server), then pick a model. The OpenRouter default is `openai/gpt-4o-mini`.
 2. **Create a notebook** from the homepage (title, description, folder, optional cover).
 3. **Add sources**: drag files onto the chat, use the Sources panel, `/note <text>`, or `/url <link>`.
 4. **Chat** — and try the slash commands below. `/help` prints the full in-app guide.

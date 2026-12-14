@@ -66,7 +66,7 @@ import {
 import { artifactText, buildMentionCatalog, exportName, resolveMentions, type MentionItem } from "./mentions";
 import { mentionsForTurn, prepareMentions } from "./mentionLinks";
 import { complete, isAbortError, type StreamOptions, type StreamUsage } from "./llm";
-import { agentChat, agentInstructions, chatToolset, sumUsage, type AgentRun, type AgentStep } from "./agent";
+import { agentChat, agentInstructions, chatToolset, sourceShare, sumUsage, type AgentRun, type AgentStep } from "./agent";
 import {
   cloneReply,
   constitutionTurn,
@@ -765,7 +765,7 @@ async function runChatJob(p: {
     // Same prompt layout as desktop chat: a notebook that fits is sent whole and
     // unchanged on every message (served from the prompt cache); a bigger one
     // gets per-question excerpts in a second system message after the cached part.
-    const budget = contextBudget(settings);
+    let budget = contextBudget(settings);
     let retrieved: Awaited<ReturnType<typeof rankChunks>> | undefined;
     /** The conversation's kept excerpts, as on the desktop (chatExcerpts.ts). */
     let groups: Awaited<ReturnType<typeof rankChunks>>[] | undefined;
@@ -778,13 +778,15 @@ async function runChatJob(p: {
           void ensureIndexed(sources, settings).catch(() => {});
         } else {
           await ensureIndexed(sources, settings);
-          const ranked = await rankChunks(sources, p.content, settings, budget.sources);
+          const share = await sourceShare({ settings, apiKey: key, whole, grounded, fixedPrompt: isSummarize }, budget);
+          budget = { ...budget, sources: share };
+          const ranked = await rankChunks(sources, p.content, settings, share);
           const mentionedIds = new Set(mentionedRaw.filter((m) => m.group === "source").map((m) => m.id));
           const filtered = ranked.filter((r) => !mentionedIds.has(r.sourceId));
           if (filtered.length) {
             retrieved = filtered;
             const sig = sources.map((s) => `${s.id}:${sourceText(s).length}`).join("|");
-            groups = chatExcerpts(chatId, sig, filtered, await excerptCap(settings, key)).groups;
+            groups = chatExcerpts(chatId, sig, filtered, settings.provider === "local" ? share : await excerptCap(settings, key)).groups;
           }
         }
       } catch (e) {
@@ -803,6 +805,10 @@ async function runChatJob(p: {
     const summary = await getChatSummary(chatId);
     const turns = selectChatHistory(afterSummary(history, summary.upto), budget.history);
     let acc = "";
+    const discardDraft = () => {
+      acc = "";
+      void setJobProgress("");
+    };
     let thought = "";
     let usage: StreamUsage | null = null;
     let shown = 0;
@@ -825,10 +831,7 @@ async function runChatJob(p: {
             onSteps: (s) => {
               steps = s;
             },
-            onDiscard: () => {
-              acc = "";
-              void setJobProgress("");
-            },
+            onDiscard: discardDraft,
           }
         : null;
     const keepSteps = async (messageId: string) => {
@@ -843,6 +846,7 @@ async function runChatJob(p: {
         thinking: p.thinking ?? settings.thinking,
         maxOutput: settings.maxOutput,
         signal,
+        onDiscard: discardDraft,
         onUsage: (u) => {
           usage = sumUsage(usage, u);
           void recordUsage("chat", settings.provider, settings.model, u);
@@ -966,7 +970,7 @@ async function runReviseJob(
   });
   throwIfAborted(signal);
   if (p.re_audio && revoiced(a, data)) {
-    const v = voiceUsed(settings);
+    const v = voiceUsed(settings, JSON.parse(data).script);
     meterVoice(meter, v.provider, v.model);
   }
   if (p.replace) {
@@ -1138,6 +1142,7 @@ async function runGenerateJob(p: {
       const deck = await writeDeck({
         kind,
         prompt,
+        sources: grounding.map((s) => ({ title: s.title, text: sourceText(s) })),
         system: (i) =>
           segments ? segments(i) : studioSystemPrompt(grounding, settings, { query: base, onPhase: (ph) => void setJobProgress(ph), signal }),
         ask: (system, user) => {
@@ -1232,8 +1237,8 @@ async function runGenerateJob(p: {
         audio = result.audio;
         note = result.note;
         if (audio) {
-          const v = voiceUsed(settings);
-          meterVoice(meter, v.provider, v.model);
+          const v = voiceUsed(settings, turns);
+          meterVoice(meter, v.provider, result.model ?? v.model);
         }
       } catch (e) {
         if (isAbortError(e) || signal.aborted) throw e;

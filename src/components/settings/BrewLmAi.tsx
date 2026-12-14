@@ -1,4 +1,3 @@
-import { ChevronDown, ChevronRight } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   AI_TIERS,
@@ -340,76 +339,31 @@ function costWarning(ratio: number | undefined): string {
 
 /**
  * BrewLM AI's model choice: Fast, Smart or Best, each with how fast it uses
- * the allowance; More models below for the curious. Model names stay out of
- * the way.
+ * the allowance. Model names stay out of the way.
  */
 export function BrewLmTierRow({ settings, patch }: { settings: Settings; patch: (p: Partial<Settings>) => void }) {
   const config = useConfig();
-  const more = config.more ?? [];
-  const ratios = useCostVsFast([...AI_TIERS.map((t) => config.tiers[t].model), ...more.map((m) => m.model)]);
+  const ratios = useCostVsFast(AI_TIERS.map((t) => config.tiers[t].model));
   const current = tierOf(settings.model);
-  const pickedMore = more.find((m) => m.model === settings.model);
-  const [open, setOpen] = useState(!!pickedMore);
   const desc = current
-    ? TIER_DESCRIPTIONS[current] + costWarning(ratios[settings.model])
-    : pickedMore
-      ? `${pickedMore.label}, from More models.${costWarning(ratios[settings.model])}`
-      : TIER_DESCRIPTIONS[config.defaultTier];
+    ? TIER_DESCRIPTIONS[current] + costWarning(ratios[config.tiers[current].model])
+    : TIER_DESCRIPTIONS[config.defaultTier];
   return (
-    <>
-      <Row setting="brewlm-ai-model" label="Model" desc={desc} alignTop>
-        <div className="grid w-72 grid-cols-3 gap-1 rounded-lg border border-edge bg-canvas p-1">
-          {AI_TIERS.map((t) => (
-            <button
-              key={t}
-              onClick={() => patch({ model: config.tiers[t].model })}
-              className={`rounded-md px-2 py-1.5 text-[12.5px] font-medium transition-colors ${
-                current === t ? "bg-panel text-ink shadow-sm" : "text-ink-3 hover:text-ink-2"
-              }`}
-            >
-              {config.tiers[t].label}
-            </button>
-          ))}
-        </div>
-      </Row>
-      {more.length > 0 && (
-        <div className="py-3">
+    <Row setting="brewlm-ai-model" label="Model" desc={desc} alignTop>
+      <div className="grid w-72 grid-cols-3 gap-1 rounded-lg border border-edge bg-canvas p-1">
+        {AI_TIERS.map((t) => (
           <button
-            onClick={() => setOpen((v) => !v)}
-            className="flex items-center gap-1 text-[12.5px] font-medium text-ink-2 hover:text-ink"
+            key={t}
+            onClick={() => patch({ model: config.tiers[t].model })}
+            className={`rounded-md px-2 py-1.5 text-[12.5px] font-medium transition-colors ${
+              current === t ? "bg-panel text-ink shadow-sm" : "text-ink-3 hover:text-ink-2"
+            }`}
           >
-            {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            More models
+            {config.tiers[t].label}
           </button>
-          {open && (
-            <>
-              <p className="mt-1.5 mb-2 text-[12px] leading-relaxed text-ink-3">
-                Other capable models, if you'd like a different voice or strength. Each shows how much of your
-                allowance a chat uses next to Fast.
-              </p>
-              <div className="flex flex-col">
-                {more.map((m) => {
-                  const r = ratios[m.model];
-                  const active = settings.model === m.model;
-                  return (
-                    <button
-                      key={m.model}
-                      onClick={() => patch({ model: m.model })}
-                      className={`flex items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
-                        active ? "bg-hover font-medium text-ink" : "text-ink-2 hover:bg-hover"
-                      }`}
-                    >
-                      <span>{m.label}</span>
-                      <span className={`text-[11.5px] ${r && r >= 10 ? "text-warn" : "text-ink-3"}`}>{r ? costLabel(r) : ""}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </>
-          )}
-        </div>
-      )}
-    </>
+        ))}
+      </div>
+    </Row>
   );
 }
 

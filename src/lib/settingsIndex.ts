@@ -94,13 +94,14 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   { id: "routing-pins", section: "ai", label: "Pin providers for a model", help: "Pinned providers are tried first, in order, for that model.", keywords: "openrouter pin", within: "ai-routing", fallback: "ai-provider" },
 
   // Local Models
-  { id: "local-find", section: "local", label: "Find servers", help: "Looks for Ollama, LM Studio, llama.cpp, Jan and vLLM on their usual ports.", keywords: "detect scan ollama lm studio", desktop: true },
-  { id: "local-server", section: "local", label: "Local server", help: "Any app that serves an OpenAI-compatible API on your computer or network.", keywords: "ollama lm studio llama.cpp offline", desktop: true },
+  { id: "local-find", section: "local", label: "Find servers", help: "Looks for Ollama, LM Studio, llama.cpp, Strata, vLLM and others on their usual ports.", keywords: "detect scan ollama lm studio strata vllm sglang koboldcpp jan", desktop: true },
+  { id: "local-server", section: "local", label: "Local server", help: "Any app that serves an OpenAI-compatible API on your computer or network.", keywords: "ollama lm studio llama.cpp strata vllm sglang mlx hugging face offline", desktop: true },
   { id: "local-address", section: "local", label: "Server address", help: "Where your local AI server listens.", keywords: "url port localhost", desktop: true },
   { id: "local-api-key", section: "local", label: "Local server API key", help: "Optional. Only needed if your server asks for one.", keywords: "api key token", desktop: true },
   { id: "local-connection", section: "local", label: "Connection", help: "Test the connection and load your server's models.", keywords: "connect test", desktop: true },
   { id: "vision-runs-on", section: "local", label: "Image reading", help: "Where image sources are described and their text copied out.", keywords: "vision ocr pictures photos", desktop: true },
   { id: "vision-model", section: "local", label: "Vision model", help: "A model on your server that can see images.", keywords: "vision llava qwen gemma ocr", fallback: "vision-runs-on", desktop: true },
+  { id: "vision-server", section: "local", label: "Vision server", help: "A separate server for the model that reads images.", keywords: "vision ocr image vllm llama.cpp", fallback: "vision-runs-on", desktop: true },
   { id: "transcribe-runs-on", section: "local", label: "Transcription", help: "Where audio and video sources are turned into text.", keywords: "whisper speech to text mic microphone recording", desktop: true },
   { id: "stt-engine", section: "local", label: "Transcription engine", help: "Built in Whisper, or a transcription server.", keywords: "whisper speech to text", fallback: "transcribe-runs-on", desktop: true },
   { id: "stt-builtin-model", section: "local", label: "Speech model", help: "The Whisper model BrewLM downloads and runs itself.", keywords: "whisper download speech to text", fallback: "transcribe-runs-on", desktop: true },
@@ -152,6 +153,7 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   // Sync
   { id: "sync-signin", section: "sync", label: "Sign in to Sync", help: "Free for 14 days. We'll email you a sign-in link.", keywords: "account login log in email" },
   { id: "sync-account", section: "sync", label: "Account and plan", help: "Your BrewLM account, plan and trial.", keywords: "subscription billing upgrade plus pro max plans" },
+  { id: "sync-cancel", section: "sync", label: "Cancel plan", help: "Stop your plan renewing.", keywords: "cancel subscription unsubscribe refund money back stop billing end plan" },
   { id: "sync-storage", section: "sync", label: "Sync storage", help: "How much of your sync storage is used.", keywords: "space quota full" },
   { id: "sync-setup", section: "sync", label: "Turn on sync", help: "Create a sync password; your library is encrypted with it.", keywords: "encryption password start" },
   { id: "sync-unlock", section: "sync", label: "Unlock sync", help: "Enter your sync password, recovery key or a code from another device.", keywords: "password recovery key forgot" },
@@ -170,6 +172,7 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   { id: "version", section: "about", label: "Version", help: "Which version of BrewLM you're running.", keywords: "about release build" },
   { id: "check-updates", section: "about", label: "Check for updates on launch", help: "Look for a new version each time BrewLM opens.", keywords: "update upgrade automatic", desktop: true },
   { id: "update-status", section: "about", label: "Update status", help: "Check for a new version now and install it.", keywords: "update upgrade download install", desktop: true },
+  { id: "tour", section: "about", label: "Take the tour", help: "A three-minute look around, with a sample notebook.", keywords: "help guide tutorial onboarding welcome introduction getting started learn how" },
   { id: "links", section: "about", label: "Links", help: "GitHub repository, releases, license and third-party notices.", keywords: "github source code license agpl open source credits download" },
 ];
 

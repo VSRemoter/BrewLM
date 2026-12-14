@@ -17,18 +17,25 @@ export const OPENROUTER_API = "https://openrouter.ai/api/v1";
 
 export type AiTier = "fast" | "smart" | "best";
 
+/** A voice model and the two hosts' voices on it. */
+export interface BrewlmVoices {
+  model: string;
+  voices: { host: string; cohost: string };
+}
+
 export interface AiConfig {
   version: number;
   tiers: Record<AiTier, { label: string; model: string }>;
   defaultTier: AiTier;
   /** The AI plans are on sale to everyone (signed-in accounts hear it from /v1/me instead). */
   forSale?: boolean;
-  /** Other chat models subscribers may pick (Settings → AI Model → More models). */
-  more?: { label: string; model: string }[];
+  /** Chat models no longer offered, and the tier that answers for each (a saved choice moves there). */
+  retired?: Record<string, AiTier>;
   roles: {
     background: string;
     research: { planner: string; reader: string };
-    tts: { model: string; voices: { host: string; cohost: string } };
+    /** `english`: cheaper voices that speak only English (tts.ts isEnglish); older configs have none. */
+    tts: BrewlmVoices & { english?: BrewlmVoices };
     /** Speech to text (OpenRouter's /audio/transcriptions); configs from before 5.12 have none. */
     stt?: { model: string; providers?: string[] };
     /** Reads pictures; configs from before 5.12 have none, and `transcribe` does it. */
@@ -45,24 +52,31 @@ const BUILT_IN: AiConfig = {
   version: 1,
   tiers: {
     fast: { label: "Fast", model: "z-ai/glm-5.3-flash" },
-    smart: { label: "Smart", model: "deepseek/deepseek-v4.1-flash-1017" },
-    best: { label: "Best", model: "openai/gpt-6.1-sol" },
+    smart: { label: "Smart", model: "deepseek/deepseek-v4.1-flash-1214" },
+    best: { label: "Best", model: "meta/muse-ember" },
   },
-  defaultTier: "fast",
-  more: [
-    { label: "GPT-6 Luna", model: "openai/gpt-6-luna" },
-    { label: "Qwen3.8 Flash", model: "qwen/qwen3.8-flash" },
-    { label: "Mistral Large 4", model: "mistralai/mistral-large-4-0" },
-    { label: "Gemini 3.8 Flash", model: "google/gemini-3.8-flash" },
-    { label: "GPT-6.1 Terra", model: "openai/gpt-6.1-terra" },
-    { label: "Grok 4.7", model: "x-ai/grok-4.7" },
-    { label: "Gemini 4 Argon", model: "google/gemini-4-argon" },
-    { label: "Kimi K3.1 Pro", model: "moonshotai/kimi-k3.1-pro" },
-  ],
+  defaultTier: "smart",
+  retired: {
+    "google/gemini-4-hydrogen": "best",
+    "openai/gpt-6.1-sol": "best",
+    "openai/gpt-6.1-terra": "best",
+    "x-ai/grok-4.7": "best",
+    "google/gemini-4-argon": "best",
+    "moonshotai/kimi-k3.1-pro": "best",
+    "deepseek/deepseek-v4.1-flash-1017": "smart",
+    "openai/gpt-6-luna": "smart",
+    "qwen/qwen3.8-flash": "smart",
+    "mistralai/mistral-large-4-0": "smart",
+    "google/gemini-3.8-flash": "smart",
+  },
   roles: {
     background: "z-ai/glm-5.3-flash",
-    research: { planner: "deepseek/deepseek-v4.1-flash-1017", reader: "z-ai/glm-5.3-flash" },
-    tts: { model: "heygen/heygen-voice-1-turbo", voices: { host: "nadine", cohost: "gareth" } },
+    research: { planner: "deepseek/deepseek-v4.1-flash-1214", reader: "z-ai/glm-5.3-flash" },
+    tts: {
+      model: "heygen/heygen-voice-1-turbo",
+      voices: { host: "nadine", cohost: "gareth" },
+      english: { model: "qwen/qwen-audio-3.1-tts-flash", voices: { host: "Ava_v3.1", cohost: "Brian_v3.1" } },
+    },
     stt: { model: "openai/whisper-large-v3-turbo", providers: ["deepinfra"] },
     vision: "google/gemini-3.5-flash-lite",
     transcribe: "google/gemini-3.5-flash-lite",
@@ -73,9 +87,9 @@ const BUILT_IN: AiConfig = {
 
 export const AI_TIERS: AiTier[] = ["fast", "smart", "best"];
 export const TIER_DESCRIPTIONS: Record<AiTier, string> = {
-  fast: "Quick and light on your allowance. Right for most questions.",
-  smart: "Stronger reasoning and writing, for harder questions and long reports.",
-  best: "The most capable model, for the hardest work. Uses your allowance fastest.",
+  fast: "The quickest, and lightest on your allowance. Good for simple questions.",
+  smart: "The default: strong reasoning and writing for everyday questions and reports.",
+  best: "The most capable model, for the hardest work.",
 };
 
 const CONFIG_TTL_MS = 60 * 60 * 1000;
@@ -122,20 +136,27 @@ export function aiConfigNow(): AiConfig {
   return config;
 }
 
-/** The tier a chat model id belongs to, if it's one of BrewLM AI's. */
+/** The tier a chat model id belongs to (or moved to, once retired), if it's one of BrewLM AI's. */
 export function tierOf(model: string): AiTier | null {
-  return AI_TIERS.find((t) => config.tiers[t].model === model) ?? null;
+  const retired = config.retired ?? BUILT_IN.retired;
+  return AI_TIERS.find((t) => config.tiers[t].model === model) ?? AI_TIERS.find((t) => t === retired?.[model]) ?? null;
 }
 
-/** "Fast", "Smart"…, or a More models name like "Grok 4.7"; the id itself otherwise. */
+/** The model to run for a saved choice: a retired model becomes its tier's current one. */
+export function currentBrewlmModel(model: string): string {
+  const t = tierOf(model);
+  return t ? config.tiers[t].model : model;
+}
+
+/** "Fast", "Smart" or "Best"; the id itself for anything else. */
 export function brewlmModelLabel(model: string): string {
   const t = tierOf(model);
-  return t ? config.tiers[t].label : (config.more?.find((m) => m.model === model)?.label ?? model);
+  return t ? config.tiers[t].label : model;
 }
 
-/** Every chat model BrewLM AI runs: the tiers, then More models. */
+/** Every chat model BrewLM AI offers: one per tier. */
 export function brewlmChatModels(c = config): string[] {
-  return [...AI_TIERS.map((t) => c.tiers[t].model), ...(c.more ?? []).map((m) => m.model)];
+  return AI_TIERS.map((t) => c.tiers[t].model);
 }
 
 /**
@@ -195,7 +216,7 @@ export function openRouterApi(provider: Provider | TtsProvider, key: string): { 
     if (!server) throw new Error(SIGN_IN_FOR_AI);
     return { base: `${server.url}/v1/ai/openrouter`, key: server.session, headers: {} };
   }
-  return { base: OPENROUTER_API, key, headers: { "HTTP-Referer": "https://brewlm.app", "X-Title": "BrewLM" } };
+  return { base: OPENROUTER_API, key, headers: { "HTTP-Referer": "https://brewlm.com", "X-Title": "BrewLM" } };
 }
 
 /* ---------------------------------- usage --------------------------------- */

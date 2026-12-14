@@ -1,5 +1,5 @@
 import { platform } from "../platform";
-import { budgetForContext, effectiveContext, ensureServerContext, loadLocalServer, localHeaders } from "./local";
+import { effectiveContext, ensureServerContext, loadLocalServer, localHeaders, replyCap } from "./local";
 import { modelLimits, STANDARD_EFFORTS, type ModelLimits } from "./modelLimits";
 import { noteServedBy, openRouterPrefs, routingError } from "./routing";
 import { openRouterApi, speaksOpenRouter } from "./brewlmAi";
@@ -86,6 +86,12 @@ export interface StreamOptions {
    * start over, after a retry). Reasoning is never part of the yielded text.
    */
   onReasoning?: (reasoning: string) => void;
+  /**
+   * Called when what was yielded so far turned out to be reasoning, not the
+   * answer: drop it from what's shown. Only local servers that don't separate
+   * a model's reasoning do this, on the first reply from such a model.
+   */
+  onDiscard?: () => void;
   /**
    * Groups requests that share a prompt prefix (the notebook id), so providers
    * that route between servers send them to the same one and its cache:
@@ -322,10 +328,11 @@ const FALLBACK_ANTHROPIC_OUTPUT = 8192;
 /** Below this, a reply is too short to be worth retrying for. */
 const MIN_USEFUL_OUTPUT = 1024;
 
-/** Rough prompt size in tokens (~3.5 characters each). */
-function promptTokens(messages: LlmMessage[]): number {
+/** Rough prompt size in tokens (~3.5 characters each), the tools' definitions included. */
+function promptTokens(messages: LlmMessage[], tools?: ToolSpec[]): number {
   const chars = (m: LlmMessage) => m.content.length + (m.toolCalls ?? []).reduce((n, c) => n + c.name.length + c.arguments.length, 0);
-  return Math.ceil(messages.reduce((n, m) => n + chars(m), 0) / 3.5);
+  const specs = tools?.length ? JSON.stringify(tools).length : 0;
+  return Math.ceil((messages.reduce((n, m) => n + chars(m), 0) + specs) / 3.5);
 }
 
 /**
@@ -334,7 +341,7 @@ function promptTokens(messages: LlmMessage[]): number {
  * beside the prompt in its context window. undefined = send no cap at all.
  */
 function outputCap(want: number | undefined, opts: StreamOptions, ceiling?: number, context?: number): number | undefined {
-  const room = context ? context - promptTokens(opts.messages) - 256 : undefined;
+  const room = context ? context - promptTokens(opts.messages, opts.tools) - 256 : undefined;
   const caps = [want, opts.maxTokens, ceiling, room].filter((n): n is number => typeof n === "number");
   return caps.length ? Math.max(256, Math.floor(Math.min(...caps))) : undefined;
 }
@@ -377,7 +384,53 @@ function allowedOutput(message: string): number | undefined {
   if (m) return Number(m[1]);
   const ctx = /maximum context length is (\d+) tokens.*?\((\d+) in the messages/is.exec(message);
   if (ctx) return Number(ctx[1]) - Number(ctx[2]);
+  // vLLM's newer wording: "…is 8192 tokens and your request has 6000 input tokens".
+  const vllm = /maximum context length is (\d+) tokens.*?has (\d+) input tokens/is.exec(message);
+  if (vllm) return Number(vllm[1]) - Number(vllm[2]) - 16;
   return undefined;
+}
+
+/* ------------------------ local chat templates' quirks ------------------------ */
+/*
+ * A local server runs the model's own chat template, and many on Hugging Face
+ * only take part of what the API allows: no system message (Gemma 2, early
+ * Mistral), or strictly alternating user and assistant turns. The server then
+ * refuses the request. BrewLM sends those models the same text in the shape
+ * they take: the system prompt at the top of the first user message, and
+ * neighbouring turns by one speaker joined.
+ */
+
+/** Local models (server|model) that need the plain shape, learned from a refusal this session. */
+const plainShape = new Set<string>();
+/** Local models whose server leaves the reasoning in the answer with no opening tag, learned from a stray closing one. */
+const bareReasoning = new Set<string>();
+
+/** A server refusing the conversation's shape, in the words templates and servers use for it. */
+export function templateRefused(message: string): boolean {
+  if (/\btools?\b|tool[_ ]?choice/i.test(message)) return false;
+  return /system (?:role|message|prompt)s?\b.{0,40}(?:not supported|unsupported|must be|not allowed|isn't supported|only)|(?:conversation )?roles? must alternate|only (?:the )?user(?:,| and) .{0,40}(?:roles?|supported)|after the optional system message|error rendering (?:the )?prompt|jinja|chat[_ ]template|applying prompt template/i.test(
+    message
+  );
+}
+
+type WireMessage = { role: string; content: unknown; tool_calls?: unknown; tool_call_id?: unknown };
+
+/** The same conversation with no system messages and no two turns in a row by one speaker (tool calls and results are left as they are). */
+export function plainShaped(messages: WireMessage[]): WireMessage[] {
+  const text = (m: WireMessage) => (typeof m.content === "string" ? m.content : "");
+  const system = messages.filter((m) => m.role === "system").map(text).filter(Boolean).join("\n\n");
+  const out: WireMessage[] = [];
+  for (const m of messages) {
+    if (m.role === "system") continue;
+    const prev = out[out.length - 1];
+    const plain = (x: WireMessage) => x.role !== "tool" && !x.tool_calls && typeof x.content === "string";
+    if (prev && prev.role === m.role && plain(prev) && plain(m)) prev.content = `${text(prev)}\n\n${text(m)}`;
+    else out.push({ ...m });
+  }
+  // A chat opening with the assistant (older turns were dropped to fit) still has to start with the user.
+  if (out[0]?.role !== "user") out.unshift({ role: "user", content: system || "Let's continue." });
+  else if (system) out[0].content = `${system}\n\n---\n\n${text(out[0])}`;
+  return out;
 }
 
 function ranOutThinking(model: string, room: number | undefined): Error {
@@ -397,12 +450,30 @@ function partialTagLength(text: string, tag: string): number {
   return 0;
 }
 
+/** How models mark reasoning written into the answer, and what ends it. */
+const THINK_MARKS: { open: string; close: string }[] = [
+  { open: "<think>", close: "</think>" },
+  { open: "<thinking>", close: "</thinking>" },
+  { open: "<thought>", close: "</thought>" },
+  { open: "<reasoning>", close: "</reasoning>" },
+  { open: "<seed:think>", close: "</seed:think>" },
+  { open: "[think]", close: "[/think]" }, // Magistral
+  { open: "<|begin_of_thought|>", close: "<|end_of_thought|>" },
+  { open: "<|channel>thought", close: "<channel|>" }, // Gemma 4
+];
+/** Ends reasoning whose opening tag was in the prompt, so never reached the answer (DeepSeek R1, QwQ…). */
+const STRAY_CLOSE = "</think>";
+
 /**
  * Splits a streamed answer into reasoning and the answer proper, for models
  * that write their reasoning inline as <think>…</think> (Qwen3, DeepSeek-R1
  * and others, when the server doesn't separate it). Only a tag at the very
  * start counts, so a reply that talks about the tag isn't swallowed. A tag cut
  * at a chunk edge is held back until the next chunk shows what it is.
+ *
+ * With `bare` (a model known to leave out the opening tag) everything up to
+ * the closing tag is reasoning; with none, flush() hands it all back as the
+ * answer.
  */
 export class ThinkSplitter {
   private state: "start" | "inside" | "text" = "start";
@@ -410,6 +481,10 @@ export class ThinkSplitter {
   private close = "";
   /** Just left a think block: drop the blank lines before the answer. */
   private trimLead = false;
+  /** Reasoning shown while waiting for a bare block's end, in case it never comes. */
+  private unclosed = "";
+
+  constructor(private bare = false) {}
 
   push(chunk: string): { text: string; reasoning: string } {
     this.pending += chunk;
@@ -418,15 +493,17 @@ export class ThinkSplitter {
       if (this.state === "start") {
         const lead = this.pending.trimStart().toLowerCase();
         if (!lead) return { text: "", reasoning };
-        const open = /^<(think|thinking)>/.exec(lead);
-        if (open) {
+        const mark = THINK_MARKS.find((m) => lead.startsWith(m.open));
+        if (mark) {
           this.state = "inside";
-          this.close = `</${open[1]}>`;
-          this.pending = this.pending.trimStart().slice(open[0].length);
+          this.bare = false;
+          this.close = mark.close;
+          this.pending = this.pending.trimStart().slice(mark.open.length);
           continue;
         }
-        if ("<thinking>".startsWith(lead)) return { text: "", reasoning };
-        this.state = "text";
+        if (THINK_MARKS.some((m) => m.open.startsWith(lead))) return { text: "", reasoning };
+        this.state = this.bare ? "inside" : "text";
+        if (this.bare) this.close = STRAY_CLOSE;
         continue;
       }
       if (this.state === "inside") {
@@ -435,11 +512,14 @@ export class ThinkSplitter {
           reasoning += this.pending.slice(0, end);
           this.pending = this.pending.slice(end + this.close.length);
           this.state = "text";
+          this.bare = false;
           this.trimLead = true;
           continue;
         }
         const keep = partialTagLength(this.pending, this.close);
-        reasoning += this.pending.slice(0, this.pending.length - keep);
+        const more = this.pending.slice(0, this.pending.length - keep);
+        reasoning += more;
+        if (this.bare) this.unclosed += more;
         this.pending = this.pending.slice(this.pending.length - keep);
         return { text: "", reasoning };
       }
@@ -454,11 +534,24 @@ export class ThinkSplitter {
     }
   }
 
-  /** Whatever was held back, once the stream has ended. */
-  flush(): { text: string; reasoning: string } {
+  /** The server sends the reasoning apart after all: what's in the answer is the answer. */
+  notBare(): void {
+    if (this.state === "start") this.bare = false;
+  }
+
+  /** After flush(): what it returned had been shown as reasoning, and was the answer. */
+  wasAnswer = false;
+
+  /** Whatever was held back, once the stream has ended (`cut`: at the output limit, so a bare block was still reasoning). */
+  flush(cut = false): { text: string; reasoning: string } {
     const rest = this.pending;
     this.pending = "";
-    return this.state === "inside" ? { text: "", reasoning: rest } : { text: this.trimLead ? rest.trimStart() : rest, reasoning: "" };
+    if (this.state === "inside") {
+      if (!this.bare || cut) return { text: "", reasoning: rest };
+      this.wasAnswer = true;
+      return { text: this.unclosed + rest, reasoning: "" };
+    }
+    return { text: this.trimLead ? rest.trimStart() : rest, reasoning: "" };
   }
 }
 
@@ -565,7 +658,11 @@ function claudeThinking(model: string, limits: ModelLimits | null, effort: strin
 /** Non-streaming helper — returns the full completion text. */
 export async function complete(opts: StreamOptions): Promise<string> {
   let out = "";
-  for await (const delta of streamChat(opts)) out += delta;
+  const onDiscard = () => {
+    out = "";
+    opts.onDiscard?.();
+  };
+  for await (const delta of streamChat({ ...opts, onDiscard })) out += delta;
   return out;
 }
 
@@ -625,7 +722,7 @@ async function openAICompatibleRequest(opts: StreamOptions) {
     localCtx = effectiveContext(s);
   }
   const maxTokens = local
-    ? outputCap(opts.maxOutput ?? budgetForContext(localCtx).maxOutput, opts, undefined, localCtx)
+    ? outputCap(opts.maxOutput ?? replyCap(localCtx), opts, undefined, localCtx)
     : outputCap(opts.maxOutput ?? (opts.provider === "openai" ? undefined : AUTO_OUTPUT_TOKENS), opts, limits?.maxOutput, limits?.context);
   // o1/o3/gpt-5-class models reject `max_tokens` outright — the request fails.
   const capField = isReasoningModel(opts.model) ? "max_completion_tokens" : "max_tokens";
@@ -669,7 +766,10 @@ async function openAICompatibleRequest(opts: StreamOptions) {
     }));
     body.tool_choice = opts.toolChoice ?? "auto";
   }
-  return { local, base, headers, body, capField, limits, effort, setEffort, localThinking };
+  /** This model on this server, for what's learned about it. */
+  const localId = local ? `${local.baseUrl}|${opts.model}` : "";
+  if (localId && plainShape.has(localId)) body.messages = plainShaped(messages as WireMessage[]);
+  return { local, localId, base, headers, body, capField, limits, effort, setEffort, localThinking };
 }
 
 /**
@@ -736,7 +836,7 @@ export function canPrewarm(provider: Provider, model: string): boolean {
 }
 
 async function* streamOpenAICompatible(opts: StreamOptions): AsyncGenerator<string> {
-  const { local, base, headers, body, capField, limits, effort, setEffort, localThinking } = await openAICompatibleRequest(opts);
+  const { local, localId, base, headers, body, capField, limits, effort, setEffort, localThinking } = await openAICompatibleRequest(opts);
 
   // A reasoning model can spend the whole output allowance thinking and stop
   // ("length") before writing a word. Nothing has been shown yet then, so try
@@ -745,6 +845,31 @@ async function* streamOpenAICompatible(opts: StreamOptions): AsyncGenerator<stri
   let shrinks = 0;
   /** A local server refused the thinking fields: asked again without them. */
   let droppedThinking = false;
+  /** Change the request to one the server may take after it refused this one; false when there's nothing left to try. */
+  const adjusted = (message: string, badRequest: boolean): boolean => {
+    // The model's chat template doesn't take this conversation's shape: the same text in the plain one.
+    if (local && !plainShape.has(localId) && templateRefused(message)) {
+      plainShape.add(localId);
+      body.messages = plainShaped(body.messages as WireMessage[]);
+      return true;
+    }
+    // A strict local server that doesn't know the thinking fields: the answer matters more than the setting.
+    if (local && localThinking && !droppedThinking && badRequest) {
+      for (const k of Object.keys(localThinking)) delete body[k];
+      droppedThinking = true;
+      return true;
+    }
+    // Asked for more output than the model, the context window or the credit allows: retry under that.
+    const allowed = allowedOutput(message);
+    const current = body[capField] as number | undefined;
+    const least = local ? 256 : MIN_USEFUL_OUTPUT;
+    if (shrinks < 2 && allowed !== undefined && allowed >= least && (current === undefined || allowed < current)) {
+      body[capField] = allowed;
+      shrinks++;
+      return true;
+    }
+    return false;
+  };
   for (;;) {
     const res = await (local ? platform.fetch : fetch)(base, {
       method: "POST",
@@ -757,20 +882,7 @@ async function* streamOpenAICompatible(opts: StreamOptions): AsyncGenerator<stri
     });
     if (!res.ok) {
       const message = await apiError(res);
-      // A strict local server that doesn't know the thinking fields: the answer matters more than the setting.
-      if (local && localThinking && !droppedThinking && (res.status === 400 || res.status === 422)) {
-        for (const k of Object.keys(localThinking)) delete body[k];
-        droppedThinking = true;
-        continue;
-      }
-      // Asked for more output than the model, the context window or the credit allows: retry under that.
-      const allowed = allowedOutput(message);
-      const current = body[capField] as number | undefined;
-      if (shrinks < 2 && allowed !== undefined && allowed >= MIN_USEFUL_OUTPUT && (current === undefined || allowed < current)) {
-        body[capField] = allowed;
-        shrinks++;
-        continue;
-      }
+      if (adjusted(message, res.status === 400 || res.status === 422)) continue;
       throw new Error((opts.provider === "openrouter" && (await routingError(message, opts.model))) || message);
     }
     if (!res.body) throw new Error("Empty response body");
@@ -794,7 +906,13 @@ async function* streamOpenAICompatible(opts: StreamOptions): AsyncGenerator<stri
       reasoning += r;
       opts.onReasoning?.(reasoning);
     };
-    const split = new ThinkSplitter();
+    const split = new ThinkSplitter(!!local && bareReasoning.has(localId) && body.reasoning_effort !== "none");
+    /** An error sent inside the stream, after the server had already answered 200. */
+    let streamError = "";
+    /** The answer so far, kept while it may turn out to be reasoning (a local server with no reasoning of its own). */
+    let soFar = "";
+    /** The next text opens the answer: drop the blank lines before it. */
+    let trimNext = false;
     const calls = new ToolCallCollector();
     const details = new ReasoningDetails();
 
@@ -802,10 +920,13 @@ async function* streamOpenAICompatible(opts: StreamOptions): AsyncGenerator<stri
       if (payload === "[DONE]") break;
       try {
         const json = JSON.parse(payload);
+        if (json.error) streamError = errorText(json.error);
         if (speaksOpenRouter(opts.provider) && typeof json.provider === "string") servedBy = json.provider;
         const choice = json.choices?.[0];
         if (typeof choice?.finish_reason === "string") finishReason = choice.finish_reason;
-        addReasoning(reasoningOf(choice?.delta ?? choice?.message));
+        const separate = reasoningOf(choice?.delta ?? choice?.message);
+        if (separate) split.notBare();
+        addReasoning(separate);
         if (opts.tools?.length) {
           const part = choice?.delta ?? choice?.message;
           calls.add(part?.tool_calls);
@@ -823,10 +944,31 @@ async function* streamOpenAICompatible(opts: StreamOptions): AsyncGenerator<stri
         for (const t of texts) {
           const out = split.push(t);
           addReasoning(out.reasoning);
-          if (out.text) {
-            wroteText = true;
-            yield out.text;
+          if (!out.text) continue;
+          // A closing tag with no opening one: what came before it was the model
+          // thinking (its template puts <think> in the prompt). Said once; from
+          // then on this model's replies are read that way from the start.
+          if (local && !reasoning) {
+            // Only the newest text can complete the tag.
+            const from = Math.max(0, soFar.length - STRAY_CLOSE.length);
+            soFar += out.text;
+            const at = soFar.slice(from).toLowerCase().indexOf(STRAY_CLOSE);
+            if (at >= 0 && !soFar.toLowerCase().includes("<think>")) {
+              bareReasoning.add(localId);
+              addReasoning(soFar.slice(0, from + at).trim() || " ");
+              opts.onDiscard?.();
+              wroteText = false;
+              trimNext = true;
+              out.text = soFar.slice(from + at + STRAY_CLOSE.length);
+            }
           }
+          if (trimNext) {
+            out.text = out.text.trimStart();
+            if (!out.text) continue;
+            trimNext = false;
+          }
+          wroteText = true;
+          yield out.text;
         }
         const imgs = choice?.delta?.images ?? choice?.message?.images;
         if (Array.isArray(imgs)) for (const img of imgs) pushImage(imagePartUrl(img));
@@ -846,9 +988,14 @@ async function* streamOpenAICompatible(opts: StreamOptions): AsyncGenerator<stri
         // partial JSON chunk — ignore
       }
     }
-    const tail = split.flush();
+    const tail = split.flush(finishReason === "length");
     addReasoning(tail.reasoning);
     if (tail.text) {
+      // Expected reasoning first, but it never ended: that was the answer all along.
+      if (split.wasAnswer) {
+        reasoning = "";
+        opts.onReasoning?.("");
+      }
       wroteText = true;
       yield tail.text;
     }
@@ -856,6 +1003,10 @@ async function* streamOpenAICompatible(opts: StreamOptions): AsyncGenerator<stri
     if (usage.input !== undefined || usage.output !== undefined) opts.onUsage?.({ ...usage, servedBy });
     for (const url of images) yield `\n\n![generated image](${url})\n\n`;
     const asked = calls.done();
+    if (streamError) {
+      if (!wroteText && !asked.length && adjusted(streamError, true)) continue;
+      throw new Error(local ? `Your local server reported a problem: ${streamError}` : streamError);
+    }
     if (opts.tools?.length && asked.length > 0) opts.onToolCalls?.(asked, details.done());
 
     if (finishReason === "length" && wroteText) opts.onCutOff?.();
@@ -1097,11 +1248,18 @@ export async function* sseLines(body: ReadableStream<Uint8Array>): AsyncGenerato
   }
 }
 
+/** An error object's words: {message}, a plain string, or whatever it is as JSON. */
+function errorText(error: unknown): string {
+  if (typeof error === "string") return error;
+  const message = (error as { message?: unknown } | null)?.message;
+  return typeof message === "string" && message ? message : JSON.stringify(error);
+}
+
 async function apiError(res: Response): Promise<string> {
   let detail = "";
   try {
     const json = await res.json();
-    detail = json.error?.message ?? (typeof json.error === "string" ? json.error : JSON.stringify(json));
+    detail = json.error ? errorText(json.error) : typeof json.message === "string" ? json.message : JSON.stringify(json);
   } catch {
     detail = await res.text().catch(() => "");
   }
@@ -1114,7 +1272,13 @@ async function apiError(res: Response): Promise<string> {
  * the prompt template (some DeepSeek-R1 builds).
  */
 export function stripThinking(text: string): string {
-  return text.replace(/^\s*(?:<(think|thinking)>[\s\S]*?<\/\1>|[\s\S]*?<\/think(?:ing)?>)\s*/i, "");
+  const lead = text.trimStart();
+  const mark = THINK_MARKS.find((m) => lead.toLowerCase().startsWith(m.open));
+  if (mark) {
+    const end = lead.toLowerCase().indexOf(mark.close);
+    if (end >= 0) return lead.slice(end + mark.close.length).trimStart();
+  }
+  return text.replace(/^\s*[\s\S]*?<\/think(?:ing)?>\s*/i, "");
 }
 
 /** Extract the first complete JSON value from a model response. */

@@ -233,6 +233,9 @@ export function shuffleQuizOptions<T extends QuizItem>(items: T[], rand: Rand = 
     if (opts.some((o) => typeof o !== "string" || POSITIONAL.test(o))) return q;
     // Lettered options ("A. Paris") would come out of order.
     if (opts.every((o) => /^\s*\(?[A-Ha-h][.):]\s/.test(o as string))) return q;
+    // "The answer is B, as…" would point at the wrong option.
+    const why = (q as { explanation?: unknown }).explanation;
+    if (typeof why === "string" && /\b(?:answer is|answer|option|choice)\s*:?\s*\(?[A-H](?:[).,:;]|\s*$|\s+(?:is|because|as|since)\b)/.test(why)) return q;
     const order = opts.map((_, i) => i);
     for (let i = order.length - 1; i > 0; i--) {
       const j = Math.floor(rand() * (i + 1));

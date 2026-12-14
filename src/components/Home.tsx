@@ -33,6 +33,7 @@ import { BrewIcon } from "./BrewIcon";
 import { GhostButton, IconButton, Modal, PrimaryButton } from "./ui";
 import UpdateAction from "./UpdateAction";
 import NotebookFormDialog from "./NotebookFormDialog";
+import GettingStarted from "./tour/GettingStarted";
 import { LocalOnlyBadge, toggleLocalOnly, useLocalOnly } from "./LocalOnly";
 import { newNotebooksLocal } from "../lib/localOnly";
 import { notebookTintStyle } from "../lib/notebookColors";
@@ -107,6 +108,8 @@ export default function Home({
   onOpenLink,
   updateInfo,
   onDismissUpdate,
+  aiOn = true,
+  onScreen = true,
   trashRetentionDays = 0,
   animateCovers,
 }: {
@@ -145,6 +148,10 @@ export default function Home({
   /** Sources-only starter copy of a notebook ("Use as template" card action). */
   onUseTemplate: (id: string) => void;
   onSettings: () => void;
+  /** An AI provider is set up (the Getting started list). */
+  aiOn?: boolean;
+  /** The homepage is on screen (App keeps it mounted behind notebooks). */
+  onScreen?: boolean;
   /** Open a shared notebook link someone sent. */
   onOpenLink: () => void;
   /** Newer release found at launch (Settings → About); null = up to date / dismissed. */
@@ -1027,6 +1034,15 @@ export default function Home({
           </div>
         ) : (
         <div className="mx-auto max-w-5xl">
+          {!viewing && !searching && (
+            <GettingStarted
+              aiOn={aiOn}
+              notebooks={notebooks}
+              visible={onScreen}
+              onNewNotebook={openCreate}
+              onOpen={(id) => onOpen(id)}
+            />
+          )}
           <div className="mb-6 flex flex-wrap items-end justify-between gap-x-3 gap-y-3">
             <div className="flex min-w-0 items-center gap-3">
               {viewing && (

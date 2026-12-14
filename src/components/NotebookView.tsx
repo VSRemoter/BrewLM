@@ -8,6 +8,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from "react";
+import { currentBrewlmModel } from "../lib/brewlmAi";
 import {
   addMessage,
   addSource,
@@ -72,6 +73,7 @@ import SourcesPanel from "./SourcesPanel";
 import StudioPanel, { type StudioPanelHandle } from "./StudioPanel";
 import { IconButton, Modal } from "./ui";
 import { onRemoteChanges } from "../lib/sync";
+import { panelFor, useTour } from "../lib/tour";
 import { platform } from "../platform";
 import { NARROW, useMediaQuery } from "../lib/usePhone";
 import { LocalOnlyBadge, toggleLocalOnly, useLocalOnly } from "./LocalOnly";
@@ -480,7 +482,10 @@ export default function NotebookView({
   };
 
   /** The model a pane runs: its own, unless the provider changed since it was picked. */
-  const paneModel = (p: Pane) => (p.model && p.provider === settings.provider ? p.model : settings.model);
+  const paneModel = (p: Pane) => {
+    if (!p.model || p.provider !== settings.provider) return settings.model;
+    return p.provider === "brewlm" ? currentBrewlmModel(p.model) : p.model;
+  };
 
   const closePane = async (id: string) => {
     const rest = panes.filter((p) => p.id !== id);
@@ -882,7 +887,8 @@ export default function NotebookView({
       headerTools={phone ? undefined : layoutMenuFor(pane)}
       onTitlePointerDown={own ? (e) => startPaneDrag(e, pane.id) : undefined}
       onClosePane={own ? () => void closePane(pane.id) : undefined}
-      focused={!own || pane.id === focused?.id}
+      // A notebook in a background tab never takes a "select to ask" meant for the one on screen.
+      focused={shown && (!own || pane.id === focused?.id)}
       onFocusPane={own && pane.id !== focused?.id ? () => setFocusedId(pane.id) : undefined}
     />
     );
@@ -953,6 +959,20 @@ export default function NotebookView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jump, shown, sources, chats, panes.length, artifacts]);
 
+  // The setup tour (TourGuide.tsx): show the panel its current stop talks about.
+  const tourView = useTour().view;
+  const tourPanel = shown ? panelFor(tourView, notebook.id) : null;
+  const tourStop = tourView.at === "stop" ? tourView.stop : null;
+  useEffect(() => {
+    if (!tourPanel) return;
+    if (phone) setTab(tourPanel);
+    else if (tourPanel === "sources" && readFlag("hideSources")) togglePanel("hideSources");
+    else if (tourPanel === "studio" && readFlag("hideStudio")) togglePanel("hideStudio");
+    if (tourStop !== "passage") setCiteOpen(null);
+    if (tourStop !== "output") studioRef.current?.close();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tourPanel, tourStop, phone]);
+
   /** A source opened from a reply's citation, at the place it cites. */
   const citeModal = citeOpen && (
     <SourceViewModal
@@ -988,7 +1008,7 @@ export default function NotebookView({
       { id: "studio", label: "Studio", icon: Sparkles, badge: artifacts.length || undefined },
     ] as const;
     return (
-      <div className={`flex h-full flex-col${tintClass}`} style={tintStyle}>
+      <div data-notebook={notebook.id} className={`flex h-full flex-col${tintClass}`} style={tintStyle}>
         {header}
         {sharedBanner}
         <div className="relative min-h-0 flex-1">
@@ -1037,7 +1057,7 @@ export default function NotebookView({
   }
 
   return (
-    <div className={`flex h-full flex-col${tintClass}`} style={tintStyle}>
+    <div data-notebook={notebook.id} className={`flex h-full flex-col${tintClass}`} style={tintStyle}>
       {!tabbed && header}
       {sharedBanner}
       {pairModal}

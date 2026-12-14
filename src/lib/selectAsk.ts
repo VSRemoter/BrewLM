@@ -5,7 +5,8 @@
  * source viewer over the chat steps aside so the answer is in view.
  */
 
-export type AskMode = "ask" | "explain" | "example";
+/** "send": a ready-made question, sent as it is (the tour's suggestions). */
+export type AskMode = "ask" | "explain" | "example" | "send";
 
 export interface AskDetail {
   mode: AskMode;
@@ -28,8 +29,9 @@ export function quoteBlock(text: string): string {
     .join("\n");
 }
 
-/** What gets sent (explain, example) or put in the composer (ask). */
+/** What gets sent (explain, example, send) or put in the composer (ask). */
 export function askPrompt(mode: AskMode, text: string): string {
+  if (mode === "send") return text;
   const q = quoteBlock(text);
   if (mode === "explain") return `${q}\n\nExplain this in more depth.`;
   if (mode === "example") return `${q}\n\nGive me a concrete example of this.`;

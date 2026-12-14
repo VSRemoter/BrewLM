@@ -6,7 +6,7 @@ import { encodeM4a } from "./audioEncode";
 import { isAbortError, sseLines } from "./llm";
 import { listLocalVoices, localHeaders, localHostVoices, normalizeBaseUrl } from "./local";
 import { openRouterPrefs, routingError } from "./routing";
-import { aiConfigNow, OPENROUTER_API, openRouterApi } from "./brewlmAi";
+import { aiBlock, aiConfigNow, OPENROUTER_API, openRouterApi, type BrewlmVoices } from "./brewlmAi";
 import { DEFAULT_TTS_MODELS, hostVoice, type Host } from "./settings";
 import type { Settings } from "./types";
 
@@ -29,6 +29,8 @@ export interface TtsResult {
   audio: string | null;
   /** User-facing explanation when audio is null (or a warning). */
   note?: string;
+  /** The model that spoke, when it depends on the script (BrewLM AI). */
+  model?: string;
 }
 
 /** OpenAI audio models output raw pcm16 at 24kHz mono. */
@@ -59,10 +61,11 @@ function pcm16BytesToFloat32(bytes: Uint8Array): Float32Array {
 
 /**
  * What OpenRouter's /audio/speech can return for this model: Gemini's TTS
- * and HeyGen's voices only give raw mono pcm (they refuse "mp3"); others give mp3.
+ * and HeyGen's voices only give raw mono pcm (they refuse "mp3"), and Qwen's
+ * are asked for it too (BrewLM AI's voices, encoded once at the end); others give mp3.
  */
 function speechFormat(model: string): "pcm" | "mp3" {
-  return /gemini.*tts|heygen/i.test(model) ? "pcm" : "mp3";
+  return /gemini.*tts|heygen|qwen-audio-3\.1-tts-flash/i.test(model) ? "pcm" : "mp3";
 }
 
 /** The sample rate a pcm response says it has (`audio/pcm;rate=44100`), else 24 kHz. */
@@ -259,15 +262,18 @@ async function openRouterSpeech(
       );
     throw new Error(`OpenRouter TTS HTTP ${resp.status}: ${detail}`);
   }
-  // pcm comes at the model's own rate (Gemini 24 kHz, HeyGen 44.1 kHz).
+  // pcm comes at the model's own rate (Gemini and Qwen 24 kHz, HeyGen 44.1 kHz).
   return { bytes: new Uint8Array(await resp.arrayBuffer()), rate: pcmRate(resp.headers.get("content-type")) };
 }
 
 /**
  * One line through a local speech server's OpenAI-compatible /audio/speech,
  * via the app's own HTTP client (no CORS setup needed). Returns the reply's
- * bytes as they came: mp3 is asked for, but some servers only send wav.
+ * bytes as they came. mp3 is asked for first; a server that refuses it, or
+ * answers in something else that can't be joined (opus, flac, raw samples), is
+ * asked for wav, which every one of them can write.
  */
+const wavServers = new Set<string>();
 async function localSpeech(
   settings: Settings,
   model: string,
@@ -277,12 +283,17 @@ async function localSpeech(
 ): Promise<Uint8Array> {
   throwIfAborted(signal);
   const base = normalizeBaseUrl(settings.localTtsBaseUrl);
+  const format = wavServers.has(base) ? "wav" : "mp3";
+  const asWav = () => {
+    wavServers.add(base);
+    return localSpeech(settings, model, voice, text, signal);
+  };
   let resp: Response;
   try {
     resp = await platform.fetch(`${base}/audio/speech`, {
       method: "POST",
       headers: localHeaders(settings.localTtsKey),
-      body: JSON.stringify({ model, input: text, ...(voice ? { voice } : {}), response_format: "mp3" }),
+      body: JSON.stringify({ model, input: text, ...(voice ? { voice } : {}), response_format: format }),
       signal,
       connectTimeout: 10000,
     });
@@ -302,6 +313,7 @@ async function localSpeech(
     } catch {
       /* keep raw */
     }
+    if (format === "mp3" && /response_format|\bmp3\b|\bformat\b|ffmpeg|\blame\b|codec|encod/i.test(detail)) return asWav();
     if (resp.status === 404 && !/voice|model/i.test(detail))
       throw new Error(`Your speech server has no ${base}/audio/speech. Check the address in Settings → Audio Voices; it usually ends in /v1.`);
     if (/voice/i.test(detail))
@@ -310,7 +322,8 @@ async function localSpeech(
       throw new Error(`Your speech server didn't accept the model “${model}”: ${detail} Pick one of its models in Settings → Audio Voices.`);
     throw new Error(`Local speech server HTTP ${resp.status}: ${detail}`);
   }
-  return new Uint8Array(await resp.arrayBuffer());
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  return format === "mp3" && sniffAudio(bytes) === "unknown" ? asWav() : bytes;
 }
 
 /** A script spoken in the built-in voice (Kokoro, inside the app), joined into one file. */
@@ -467,11 +480,110 @@ export function chunksToBase64(chunks: Uint8Array[]): string {
   return btoa(bin);
 }
 
-/** The voice provider and model synthesizeScript uses with these settings (for an output's details). */
-export function voiceUsed(settings: Settings): { provider: Settings["ttsProvider"]; model?: string } {
+/* --------------------------- BrewLM AI's voices --------------------------- */
+
+/** Common English words that other languages written in Latin letters rarely share. */
+const ENGLISH_WORDS = new Set("the and of to that is it you with for this are we so what but they how was which be as your there".split(" "));
+
+/**
+ * Whether a script is in English, for voices that speak nothing else. The
+ * words above are a third or more of spoken English and a few percent of any
+ * other language; a script with more than a little of another alphabet isn't
+ * treated as English either, since those voices can't read it.
+ */
+export function isEnglish(text: string): boolean {
+  const letters = text.match(/\p{L}/gu)?.length ?? 0;
+  const latin = text.match(/\p{Script=Latin}/gu)?.length ?? 0;
+  if (letters === 0 || latin / letters < 0.98) return false;
+  const words = text.toLowerCase().match(/\p{L}+/gu) ?? [];
+  return words.filter((w) => ENGLISH_WORDS.has(w)).length / words.length >= 0.2;
+}
+
+/** Capitals said as a word, not letter by letter: acronyms, Roman numerals, and words written large for emphasis. */
+const SAID_AS_WORDS = new Set(
+  (
+    "ACE AIDS APGAR CABG COVID CREAC ELISA ERISA FICA FOIA GABA GAAP HIPAA IRAC LASER LASIK MRSA NASA NATO NSAID OPEC OSHA RICO SARS SCOTUS SWOT TORCH UNICEF " +
+    "II III IV VI VII VIII IX XI XII XIII XIV XV " +
+    "A ALL ALWAYS AND ANY ARE BEFORE AFTER BEST BIG BOTH BUT CAN CANNOT DO DOES DOWN EVERY FIRST FOR HIGH HOW HUGE IF IN IS IT JUST KEY LAST LESS LOW MAIN MORE MOST MUST NEVER NEW NO NOT NOW OF OFF ON ONE ONLY OR OUT REAL SAME SO STOP THAT THE THEN THIS TO TOO TWO UP VERY WHAT WHEN WHO WHY WITH YES YOU YOUR"
+  ).split(" ")
+);
+
+/**
+ * Qwen's voices slur acronyms: "SIADH" and "ADH" came out wrong about half the
+ * time, and right every time as "S-I-A-D-H" (measured 2026-12-14). Only what's
+ * spoken changes; the script on screen keeps its spelling.
+ */
+export function spellAcronyms(text: string): string {
+  return text.replace(/\b[A-Z]{2,6}\b/g, (w) => (SAID_AS_WORDS.has(w) ? w : [...w].join("-")));
+}
+
+/** The voices to try for a script, in order: the English ones when it's in English, then the ones for any language. */
+function brewlmVoices(turns: ScriptTurn[]): BrewlmVoices[] {
+  const { english, ...general } = aiConfigNow().roles.tts;
+  return english && isEnglish(turns.map((t) => t.text).join(" ")) ? [english, general] : [general];
+}
+
+/**
+ * A script in BrewLM AI's voices. When the first choice fails part-way, the
+ * whole script is read again by the next, so the hosts never change voice
+ * mid-episode; a used-up allowance or a missing plan would stop that one too.
+ */
+async function speakBrewlm(turns: ScriptTurn[], api: OrApi, opts: SynthesizeOptions): Promise<TtsResult> {
+  const choices = brewlmVoices(turns);
+  for (let i = 0; ; i++) {
+    const { model, voices } = choices[i];
+    try {
+      return { audio: await speakOpenRouter(turns, api, model, { Alex: voices.host, Sam: voices.cohost }, opts), model };
+    } catch (e) {
+      if (isAbortError(e) || opts.signal?.aborted || i === choices.length - 1 || aiBlock(e instanceof Error ? e.message : String(e))) throw e;
+      console.warn(`tts: ${model} failed, using ${choices[i + 1].model}`, e);
+    }
+  }
+}
+
+/** A script's lines spoken by one OpenRouter model, joined into one audio file (a data URL). */
+async function speakOpenRouter(turns: ScriptTurn[], api: OrApi, model: string, voices: Record<Host, string>, opts: SynthesizeOptions): Promise<string> {
+  const { signal, onProgress } = opts;
+  const clips: Float32Array[] = [];
+  // One model, one rate: gpt-audio's 24 kHz, or what the speech model reported.
+  let rate = PCM16_RATE;
+  if (!isOpenRouterChatAudio(model)) {
+    const pcm = speechFormat(model) === "pcm";
+    const say = model.startsWith("qwen/qwen-audio") ? spellAcronyms : (text: string) => text;
+    const parts: Uint8Array[] = [];
+    for (let i = 0; i < turns.length; i++) {
+      onProgress?.(i, turns.length);
+      const clip = await openRouterSpeech(api, model, voices[turns[i].speaker], say(turns[i].text), signal);
+      if (pcm) {
+        clips.push(pcm16BytesToFloat32(clip.bytes));
+        rate = clip.rate;
+      } else parts.push(clip.bytes);
+    }
+    // mp3 clips join as they are; pcm ones are merged and encoded below.
+    if (!pcm) return `data:audio/mpeg;base64,${chunksToBase64(parts)}`;
+  } else {
+    for (let i = 0; i < turns.length; i++) {
+      throwIfAborted(signal);
+      onProgress?.(i, turns.length);
+      clips.push(await speakScriptLine(api, model, voices[turns[i].speaker], turns[i].text, signal));
+    }
+  }
+  const merged = new Float32Array(clips.reduce((n, c) => n + c.length, 0));
+  let off = 0;
+  for (const c of clips) {
+    merged.set(c, off);
+    off += c.length;
+  }
+  // AAC where the platform can encode it (~6× smaller than WAV); WAV otherwise.
+  const m4a = await encodeM4a(merged, rate).catch(() => null);
+  return m4a ? `data:audio/mp4;base64,${chunksToBase64([m4a])}` : `data:audio/wav;base64,${chunksToBase64([encodeWav(merged, rate)])}`;
+}
+
+/** The voice provider and model synthesizeScript uses for this script (for an output's details). */
+export function voiceUsed(settings: Settings, turns: ScriptTurn[]): { provider: Settings["ttsProvider"]; model?: string } {
   const p = settings.ttsProvider;
   if (p === "system") return { provider: p };
-  if (p === "brewlm") return { provider: p, model: aiConfigNow().roles.tts.model };
+  if (p === "brewlm") return { provider: p, model: brewlmVoices(turns)[0].model };
   return { provider: p, model: settings.ttsModel.trim() || DEFAULT_TTS_MODELS[p] };
 }
 
@@ -554,53 +666,17 @@ export async function synthesizeScript(
       } catch (e) {
         return { audio: null, note: e instanceof Error ? e.message : String(e) };
       }
-      const tts = aiConfigNow().roles.tts;
-      const model = brewlm ? tts.model : settings.ttsModel.trim() || DEFAULT_TTS_MODELS.openrouter;
-      const voices = brewlm
-        ? { Alex: tts.voices.host, Sam: tts.voices.cohost }
-        : { Alex: hostVoice(settings, "Alex"), Sam: hostVoice(settings, "Sam") };
-      const clips: Float32Array[] = [];
-      // One model, one rate: gpt-audio's 24 kHz, or what the speech model reported.
-      let rate = PCM16_RATE;
-      if (!isOpenRouterChatAudio(model)) {
-        // hostVoice falls back to nova/onyx (gpt-audio voices); when a host has
-        // no usable voice of its own, leave it out so the model uses its default.
-        const own = (host: Host) => {
-          if (brewlm) return voices[host];
-          const raw = (host === "Alex" ? settings.ttsVoiceAlex : settings.ttsVoiceSam).trim();
-          return raw && voices[host] === raw ? raw : "";
-        };
-        const speech = { Alex: own("Alex"), Sam: own("Sam") };
-        const pcm = speechFormat(model) === "pcm";
-        const parts: Uint8Array[] = [];
-        for (let i = 0; i < turns.length; i++) {
-          onProgress?.(i, turns.length);
-          const clip = await openRouterSpeech(api, model, speech[turns[i].speaker], turns[i].text, signal);
-          if (pcm) {
-            clips.push(pcm16BytesToFloat32(clip.bytes));
-            rate = clip.rate;
-          } else parts.push(clip.bytes);
-        }
-        // mp3 clips join as they are; pcm ones are merged and encoded below.
-        if (!pcm) return { audio: `data:audio/mpeg;base64,${chunksToBase64(parts)}` };
-      } else {
-        for (let i = 0; i < turns.length; i++) {
-          throwIfAborted(signal);
-          onProgress?.(i, turns.length);
-          clips.push(await speakScriptLine(api, model, voices[turns[i].speaker], turns[i].text, signal));
-        }
-      }
-      const total = clips.reduce((n, c) => n + c.length, 0);
-      const merged = new Float32Array(total);
-      let off = 0;
-      for (const c of clips) {
-        merged.set(c, off);
-        off += c.length;
-      }
-      // AAC where the platform can encode it (~6× smaller than WAV); WAV otherwise.
-      const m4a = await encodeM4a(merged, rate).catch(() => null);
-      if (m4a) return { audio: `data:audio/mp4;base64,${chunksToBase64([m4a])}` };
-      return { audio: `data:audio/wav;base64,${chunksToBase64([encodeWav(merged, rate)])}` };
+      if (brewlm) return speakBrewlm(turns, api, opts);
+      const model = settings.ttsModel.trim() || DEFAULT_TTS_MODELS.openrouter;
+      const voices = { Alex: hostVoice(settings, "Alex"), Sam: hostVoice(settings, "Sam") };
+      if (isOpenRouterChatAudio(model)) return { audio: await speakOpenRouter(turns, api, model, voices, opts) };
+      // hostVoice falls back to nova/onyx (gpt-audio voices); when a host has
+      // no usable voice of its own, leave it out so the model uses its default.
+      const own = (host: Host) => {
+        const raw = (host === "Alex" ? settings.ttsVoiceAlex : settings.ttsVoiceSam).trim();
+        return raw && voices[host] === raw ? raw : "";
+      };
+      return { audio: await speakOpenRouter(turns, api, model, { Alex: own("Alex"), Sam: own("Sam") }, opts) };
     }
     case "elevenlabs": {
       const key = settings.elevenlabsKey.trim();

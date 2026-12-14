@@ -164,6 +164,10 @@ export async function streamPass(opts: StreamOptions & { onProgress?: (p: PassPr
   };
   const stream = streamChat({
     ...request,
+    onDiscard: () => {
+      text = "";
+      firstText = 0;
+    },
     onReasoning: (r) => {
       thinking = r;
       request.onReasoning?.(r);

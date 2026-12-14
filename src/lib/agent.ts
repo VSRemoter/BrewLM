@@ -25,6 +25,9 @@
  *   MAX_TOOL_ROUNDS + 1 model calls per message), MAX_CALLS_PER_ROUND calls a
  *   round, MAX_CALLS_PER_TURN in all, and a cap on how much text the tools
  *   may return in one message. Repeating a look-up returns no new text.
+ * - Local models too, on servers and models that take tools, in windows with
+ *   room for it (toolRoom): small windows get shorter look-ups, not more of
+ *   them, and the same rules above hold.
  * - Same credentials, same path. Every round is an ordinary streamChat call
  *   on the user's own provider and model: their key, or BrewLM AI's proxy and
  *   its per-account cap. Nothing here talks to BrewLM's servers itself.
@@ -42,6 +45,7 @@ import {
   type ToolSpec,
 } from "./llm";
 import { modelLimits } from "./modelLimits";
+import { contextBudget, type ContextBudget, effectiveContext, ensureServerContext, knownServerContext } from "./local";
 import { inDocumentOrder, isRetrievable, rankChunks } from "./rag";
 import { sourceText } from "./db";
 import { STUDY_DOC_MAX, STUDY_FOCUS_MAX, STUDY_KINDS, STUDY_REPORTS, studyCommand, type StudioCommand, type StudioDefaults, type StudyKind, type StudyReport } from "./studioCommands";
@@ -60,6 +64,8 @@ const SEARCH_CHARS = 6000;
 const READ_CHARS = 8000;
 /** Text all tools together may return in one message. */
 const TURN_CHARS = 40_000;
+/** Smallest local windows (tokens) look-ups and study items are offered in: below these the tools crowd out the sources. */
+export const MIN_WINDOW = { deeper: 16_384, study: 8_192 };
 /** Pages one read may cover. */
 const MAX_PAGES = 10;
 
@@ -86,6 +92,8 @@ export interface AgentTool {
   ask?(args: Record<string, unknown>): Promise<Approval>;
   /** Its result is the reply: the turn ends after it, with no further model call. */
   ends?: boolean;
+  /** Most text this message's look-ups may return together, when less than usual (a small local window). */
+  turnChars?: number;
 }
 
 /** What the approval card shows. */
@@ -110,6 +118,39 @@ export interface AgentRun {
    * message is stopped.
    */
   confirm?: (approval: Approval) => Promise<boolean>;
+}
+
+/** How much text look-ups may bring back, sized to the model. */
+export interface LookupSizes {
+  search: number;
+  read: number;
+  turn: number;
+}
+
+const CLOUD_LOOKUPS: LookupSizes = { search: SEARCH_CHARS, read: READ_CHARS, turn: TURN_CHARS };
+/** Of a local window's share for sources, what's held back for look-ups. */
+const LOOKUP_SHARE = 0.35;
+/** Characters the tools' definitions and instructions take in the prompt. */
+const TOOL_TEXT = { deeper: 2800, study: 4200 };
+
+/**
+ * Room for tools in a local model's window: a smaller share for the excerpts
+ * sent up front, so the tools and what they bring back still fit. Cloud
+ * windows are big enough to leave the budget as it is.
+ */
+export function toolRoom(
+  s: Pick<Settings, "provider" | "localContext" | "localBaseUrl" | "model">,
+  budget: ContextBudget,
+  has: { deeper: boolean; study: boolean }
+): { sources: number; lookups: LookupSizes } {
+  if (s.provider !== "local") return { sources: budget.sources, lookups: CLOUD_LOOKUPS };
+  // Tokens that fit beside the biggest prompt BrewLM sends are free anyway.
+  const spare = Math.max(0, (effectiveContext(s) - budget.maxOutput - 1200) * 3.5 - budget.sources - budget.history - budget.constitution);
+  const text = (has.deeper ? TOOL_TEXT.deeper : 0) + (has.study ? TOOL_TEXT.study : 0);
+  const turn = has.deeper ? Math.min(TURN_CHARS, Math.max(Math.floor(budget.sources * LOOKUP_SHARE), Math.floor(spare - text))) : 0;
+  const sources = Math.floor(Math.max(budget.sources * 0.4, budget.sources - Math.max(0, turn + text - spare)));
+  const each = (most: number) => Math.max(1200, Math.min(most, Math.floor(turn / 3)));
+  return { sources, lookups: { search: each(SEARCH_CHARS), read: each(READ_CHARS), turn: turn || TURN_CHARS } };
 }
 
 /** Written when the model is still asking for tools after its last round. */
@@ -137,26 +178,41 @@ export function sumUsage(a: StreamUsage | null, b: StreamUsage): StreamUsage {
 
 /* ------------------------------ availability ------------------------------ */
 
-/** Models that turned tools down this session (provider:model): they get plain replies. */
-const refused = new Set<string>();
+/** Models that turned tools down this session (provider:model), and when: they get plain replies. */
+const refused = new Map<string, number>();
+/** A local server may be restarted with tools on (vLLM needs a flag for it), so it's asked again after this long. */
+const REFUSED_LOCAL_MS = 10 * 60_000;
 const modelKey = (o: Pick<StreamOptions, "provider" | "model">) => `${o.provider}:${o.model}`;
 
-/** An error that means "this model or server doesn't take tools". */
-export function toolsRefused(e: unknown): boolean {
+/**
+ * An error that means "this model or server doesn't take tools". Local
+ * servers say it with any status, or inside a stream already under way
+ * (llama.cpp without --jinja answers 500), so there the words decide.
+ */
+export function toolsRefused(e: unknown, provider?: StreamOptions["provider"]): boolean {
   const m = e instanceof Error ? e.message : String(e);
-  return /\((400|404|422)\)/.test(m) && /\btools?\b|tool[_ ]?use|tool[_ ]?choice|function[_ ]?call/i.test(m);
+  return (provider === "local" || /\((400|404|422)\)/.test(m)) && /\btools?\b|tool[_ ]?use|tool[_ ]?choice|function[_ ]?call/i.test(m);
 }
 
 /**
- * Whether this model may be given tools at all. Not on local servers (small
- * models call tools badly, and their windows are small), image models,
- * models OpenRouter's list says take no tools, or models that refused them
- * earlier this session.
+ * Whether this model may be given tools at all. Not image models, models
+ * OpenRouter's list or the local server says take no tools, or models that
+ * refused them earlier this session. A local server that doesn't say (vLLM)
+ * is tried, and a refusal falls back to a plain reply.
  */
-export async function agentAvailable(settings: Pick<Settings, "provider" | "model">, apiKey: string): Promise<boolean> {
-  if (settings.provider === "local") return false;
+export async function agentAvailable(
+  settings: Pick<Settings, "provider" | "model"> & Partial<Pick<Settings, "localBaseUrl" | "localKey">>,
+  apiKey: string
+): Promise<boolean> {
   if (!settings.model.trim() || /image/i.test(settings.model)) return false;
-  if (refused.has(modelKey(settings))) return false;
+  const turnedDown = refused.get(modelKey(settings));
+  if (turnedDown !== undefined && (settings.provider !== "local" || Date.now() - turnedDown < REFUSED_LOCAL_MS)) return false;
+  if (settings.provider === "local") {
+    const { localBaseUrl = "", localKey = "" } = settings;
+    if (!localBaseUrl.trim()) return false;
+    await ensureServerContext({ provider: "local", model: settings.model, localBaseUrl, localKey });
+    return knownServerContext(localBaseUrl, settings.model)?.tools !== false;
+  }
   if (settings.provider === "openrouter" || settings.provider === "brewlm") {
     const limits = await modelLimits(settings.provider, apiKey, settings.model);
     if (limits?.tools === false) return false;
@@ -245,7 +301,12 @@ function pageMarkers(text: string): { page: number; pos: number }[] {
  * The read-only tools over one notebook's sources. `seen` holds the chunk ids
  * the prompt already carries, so searches bring back passages it doesn't have.
  */
-export function sourceTools(sources: Source[], settings: Settings, seen: Set<string> = new Set()): AgentTool[] {
+export function sourceTools(
+  sources: Source[],
+  settings: Settings,
+  seen: Set<string> = new Set(),
+  sizes: Pick<LookupSizes, "search" | "read"> = CLOUD_LOOKUPS
+): AgentTool[] {
   const { readable, labelOf, name, find, labelFor } = sourceIndex(sources);
   if (readable.length === 0) return [];
 
@@ -292,18 +353,18 @@ export function sourceTools(sources: Source[], settings: Settings, seen: Set<str
       if (!query) throw new ToolError("Give a query to search for.");
       const only = str(a.source) ? [find(str(a.source))] : readable;
       // Rank generously, then keep only passages the model hasn't seen.
-      const ranked = await rankChunks(only, query, settings, SEARCH_CHARS * 5);
+      const ranked = await rankChunks(only, query, settings, sizes.search * 5);
       const fresh: string[] = [];
       let used = 0;
       for (const c of ranked) {
         if (seen.has(c.id)) continue;
         const where = `${labelOf.get(c.sourceId) ?? "?"} · ${c.sourceTitle}${c.page ? `, page ${c.page}` : ""}`;
         const block = `[${where}]\n${c.text}`;
-        if (used > 0 && used + block.length > SEARCH_CHARS) continue;
+        if (used > 0 && used + block.length > sizes.search) continue;
         seen.add(c.id);
         fresh.push(block);
         used += block.length;
-        if (used >= SEARCH_CHARS) break;
+        if (used >= sizes.search) break;
       }
       return fresh.length
         ? fresh.join("\n\n")
@@ -345,14 +406,14 @@ export function sourceTools(sources: Source[], settings: Settings, seen: Set<str
         const startAt = markers.find((m) => m.page >= page);
         if (!startAt) throw new ToolError(`${src.title} has ${last} pages.`);
         const endAt = markers.find((m) => m.page >= startAt.page + count);
-        const body = cutAt(text.slice(startAt.pos, endAt?.pos ?? text.length), READ_CHARS);
+        const body = cutAt(text.slice(startAt.pos, endAt?.pos ?? text.length), sizes.read);
         const lastShown = pageMarkers(body.text).pop()?.page ?? startAt.page;
         const more = body.cut ? `\n\n[Cut here: page ${lastShown} continues. Read from page ${lastShown} to see the rest.]` : "";
         return `[${name(src)}, page ${startAt.page}${lastShown > startAt.page ? `–${lastShown}` : ""} of ${last}]\n${body.text}${more}`;
       }
       const offset = Math.min(Math.max(0, int(a.offset) ?? 0), text.length);
       if (offset >= text.length) throw new ToolError(`${src.title} is ${text.length} characters long.`);
-      const body = cutAt(text.slice(offset), READ_CHARS);
+      const body = cutAt(text.slice(offset), sizes.read);
       const next = offset + body.text.length;
       const more = next < text.length ? `\n\n[More follows: read again with offset ${next}.]` : "\n\n[End of source.]";
       return `[${name(src)}, characters ${offset}–${next} of ${text.length}]\n${body.text}${more}`;
@@ -484,6 +545,46 @@ export function studyTool(sources: Source[], start: StartStudy, defs: StudioDefa
   };
 }
 
+/**
+ * Whether a message could be asking for a study item or a file. Small local
+ * models reach for a tool they've been shown whether or not it's wanted, and
+ * its definition takes a good part of a small window, so on a local server
+ * make_study_item is only there when the message names something it makes.
+ * Messages in other scripts can't be judged by these words and always pass.
+ */
+export function mayWantStudyItem(message: string): boolean {
+  const letters = message.match(/\p{L}/gu) ?? [];
+  if (letters.filter((c) => !/\p{Script=Latin}/u.test(c)).length > letters.length / 3) return true;
+  return /flash|\bcards?\b|karte|tarjeta|fiche|quiz|test me|multiple.choice|questions?\b|mind|mapa|carte|\bmap\b|report|informe|rapport|bericht|relat|summar|r[ée]sum|zusammenfass|study|guide|faq|timeline|briefing|docum|dokument|\bword\b|docx|slide|deck|power\s?point|pptx|presentation|pr[ée]senta|pr[äa]senta|excel|xlsx|spread|sheet|table|markdown|\bfile\b|essay|handout|worksheet/i.test(
+    message
+  );
+}
+
+/** Which tools chat could use for one message, before asking whether the model takes any. */
+function wantedTools(o: { settings: Settings; whole: boolean; grounded: boolean; fixedPrompt?: boolean; study?: unknown; request?: string }) {
+  const local = o.settings.provider === "local";
+  const window = local ? effectiveContext(o.settings) : Infinity;
+  return {
+    deeper: !o.fixedPrompt && o.settings.agentTools && o.grounded && !o.whole && window >= MIN_WINDOW.deeper,
+    study: !o.fixedPrompt && o.settings.agentStudio && !!o.study && window >= MIN_WINDOW.study && (!local || mayWantStudyItem(o.request ?? "")),
+  };
+}
+
+/**
+ * How much of the sources to send up front when the model may also use tools:
+ * all of `budget.sources` in the cloud, less in a local window (toolRoom).
+ * chatToolset is given the same options afterwards.
+ */
+export async function sourceShare(
+  o: { settings: Settings; apiKey: string; whole: boolean; grounded: boolean; fixedPrompt?: boolean; study?: unknown; request?: string },
+  budget: ContextBudget
+): Promise<number> {
+  if (o.settings.provider !== "local") return budget.sources;
+  const want = wantedTools(o);
+  if ((!want.deeper && !want.study) || !(await agentAvailable(o.settings, o.apiKey))) return budget.sources;
+  return toolRoom(o.settings, budget, want).sources;
+}
+
 /** Everything chat may use for one message, in a fixed order (so prompts stay cacheable). */
 export async function chatToolset(o: {
   settings: Settings;
@@ -501,12 +602,12 @@ export async function chatToolset(o: {
   /** The user's message (a document's instructions when the model leaves them out). */
   request?: string;
 }): Promise<AgentTool[]> {
-  if (o.fixedPrompt) return [];
-  const deeper = o.settings.agentTools && o.grounded && !o.whole;
-  const study = o.settings.agentStudio && !!o.study;
+  const { deeper, study } = wantedTools(o);
   if (!deeper && !study) return [];
   if (!(await agentAvailable(o.settings, o.apiKey))) return [];
-  const tools: AgentTool[] = deeper ? sourceTools(o.sources, o.settings, o.seen) : [];
+  const local = o.settings.provider === "local";
+  const sizes = local ? toolRoom(o.settings, contextBudget(o.settings), { deeper, study }).lookups : CLOUD_LOOKUPS;
+  const tools: AgentTool[] = deeper ? sourceTools(o.sources, o.settings, o.seen, sizes).map((t) => ({ ...t, turnChars: sizes.turn })) : [];
   const maker = study ? studyTool(o.sources, o.study!, o.settings, o.request) : null;
   if (maker) tools.push(maker);
   return tools;
@@ -541,6 +642,35 @@ function signature(call: ToolCall, args: Record<string, unknown>): string {
   return `${call.name}:${JSON.stringify(Object.keys(args).sort().map((k) => [k, args[k]]))}`;
 }
 
+/**
+ * Tool calls a local model wrote out as text, because its server has no
+ * parser for the format: Hermes/Qwen <tool_call>{…}</tool_call>, Mistral's
+ * [TOOL_CALLS][…], or the whole reply as one bare call. Only calls to a tool
+ * that was offered count.
+ */
+export function textToolCalls(text: string, tools: { has(name: string): boolean }): ToolCall[] {
+  const found: ToolCall[] = [];
+  const take = (raw: string) => {
+    let v: unknown;
+    try {
+      v = JSON.parse(raw.trim());
+    } catch {
+      return;
+    }
+    for (const c of (Array.isArray(v) ? v : [v]) as { name?: unknown; arguments?: unknown; parameters?: unknown }[]) {
+      if (!c || typeof c.name !== "string" || !tools.has(c.name)) continue;
+      const args = c.arguments ?? c.parameters ?? {};
+      found.push({ id: `call_text_${found.length}`, name: c.name, arguments: typeof args === "string" ? args : JSON.stringify(args) });
+    }
+  };
+  for (const m of text.matchAll(/<tool_call>([\s\S]*?)(?:<\/tool_call>|$)/g)) take(m[1]);
+  const mistral = /\[TOOL_CALLS\]\s*(\[[\s\S]*\])/.exec(text);
+  if (!found.length && mistral) take(mistral[1]);
+  const whole = text.trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
+  if (!found.length && /^[[{][\s\S]*"name"[\s\S]*[\]}]$/.test(whole)) take(whole);
+  return found;
+}
+
 const aborted = () => new DOMException("Aborted", "AbortError");
 
 /**
@@ -561,7 +691,7 @@ export async function* agentChat(opts: StreamOptions, run: AgentRun | null): Asy
   const steps: AgentStep[] = [];
   const done = new Set<string>();
   let calls = 0;
-  let charsLeft = TURN_CHARS;
+  let charsLeft = Math.min(TURN_CHARS, ...tools.map((t) => t.turnChars ?? TURN_CHARS));
   let reasoningBefore = "";
   let forceAnswer = false;
   /** Why the last item the model asked for couldn't be made, until one is. */
@@ -586,6 +716,10 @@ export async function* agentChat(opts: StreamOptions, run: AgentRun | null): Asy
           asked = c;
           replay = r;
         },
+        onDiscard: () => {
+          text = "";
+          opts.onDiscard?.();
+        },
         onReasoning: (r) => {
           thought = r;
           opts.onReasoning?.(before && r ? `${before}\n\n${r}` : before || r);
@@ -596,13 +730,17 @@ export async function* agentChat(opts: StreamOptions, run: AgentRun | null): Asy
       }
     } catch (e) {
       // The model or server doesn't take tools: answer without them, and don't offer them again.
-      if (round === 0 && !text && !isAbortError(e) && toolsRefused(e)) {
-        refused.add(modelKey(opts));
-        yield* streamChat(opts);
+      if (round === 0 && !text && !isAbortError(e) && toolsRefused(e, opts.provider)) {
+        refused.set(modelKey(opts), Date.now());
+        // Without the instructions for them too, or the model describes look-ups it can't do.
+        const about = agentInstructions(tools);
+        yield* streamChat({ ...opts, messages: opts.messages.filter((m) => m.role !== "system" || m.content !== about) });
         return;
       }
       throw e;
     }
+    // A server with no parser for this model's tool calls leaves them in the text.
+    if (opts.provider === "local" && asked.length === 0) asked = textToolCalls(text, byName);
     if (thought.trim()) reasoningBefore = before ? `${before}\n\n${thought}` : thought;
     if (asked.length === 0) {
       // Tools ran, then the answer came back empty: say why rather than leave a blank reply.

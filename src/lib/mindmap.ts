@@ -49,7 +49,8 @@ function splitLabel(text: string): { label: string; note: string } {
  */
 export function parseMindmap(data: string, title: string): MindNode | null {
   const roots: MindNode[] = [];
-  const stack: { node: MindNode; indent: number }[] = [];
+  /** `bare`: written "Label: Osmosis", the format's own words copied (small local models), with its definition as a bullet below. */
+  const stack: { node: MindNode; indent: number; bare: boolean }[] = [];
   for (const raw of data.split("\n")) {
     const line = raw.replace(/\t/g, "  ");
     const m = line.match(/^(\s*)[-*+]\s+(.*)$/);
@@ -63,13 +64,20 @@ export function parseMindmap(data: string, title: string): MindNode | null {
       continue;
     }
     const indent = m[1].length;
-    const { label, note } = splitLabel(m[2]);
+    const text = plain(m[2]);
+    const named = text.replace(/^label:\s*/i, "");
+    const { label, note } = splitLabel(named);
     if (!label) continue;
-    const node = makeNode(label, note);
     while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
+    const parent = stack[stack.length - 1];
+    if (parent?.bare && /^definition$/i.test(label)) {
+      parent.node.note = [parent.node.note, note].filter(Boolean).join(" ");
+      continue;
+    }
+    const node = makeNode(label, note);
     if (stack.length === 0) roots.push(node);
     else stack[stack.length - 1].node.children.push(node);
-    stack.push({ node, indent });
+    stack.push({ node, indent, bare: named !== text });
   }
   if (roots.length === 0) return null;
   if (roots.length === 1) return roots[0];

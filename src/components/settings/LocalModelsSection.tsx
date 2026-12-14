@@ -27,10 +27,13 @@ import {
   detectLocalServers,
   type FoundServer,
   isEmbeddingModel,
+  isRerankModel,
   isTranscribeModel,
   isVisionModel,
   listLocalModels,
   normalizeBaseUrl,
+  serverVisionModels,
+  visionServer,
 } from "../../lib/local";
 import { LOCAL_STT_DEFAULT_MODEL, mediaProviders, testLocalTranscription, testLocalVision, type VisionTest } from "../../lib/media";
 import { DEFAULT_TTS_MODELS, LOCAL_IMAGE_PRESETS, LOCAL_PRESETS, LOCAL_STT_PRESETS, PROVIDER_LABELS, TTS_PROVIDER_LABELS } from "../../lib/settings";
@@ -87,8 +90,11 @@ export function LocalServerRows({
       // Only when chat runs locally: a cloud chat model is never swapped for a local one.
       if (settings.provider === "local" && (!settings.model.trim() || !models.includes(settings.model)))
         next.model = chat[0] ?? "";
-      if (!settings.localEmbedModel) next.localEmbedModel = models.find(isEmbeddingModel) ?? "";
-      if (!settings.localVisionModel) next.localVisionModel = chat.find(isVisionModel) ?? "";
+      if (!settings.localEmbedModel) next.localEmbedModel = models.find((m) => isEmbeddingModel(m) && !isRerankModel(m)) ?? "";
+      if (!settings.localVisionModel && !settings.localVisionBaseUrl) {
+        const sees = await serverVisionModels({ baseUrl, key }, chat);
+        next.localVisionModel = chat.find((m) => sees.get(m) ?? isVisionModel(m)) ?? "";
+      }
       if (Object.values(next).some((v) => v)) patch(next);
     } catch (e) {
       setConn({ state: "error", message: e instanceof Error ? e.message : String(e) });
@@ -109,7 +115,7 @@ export function LocalServerRows({
   return (
     <>
       {detect && (
-        <Row setting="local-find" label="Find servers" desc="Looks for Ollama, LM Studio, llama.cpp, Jan and vLLM on their usual ports." alignTop>
+        <Row setting="local-find" label="Find servers" desc="Looks for Ollama, LM Studio, llama.cpp, Strata, vLLM, SGLang, Jan, KoboldCpp and others on their usual ports." alignTop>
           <div className="flex w-72 flex-col items-end gap-1.5">
             <button
               onClick={async () => {
@@ -340,26 +346,64 @@ function RouteStatus({ feature, settings }: { feature: MediaFeature; settings: S
   return <p className={`mt-1.5 text-right text-[12px] leading-relaxed ${tone}`}>{text}</p>;
 }
 
-/** Local vision model: pick from the server's models (likely vision ones first) and test it. */
+/** Local vision model: its server, a pick from that server's models (ones that see images first), and a test. */
 function VisionModelRows({
   settings,
   patch,
-  served,
+  served: chatServed,
 }: {
   settings: Settings;
   patch: (p: Partial<Settings>) => void;
   served: string[];
 }) {
   const [result, setResult] = useState<VisionTest | "testing" | null>(null);
-  useEffect(() => setResult(null), [settings.localVisionModel, settings.localBaseUrl]);
+  const { localVisionBaseUrl, localVisionKey } = settings;
+  const own = !!localVisionBaseUrl.trim();
+  /** The separate server's models: null while asking, an error when it can't be reached. */
+  const [ownServed, setOwnServed] = useState<string[] | string | null>(null);
+  useEffect(() => {
+    if (!own) return setOwnServed(null);
+    let cancelled = false;
+    const t = setTimeout(() => {
+      listLocalModels({ baseUrl: localVisionBaseUrl, key: localVisionKey })
+        .then((m) => !cancelled && setOwnServed(m))
+        .catch((e) => !cancelled && setOwnServed(e instanceof Error ? e.message : String(e)));
+    }, 400); // typing an address: ask once it settles
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [own, localVisionBaseUrl, localVisionKey]);
+  const served = own ? (Array.isArray(ownServed) ? ownServed : []) : chatServed;
+
+  /** What the server says about each model; the name decides for the rest. */
+  const [sees, setSees] = useState<Map<string, boolean>>(new Map());
+  const server = visionServer(settings);
+  const servedKey = served.join("\n");
+  useEffect(() => {
+    let cancelled = false;
+    setSees(new Map());
+    if (servedKey)
+      serverVisionModels(server, servedKey.split("\n").filter((m) => !isEmbeddingModel(m)))
+        .then((m) => !cancelled && setSees(m))
+        .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [server.baseUrl, server.key, servedKey]);
+
+  useEffect(() => setResult(null), [settings.localVisionModel, server.baseUrl]);
   const candidates = served.filter((m) => !isEmbeddingModel(m));
-  const likely = candidates.filter(isVisionModel);
-  const rest = candidates.filter((m) => !isVisionModel(m));
+  const canSee = (m: string) => sees.get(m) ?? isVisionModel(m);
+  const likely = candidates.filter(canSee);
+  const rest = candidates.filter((m) => !canSee(m));
   return (
+    <>
     <Row
       setting="vision-model"
       label="Vision model"
-      desc="A model on your server that can see images, such as qwen2.5vl, gemma3 or llava. It describes each picture and copies out its text."
+      desc="A model on your server that can see images, such as qwen3-vl, gemma3 or llava. It describes each picture and copies out its text."
       alignTop
     >
       <div className="flex w-72 flex-col items-end gap-1.5">
@@ -374,7 +418,7 @@ function VisionModelRows({
             <option value={settings.localVisionModel}>{settings.localVisionModel} (not on the server)</option>
           )}
           {likely.length > 0 && (
-            <optgroup label="Likely to read images">
+            <optgroup label="Can read images">
               {likely.map((m) => (
                 <option key={m} value={m}>
                   {m}
@@ -394,7 +438,7 @@ function VisionModelRows({
         </select>
         {candidates.length > 0 && likely.length === 0 && (
           <p className="text-right text-[12px] leading-relaxed text-ink-3">
-            None of your models look like vision models. In Ollama, run <code>ollama pull qwen2.5vl</code>.
+            None of your models look like vision models. In Ollama, run <code>ollama pull qwen3-vl</code>.
           </p>
         )}
         <button
@@ -402,7 +446,7 @@ function VisionModelRows({
             setResult("testing");
             setResult(await testLocalVision(settings));
           }}
-          disabled={!settings.localVisionModel || !settings.localBaseUrl.trim() || result === "testing"}
+          disabled={!settings.localVisionModel || !server.baseUrl || result === "testing"}
           className={smallButton}
         >
           {result === "testing" ? <Spinner size={12} /> : <RefreshCw size={12} />}
@@ -415,6 +459,38 @@ function VisionModelRows({
         )}
       </div>
     </Row>
+    <Row
+      setting="vision-server"
+      label="Vision server"
+      desc="Leave empty to use the server above. Set one when yours runs a single model at a time (vLLM, llama.cpp, Strata) and images are read by another."
+      alignTop
+    >
+      <div className="flex w-72 flex-col gap-1.5">
+        <input
+          value={localVisionBaseUrl}
+          onChange={(e) => patch({ localVisionBaseUrl: e.target.value })}
+          onBlur={(e) => {
+            const url = e.target.value.trim() ? normalizeBaseUrl(e.target.value) : "";
+            if (url !== e.target.value) patch({ localVisionBaseUrl: url });
+          }}
+          placeholder="Same as local server"
+          aria-label="Vision server address"
+          className={inputClass}
+        />
+        {own && (
+          <input
+            type="password"
+            value={localVisionKey}
+            onChange={(e) => patch({ localVisionKey: e.target.value })}
+            placeholder="API key (optional)"
+            aria-label="Vision server API key"
+            className={inputClass}
+          />
+        )}
+        {own && typeof ownServed === "string" && <p className="text-right text-[12px] leading-relaxed text-danger">{ownServed}</p>}
+      </div>
+    </Row>
+    </>
   );
 }
 
@@ -1068,7 +1144,7 @@ const HF_ROUTES: { kind: string; when: string; steps: { app: string; cmd?: strin
     steps: [
       { app: "Ollama", cmd: "ollama run hf.co/<user>/<repo>:<quant>", note: "for example :Q4_K_M" },
       { app: "LM Studio", note: "search the repo in Discover and download a size that fits" },
-      { app: "llama.cpp", cmd: "llama-server -hf <user>/<repo>:<quant> -c 32768" },
+      { app: "llama.cpp", cmd: "llama-server -hf <user>/<repo>:<quant> -c 32768 --jinja", note: "fetches the vision part too, when the repo has one" },
     ],
   },
   {
@@ -1083,7 +1159,11 @@ const HF_ROUTES: { kind: string; when: string; steps: { app: string; cmd?: strin
     kind: "Original weights (safetensors)",
     when: "A model with no GGUF or MLX build yet, or a brand-new architecture. Usually needs Linux and an NVIDIA card.",
     steps: [
-      { app: "vLLM", cmd: "vllm serve <user>/<repo> --max-model-len 32768" },
+      {
+        app: "vLLM",
+        cmd: "vllm serve <user>/<repo> --max-model-len 32768 --enable-auto-tool-choice --tool-call-parser hermes",
+        note: "the last two let the AI look deeper and make study items; the parser depends on the model",
+      },
       { app: "SGLang", cmd: "python -m sglang.launch_server --model-path <user>/<repo> --port 30000" },
     ],
   },
@@ -1091,6 +1171,17 @@ const HF_ROUTES: { kind: string; when: string; steps: { app: string; cmd?: strin
     kind: "Very large models on a gaming PC",
     when: "100B+ models that don't fit in graphics memory alone.",
     steps: [{ app: "Strata", note: "spreads a model across the graphics card, memory and processor" }],
+  },
+  {
+    kind: "Models that aren't for chat",
+    when: "Each kind has its own place in Settings, and its own server.",
+    steps: [
+      { app: "Reads images", note: "same servers as above; pick it under Image reading, with its own address if needed" },
+      { app: "Embeddings", note: "Ollama, LM Studio, llama.cpp, vLLM or Text Embeddings Inference; AI Model → Embedding model" },
+      { app: "Speech to text", note: "Whisper is built in; Speaches or LocalAI for others" },
+      { app: "Voices", note: "Kokoro is built in; Kokoro-FastAPI, Speaches or LocalAI for others; Audio Voices → Local" },
+      { app: "Pictures", note: "ComfyUI, Forge, Draw Things or LocalAI; under Pictures" },
+    ],
   },
 ];
 
@@ -1134,7 +1225,8 @@ function HuggingFaceGuide() {
           Pick a size that fits: the model file plus a few GB for its context window should leave room for everything else
           you have open. Reasoning models can be told how hard to think with the brain button beside Send, and chat
           engines with no embedding models (Strata, for one) can borrow them from another server under{" "}
-          <strong>AI Model → Embedding server</strong>.
+          <strong>AI Model → Embedding server</strong>. A server on another computer works too: use its network address,
+          such as <code>192.168.1.20:8000</code>.
         </p>
       </div>
     </details>

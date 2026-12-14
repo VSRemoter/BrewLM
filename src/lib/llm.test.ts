@@ -7,7 +7,7 @@ vi.mock("./db", () => ({ getSetting: async (key: string) => settingsRows.get(key
 /** The local server the next requests go to (null = none set up). */
 const localServer = vi.hoisted(() => ({ value: null as null | { baseUrl: string; key: string; context: number } }));
 vi.mock("./local", () => ({
-  budgetForContext: () => ({ maxOutput: 4096 }),
+  replyCap: () => 4096,
   loadLocalServer: async () => localServer.value,
   localHeaders: () => ({}),
   ensureServerContext: async () => {},
@@ -20,8 +20,11 @@ import {
   complete,
   extractJson,
   localThinkingFields,
+  plainShaped,
   prewarmCache,
+  stripThinking,
   supportsTemperature,
+  templateRefused,
   ThinkSplitter,
 } from "./llm";
 
@@ -564,5 +567,111 @@ describe("thinking on local servers", () => {
     replies.push(openAiRanOut(), openAiText("four"));
     expect(await askLocal("high")).toBe("four");
     expect(sent[1]).toMatchObject({ reasoning_effort: "none", chat_template_kwargs: { enable_thinking: false } });
+  });
+});
+
+describe("models with awkward chat templates on local servers", () => {
+  let n = 0;
+  /** Each test uses its own model: what's learned about one is kept for the session. */
+  const local = (over: Partial<Parameters<typeof complete>[0]> = {}) => {
+    localServer.value = { baseUrl: "http://localhost:8000/v1", key: "", context: 0 };
+    vi.mocked(platform.fetch).mockImplementation((url, init) => fetch(url, init));
+    return { provider: "local" as const, apiKey: "", model: `hf/model-${n++}`, messages: [{ role: "user" as const, content: "hi" }], ...over };
+  };
+  const roles = (body: Record<string, any>) => (body.messages as { role: string }[]).map((m) => m.role);
+
+  it("recognises templates' refusals, and not tool ones", () => {
+    for (const m of [
+      "API request failed (400): System role not supported",
+      "API request failed (500): Conversation roles must alternate user/assistant/user/assistant/...",
+      "After the optional system message, conversation roles must alternate user and assistant roles",
+      "System message must be at the beginning.",
+      'Error rendering prompt with jinja template: "Only user and assistant roles are supported!"',
+    ])
+      expect(templateRefused(m), m).toBe(true);
+    for (const m of ["tools param requires --jinja flag", "model not found", "Unrecognized request argument: reasoning_effort"])
+      expect(templateRefused(m), m).toBe(false);
+  });
+
+  it("sends the same text without a system message or repeated turns, and remembers", async () => {
+    const opts = local({
+      messages: [
+        { role: "system", content: "Rules." },
+        { role: "user", content: "One" },
+        { role: "user", content: "Two" },
+        { role: "assistant", content: "Reply" },
+        { role: "user", content: "Three" },
+      ],
+    });
+    replies.push(errorResponse(400, "System role not supported"), openAiText("ok"), openAiText("again"));
+    expect(await complete(opts)).toBe("ok");
+    expect(roles(sent[0])).toEqual(["system", "user", "user", "assistant", "user"]);
+    expect(roles(sent[1])).toEqual(["user", "assistant", "user"]);
+    expect(sent[1].messages[0].content).toBe("Rules.\n\n---\n\nOne\n\nTwo");
+    await complete(opts);
+    expect(roles(sent[2])).toEqual(["user", "assistant", "user"]);
+  });
+
+  it("starts with the user even when older turns were dropped", () => {
+    expect(plainShaped([{ role: "system", content: "R" }, { role: "assistant", content: "A" }, { role: "user", content: "B" }])).toEqual([
+      { role: "user", content: "R" },
+      { role: "assistant", content: "A" },
+      { role: "user", content: "B" },
+    ]);
+  });
+
+  it("acts on an error sent inside the stream, and reports one it can't fix", async () => {
+    replies.push(sse({ error: { message: "Error rendering prompt with jinja template" } }), openAiText("ok"));
+    expect(await complete(local({ messages: [{ role: "system", content: "R" }, { role: "user", content: "hi" }] }))).toBe("ok");
+    replies.push(sse({ choices: [{ delta: { content: "Half an ans" } }] }, { error: { message: "out of memory" } }));
+    await expect(complete(local())).rejects.toThrow(/local server reported a problem: out of memory/);
+  });
+
+  it("shortens the reply when vLLM says the window is full", async () => {
+    replies.push(errorResponse(400, "This model's maximum context length is 8192 tokens and your request has 7000 input tokens"), openAiText("ok"));
+    expect(await complete(local())).toBe("ok");
+    expect(sent[1].max_tokens).toBe(8192 - 7000 - 16);
+  });
+
+  it("counts the tools it sends against the window", async () => {
+    replies.push(openAiText("a"), openAiText("b"));
+    const tools = [{ name: "t", description: "d".repeat(17_500), parameters: {} }];
+    await complete(local());
+    await complete(local({ tools }));
+    expect(sent[0].max_tokens).toBe(4096);
+    expect(sent[1].max_tokens).toBeLessThan(3000);
+  });
+
+  it("takes reasoning with no opening tag out of the answer, and expects it next time", async () => {
+    const opts = local();
+    const bare = () =>
+      sse(
+        { choices: [{ delta: { content: "Okay, two plus" } }] },
+        { choices: [{ delta: { content: " two.</thi" } }] },
+        { choices: [{ delta: { content: "nk>" } }] },
+        { choices: [{ delta: { content: "\n\nIt's 4." } }] },
+        { choices: [{ finish_reason: "stop" }] },
+        "[DONE]"
+      );
+    replies.push(bare(), bare(), openAiText("Straight answer."));
+    let thought = "";
+    expect(await complete({ ...opts, onReasoning: (r) => (thought = r) })).toBe("It's 4.");
+    expect(thought).toBe("Okay, two plus two.");
+    // Known now: nothing of the reasoning is ever shown as the answer.
+    let dropped = 0;
+    expect(await complete({ ...opts, onReasoning: (r) => (thought = r), onDiscard: () => dropped++ })).toBe("It's 4.");
+    expect(dropped).toBe(0);
+    expect(thought).toBe("Okay, two plus two.");
+    // And a reply without any isn't lost.
+    expect(await complete({ ...opts, onReasoning: (r) => (thought = r) })).toBe("Straight answer.");
+    expect(thought).toBe("");
+  });
+
+  it("reads other models' reasoning marks", async () => {
+    for (const text of ["[THINK]hm[/THINK]Yes", "<|channel>thought\nhm<channel|>Yes", "<seed:think>hm</seed:think>Yes"]) {
+      replies.push(openAiText(text));
+      expect(await complete(local())).toBe("Yes");
+      expect(stripThinking(text)).toBe("Yes");
+    }
   });
 });

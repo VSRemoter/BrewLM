@@ -106,6 +106,12 @@ export interface AccountInfo {
   interval?: "month" | "year" | null;
   /** Whether BrewLM AI and the Pro and Max plans are offered to this account (the server's for-sale switch). */
   aiForSale?: boolean;
+  /**
+   * Paid plans: what "Get a refund" does now. full: refunds everything at once
+   * (until `until`); ask: sends a request to BrewLM; asked: one is waiting;
+   * none: nothing was paid. Missing on older servers, which can't cancel either.
+   */
+  refund?: { kind: "full" | "ask" | "asked" | "none"; until: number | null } | null;
 }
 
 export type PaidPlan = "sync" | "plus" | "pro" | "max";
@@ -189,6 +195,8 @@ const LOCAL_SETTINGS = new Set([
   "localEmbedBaseUrl",
   "localEmbedKey",
   "localVisionModel",
+  "localVisionBaseUrl",
+  "localVisionKey",
   "localTtsBaseUrl",
   "localTtsEngine",
   "localTtsKey",
@@ -214,6 +222,8 @@ const LOCAL_SETTINGS = new Set([
   "animateBackgrounds",
   // The Dock icon is this computer's.
   "appIcon",
+  // Whether this install has seen the tour (tour.ts).
+  "tour",
 ]);
 const LOCAL_SETTING_PREFIXES = ["condense."]; // per-notebook caches, rebuilt on demand
 const API_KEY_SETTINGS = new Set([
@@ -1579,6 +1589,24 @@ export async function buyAiTopup(): Promise<void> {
   if (!account) throw new Error("Sign in first.");
   const { url } = await accountApi<{ url: string }>("/v1/billing/checkout", "POST", { plan: "topup" }, account.session);
   await platform.openUrl(url);
+}
+
+/** Stop the plan renewing (it stays until the period ends), or undo that. */
+export async function cancelPlan(resume = false): Promise<void> {
+  if (!account) throw new Error("Sign in first.");
+  await accountApi("/v1/billing/cancel", "POST", { resume }, account.session);
+  await refreshAccount().catch(() => {});
+}
+
+/**
+ * Ask for a refund. "refunded": all of it is on its way back and the plan has
+ * ended; "asked": BrewLM will answer by email.
+ */
+export async function requestRefund(): Promise<"refunded" | "asked"> {
+  if (!account) throw new Error("Sign in first.");
+  const { result } = await accountApi<{ result: "refunded" | "asked" }>("/v1/billing/refund", "POST", undefined, account.session);
+  await refreshAccount().catch(() => {});
+  return result;
 }
 
 /** Change plan, card or cancel: opens Polar's billing page in the browser. */

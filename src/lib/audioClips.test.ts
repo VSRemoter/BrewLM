@@ -34,6 +34,30 @@ describe("sniffAudio", () => {
 });
 
 describe("parseWav", () => {
+  it("reads the other sample formats models write: 24 and 32-bit, and float", () => {
+    const make = (format: number, bits: number, put: (v: DataView, at: number, i: number) => void) => {
+      const w = bits / 8;
+      const bytes = new Uint8Array(44 + 2 * w);
+      bytes.set(wav([]).subarray(0, 44));
+      const v = new DataView(bytes.buffer);
+      v.setUint16(20, format, true);
+      v.setUint16(34, bits, true);
+      v.setUint32(40, 2 * w, true);
+      for (const i of [0, 1]) put(v, 44 + i * w, i);
+      return bytes;
+    };
+    const want = [0.5, -0.5];
+    expect([...parseWav(make(3, 32, (v, at, i) => v.setFloat32(at, want[i], true))).samples]).toEqual(want);
+    expect([...parseWav(make(1, 32, (v, at, i) => v.setInt32(at, want[i] * 2 ** 31, true))).samples]).toEqual(want);
+    const b24 = (v: DataView, at: number, i: number) => {
+      const x = want[i] * 2 ** 23;
+      v.setUint16(at, x & 0xffff, true);
+      v.setInt8(at + 2, x >> 16);
+    };
+    expect([...parseWav(make(1, 24, b24)).samples]).toEqual(want);
+    expect(() => parseWav(make(2, 16, () => {}))).toThrow(/can't read/);
+  });
+
   it("reads mono 16-bit PCM and its rate", () => {
     const { samples, rate } = parseWav(wav([0, 16384, -32768], { rate: 22050 }));
     expect(rate).toBe(22050);
@@ -52,8 +76,8 @@ describe("parseWav", () => {
 
   it("refuses formats it can't read", () => {
     const bytes = wav([1, 2]);
-    new DataView(bytes.buffer).setUint16(34, 8, true); // 8-bit
-    expect(() => parseWav(bytes)).toThrow(/16-bit/);
+    new DataView(bytes.buffer).setUint16(34, 12, true); // 12-bit
+    expect(() => parseWav(bytes)).toThrow(/can't read/);
   });
 });
 

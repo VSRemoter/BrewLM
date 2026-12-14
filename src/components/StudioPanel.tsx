@@ -19,7 +19,7 @@ import {
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { mediaExt } from "../lib/blobs";
 import { ARTIFACT_KIND_ICON } from "./sourceIcons";
-import { addArtifact, addSource, deleteArtifact, renameArtifact, setArtifactPinned, updateArtifact } from "../lib/db";
+import { addArtifact, addSource, deleteArtifact, renameArtifact, setArtifactPinned, sourceText, updateArtifact } from "../lib/db";
 import { complete, isAbortError, type StreamUsage } from "../lib/llm";
 import { indexSource, isRetrievable } from "../lib/rag";
 import { deckSystemPrompts, studioSystemPrompt } from "../lib/studioGrounding";
@@ -38,6 +38,7 @@ import { reviseOutput, revoiced } from "../lib/revise";
 import { writeInParts } from "../lib/longWrite";
 import { deepResearch } from "../lib/research";
 import { activeKey, noKeyMessage } from "../lib/settings";
+import { askForAi } from "../lib/tour";
 import { aiBlock } from "../lib/brewlmAi";
 import { AiBlockedNotice } from "./settings/BrewLmAi";
 import {
@@ -141,7 +142,7 @@ Return ONLY a JSON array, no commentary, shaped exactly like:
     icon: GraduationCap,
     prompt: `Create an 8-question multiple-choice quiz covering the most important concepts in my sources.
 Return ONLY a JSON array, no commentary, shaped exactly like:
-[{"question": "...", "options": ["A", "B", "C", "D"], "answerIndex": 0, "explanation": "why the answer is correct"}]`,
+[{"question": "the question", "options": ["first answer", "second answer", "third answer", "fourth answer"], "answer": "the correct answer, copied exactly from options", "explanation": "why the answer is correct"}]`,
   },
   {
     kind: "mindmap",
@@ -164,6 +165,8 @@ export interface StudioPanelHandle {
   run: (cmd: StudioCommand) => Promise<string>;
   /** Open an output (⌘K). */
   open: (a: Artifact) => void;
+  /** Back to the tools and saved outputs. */
+  close: () => void;
 }
 
 const StudioPanel = forwardRef<
@@ -318,7 +321,7 @@ const StudioPanel = forwardRef<
   ): Promise<string> => {
     setError(null);
     if (!activeKey(settings)) {
-      onOpenSettings();
+      askForAi(settings.provider, onOpenSettings);
       return noKeyMessage(settings, true);
     }
     let usedSources: Source[];
@@ -367,6 +370,7 @@ const StudioPanel = forwardRef<
         const deck = await writeDeck({
           kind: tool.kind,
           prompt,
+          sources: usedSources.map((s) => ({ title: s.title, text: sourceText(s) })),
           system: (i) => (segments ? segments(i) : groundedSystem(usedSources, base, { onPhase: job.setPhase, signal: job.signal })),
           ask,
           onPhase: job.setPhase,
@@ -404,7 +408,7 @@ const StudioPanel = forwardRef<
 
   const canGenerate = (): string | null => {
     if (!activeKey(settings)) {
-      onOpenSettings();
+      askForAi(settings.provider, onOpenSettings);
       return "no-key";
     }
     if (textSources.length === 0) {
@@ -563,8 +567,8 @@ const StudioPanel = forwardRef<
     const page = parseInteractive(a.data);
     if (!page) return "This page's data looks malformed.";
     if (!activeKey(settings)) {
-      onOpenSettings();
-      return noKeyMessage(settings);
+      askForAi(settings.provider, onOpenSettings);
+      return noKeyMessage(settings, true);
     }
     const job = startStudioJob(notebookId, "interactive", a.title, "Fixing the page…");
     const meter = newUsageMeter();
@@ -606,7 +610,7 @@ const StudioPanel = forwardRef<
     setDocumentOpen(false);
     setError(null);
     if (!activeKey(settings)) {
-      onOpenSettings();
+      askForAi(settings.provider, onOpenSettings);
       return noKeyMessage(settings, true);
     }
     const info = DOC_FORMAT_INFO[opts.format];
@@ -696,8 +700,8 @@ const StudioPanel = forwardRef<
         audio = result.audio;
         note = result.note;
         if (audio) {
-          const v = voiceUsed(settings);
-          meterVoice(meter, v.provider, v.model);
+          const v = voiceUsed(settings, turns);
+          meterVoice(meter, v.provider, result.model ?? v.model);
         }
       } catch (e) {
         if (isAbortError(e) || job.signal.aborted) throw e;
@@ -729,7 +733,7 @@ const StudioPanel = forwardRef<
     setResearchOpen(false);
     setError(null);
     if (!activeKey(settings)) {
-      onOpenSettings();
+      askForAi(settings.provider, onOpenSettings);
       return noKeyMessage(settings, true);
     }
     const job = startStudioJob(notebookId, "research", title, "Planning searches…");
@@ -805,7 +809,7 @@ const StudioPanel = forwardRef<
       const title = replace ? a.title : `${a.title} (revised)`;
       throwIfCancelled(ctrl.signal);
       if (reAudio && revoiced(a, data)) {
-        const v = voiceUsed(settings);
+        const v = voiceUsed(settings, JSON.parse(data).script);
         meterVoice(meter, v.provider, v.model);
       }
       if (replace) {
@@ -899,6 +903,10 @@ const StudioPanel = forwardRef<
     ref,
     (): StudioPanelHandle => ({
       open: (a) => viewArtifact(a),
+      close: () => {
+        setViewing(null);
+        setDrawing(null);
+      },
       run: async (cmd) => {
         switch (cmd.tool) {
           case "flashcards": {
@@ -964,6 +972,7 @@ const StudioPanel = forwardRef<
         hidden ? "hidden" : "flex"
       }`}
       style={{ width }}
+      data-tour={reading ? "output" : "studio"}
     >
       {/* An opened output takes over the panel; Minimize brings the tools back. */}
       {viewing ? (
@@ -1242,6 +1251,7 @@ const StudioPanel = forwardRef<
                   return (
                     <div
                       key={a.id}
+                      data-tour="saved"
                       className="group flex w-full items-center gap-2.5 rounded-lg px-2 py-2 transition-colors hover:bg-hover-soft"
                     >
                       <button

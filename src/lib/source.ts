@@ -430,7 +430,11 @@ export function decodeHtml(bytes: Uint8Array, contentType: string): string {
 export function sourcePreview(content: string, max = 90): string {
   // Only the opening is shown, so only the opening is cleaned up: the Sources
   // list renders often, and a textbook is millions of characters.
-  const t = content.slice(0, max * 8).replace(/\s+/g, " ").trim();
+  const opening = content.slice(0, max * 8);
+  // Markdown headings are left out (the first one usually repeats the title),
+  // unless there's nothing else.
+  const flat = (s: string) => s.replace(/\s+/g, " ").trim();
+  const t = flat(opening.replace(/^#{1,6}\s.*$/gm, "")) || flat(opening.replace(/^#{1,6}\s+/gm, ""));
   return t.length > max ? t.slice(0, max) + "…" : t;
 }
 

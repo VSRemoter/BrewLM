@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildKeywordIndex, decodeVector, encodeVector } from "./keywordIndex";
+import { buildKeywordIndex, decodeVector, encodeVector, tokenize } from "./keywordIndex";
 import { ALL_NOTEBOOKS } from "./fixtures/notebooks";
 
 vi.mock("../platform", () => ({ platform: {} }));
@@ -45,6 +45,28 @@ describe("keyword index", () => {
     const now = performance.now() - t;
     console.info(`keyword search, ${rows.length} passages: ${old.toFixed(0)} ms before, ${now.toFixed(1)} ms with the kept index`);
     expect(now).toBeLessThan(old / 3);
+  });
+});
+
+describe("words in any language", () => {
+  it("keeps English as it was", () => {
+    expect(tokenize("The Calloway rule, §4.2: don't a b")).toEqual(["the", "calloway", "rule", "don"]);
+    expect(tokenize("The Calloway rule, 42")).toEqual(["the", "calloway", "rule", "42"]);
+  });
+
+  it("finds accented words with or without their accents, and other alphabets", () => {
+    expect(tokenize("Le Résumé")).toEqual(["le", "resume"]);
+    expect(tokenize("Ошибка первого рода")).toEqual(["ошибка", "первого", "рода"]);
+    expect(tokenize("한국어 문법")).toEqual(["한국어", "문법"]);
+    expect(tokenize("de\uFB01nition")).toEqual(["definition"]);
+  });
+
+  it("searches scripts written without spaces", () => {
+    expect(tokenize("光合作用ATP")).toEqual(["atp", "光合", "合作", "作用"]);
+    const index = buildKeywordIndex(["细胞呼吸发生在线粒体。", "光合作用发生在叶绿体。", "The mitochondrion."]);
+    const s = index.score("什么是光合作用？");
+    expect(s[1]).toBeGreaterThan(s[0]);
+    expect(s[2]).toBe(0);
   });
 });
 

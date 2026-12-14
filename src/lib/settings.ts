@@ -26,11 +26,11 @@ import type {
 } from "./types";
 import { loadOpenRouterCatalog } from "./modelLimits";
 import { parseRouting, serializeRouting } from "./routing";
-import { aiConfigNow, brewlmChatModels, brewlmSession } from "./brewlmAi";
+import { aiConfigNow, brewlmChatModels, brewlmSession, currentBrewlmModel } from "./brewlmAi";
 import { getSyncStatus } from "./sync";
 
 const DEFAULT_MODELS: Record<Provider, string> = {
-  brewlm: "z-ai/glm-5.3-flash",
+  brewlm: "deepseek/deepseek-v4.1-flash-1214",
   openrouter: "openai/gpt-4o-mini",
   openai: "gpt-4o-mini",
   anthropic: "claude-haiku-4-5-20251001",
@@ -254,6 +254,8 @@ const SERIALIZERS: { [K in keyof Settings]: (s: Settings) => string } = {
   localEmbedKey: (s) => s.localEmbedKey,
   localContext: (s) => String(s.localContext),
   localVisionModel: (s) => s.localVisionModel,
+  localVisionBaseUrl: (s) => s.localVisionBaseUrl,
+  localVisionKey: (s) => s.localVisionKey,
   visionRunsOn: (s) => (s.visionRunsOn === "auto" ? "" : s.visionRunsOn),
   transcribeRunsOn: (s) => (s.transcribeRunsOn === "auto" ? "" : s.transcribeRunsOn),
   localSttEngine: (s) => s.localSttEngine,
@@ -336,7 +338,7 @@ export async function loadSettings(): Promise<Settings> {
     localVisionModel, visionRunsOn, transcribeRunsOn, localTtsBaseUrl, localTtsKey,
     localSttBaseUrl, localSttKey, localSttModel, searchService, searxngUrl, braveKey, tavilyKey,
     imageRunsOn, localImageBaseUrl, localImageKey, localImageModel, localImageApi,
-    localSttEngine, builtinWhisperModel, localEmbedBaseUrl, localEmbedKey, localImageWorkflow, localTtsEngine,
+    localSttEngine, builtinWhisperModel, localEmbedBaseUrl, localEmbedKey, localVisionBaseUrl, localVisionKey, localImageWorkflow, localTtsEngine,
     animateBackgrounds, look, myLooks, appIcon, agentTools, agentStudio, chatQuotes, showChatQuotes,
     figureReading, keepOriginalAudio,
   ] = await Promise.all([
@@ -403,6 +405,8 @@ export async function loadSettings(): Promise<Settings> {
     getSetting("builtinWhisperModel"),
     getSetting("localEmbedBaseUrl"),
     getSetting("localEmbedKey"),
+    getSetting("localVisionBaseUrl"),
+    getSetting("localVisionKey"),
     getSetting("localImageWorkflow"),
     getSetting("localTtsEngine"),
     getSetting("animateBackgrounds"),
@@ -469,6 +473,8 @@ export async function loadSettings(): Promise<Settings> {
     localEmbedKey,
     localContext: parseLocalContext(localContext),
     localVisionModel: localVisionModel.trim(),
+    localVisionBaseUrl: localVisionBaseUrl.trim(),
+    localVisionKey,
     visionRunsOn: parseRunsOn(visionRunsOn),
     transcribeRunsOn: parseRunsOn(transcribeRunsOn),
     // Unset: a server someone already set up keeps working; otherwise built in.
@@ -477,7 +483,8 @@ export async function loadSettings(): Promise<Settings> {
     localSttBaseUrl,
     localSttKey,
     localSttModel: localSttModel.trim(),
-    model: safeModel,
+    // A BrewLM AI model that's no longer offered moves to its tier's current one.
+    model: provider === "brewlm" ? currentBrewlmModel(safeModel) : safeModel,
     theme: safeTheme,
     font: safeFont,
     customBg: normalizeHex(customBg) ?? DEFAULT_CUSTOM_BG,
@@ -612,6 +619,8 @@ export async function patchSettings(patch: Partial<Settings>): Promise<void> {
 
 /** What to tell someone whose provider isn't set up: a key, or (BrewLM AI) a sign-in. */
 export function noKeyMessage(s: Settings, opened = false): string {
+  // Opened: the "Turn on the AI" dialog is up (tour.ts askForAi); a local server is set up in Settings.
+  if (opened && s.provider !== "local") return "Turn on the AI first. I opened the setup for you.";
   const tail = opened ? " — I opened it for you." : ".";
   return s.provider === "brewlm"
     ? `BrewLM AI needs your BrewLM account: sign in under Settings → Sync${tail}`

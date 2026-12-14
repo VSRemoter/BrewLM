@@ -4,5 +4,7 @@
 <dict>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>BrewLM uses the microphone when you press Record in Sources, so your recording can be transcribed into your notebook.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>BrewLM connects to AI servers you run on your own network, such as Ollama or vLLM on another computer, when you enter their address in Settings.</string>
 </dict>
 </plist>

@@ -41,7 +41,7 @@ import {
   updateFolderDetails,
   updateNotebookDetails,
 } from "./lib/db";
-import { loadSettings } from "./lib/settings";
+import { activeKey, loadSettings } from "./lib/settings";
 import { applyAppearance } from "./lib/look";
 import { applyAppIcon } from "./lib/appIcon";
 import { setSmoothScroll } from "./lib/smoothScroll";
@@ -52,6 +52,11 @@ import { AudioPlayerProvider, MiniPlayerDock } from "./components/AudioPlayer";
 import { confirmAction, ConfirmHost } from "./components/ConfirmDialog";
 import { RecorderChip } from "./components/LectureRecorder";
 import { bootDone, bootStep } from "./lib/boot";
+import { beginStops, closeAiSetup, ensureSample, getTour, skipTour, startTourAtLaunch, useTour } from "./lib/tour";
+import type { TourGoal } from "./lib/tourSamples";
+import AiSetup from "./components/tour/AiSetup";
+import TourGuide from "./components/tour/TourGuide";
+import Welcome from "./components/tour/Welcome";
 
 export default function App() {
   const [ready, setReady] = useState(false);
@@ -62,6 +67,7 @@ export default function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const tour = useTour();
   const tabs = useTabs();
   const busy = useBusyNotebooks();
   /** Phones and upright tablets: no tab strip, one notebook loaded at a time. */
@@ -85,6 +91,7 @@ export default function App() {
       const mod = e.metaKey || e.ctrlKey;
       if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        if (getTour().view.at === "welcome") return;
         setSwitcherOpen((o) => !o);
         return;
       }
@@ -173,11 +180,16 @@ export default function App() {
         setSettings(s);
         bootStep("Loading your notebooks");
         await refresh();
-        setReady(true);
-        bootDone();
         // Arrived through a shared link (web app: /s/<id>#<key>): open it, and
         // take the key out of the address bar and history.
         const link = parseShareUrl(window.location.href);
+        // Someone new: the welcome, unless they came for a shared notebook.
+        const library = await Promise.all([listNotebooks(), listTrashedNotebooks(), listFolders()]);
+        await startTourAtLaunch({ empty: library.every((l) => l.length === 0) && !activeKey(s), hold: !!link }).catch((e) =>
+          console.warn("tour:", e)
+        );
+        setReady(true);
+        bootDone();
         if (link) {
           window.history.replaceState(null, "", "/");
           setLinkDialog({ initial: link });
@@ -214,6 +226,16 @@ export default function App() {
       }
     })();
   }, [refresh, reloadSettings]);
+
+  // Left the notebook the tour is in (another tab, the homepage, the Trash):
+  // the tour ends there. A moment's grace, while a new notebook is opening.
+  const tourNotebook = tour.view.at === "stop" || tour.view.at === "add" ? tour.view.notebookId : null;
+  const tourLost = tourNotebook !== null && tabs.active !== tourNotebook;
+  useEffect(() => {
+    if (!tourLost) return;
+    const t = setTimeout(() => void skipTour(), 800);
+    return () => clearTimeout(t);
+  }, [tourLost]);
 
   if (fatal) {
     return (
@@ -265,6 +287,15 @@ export default function App() {
     if (color) await setNotebookColor(nb.id, color);
     await refresh();
     openTab(nb.id);
+    return nb.id;
+  };
+
+  /** The tour's sample notebook, opened with the walk-through on it. Never uploaded by Sync. */
+  const startStops = async (goal: TourGoal) => {
+    const id = await ensureSample(goal, platform.kind === "desktop");
+    await refresh();
+    openTab(id);
+    beginStops(id);
   };
 
   return (
@@ -301,7 +332,7 @@ export default function App() {
             }
           />
         )}
-        <div className="relative min-h-0 flex-1">
+        <div className="relative min-h-0 flex-1" inert={tour.view.at === "welcome"}>
         {mounted.map((id) => {
           const nb = byId.get(id);
           if (!nb) return null;
@@ -334,6 +365,8 @@ export default function App() {
             folders={folders}
             updateInfo={updateInfo}
             onDismissUpdate={() => setUpdateInfo(null)}
+            aiOn={!!activeKey(settings)}
+            onScreen={active === null && tour.view.at !== "welcome"}
             trashRetentionDays={settings.trashRetentionDays}
             animateCovers={settings.animateBackgrounds && active === null}
             onOpen={(id, background) => openTab(id, background)}
@@ -464,6 +497,26 @@ export default function App() {
               setSettingsOpen(true);
             }}
           />
+        )}
+
+        {tour.view.at === "welcome" && (
+          <Welcome
+            settings={settings}
+            onSettingsChanged={reloadSettings}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onStart={startStops}
+          />
+        )}
+        {tourNotebook && !tourLost && <TourGuide key={tourNotebook} settings={settings} onCreate={(title) => createAndOpen(title)} />}
+        {tour.aiSetup && (
+          <Modal title="Turn on the AI" size="lg" onClose={closeAiSetup}>
+            <AiSetup
+              settings={settings}
+              onSettingsChanged={reloadSettings}
+              onOpenSettings={() => setSettingsOpen(true)}
+              intro="BrewLM keeps your notebooks, and an AI service writes the answers. Choose the one you'd like to use."
+            />
+          </Modal>
         )}
 
         {settingsOpen && (

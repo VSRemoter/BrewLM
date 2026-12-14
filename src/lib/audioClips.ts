@@ -21,8 +21,9 @@ function ascii(b: Uint8Array, at: number, n: number): string {
 }
 
 /**
- * 16-bit PCM WAV → mono float samples and their rate. Stereo is averaged.
- * Throws on anything else (float, 8-bit, compressed).
+ * WAV → mono float samples and their rate: PCM of 8 to 32 bits or 32-bit
+ * float (what models' own tools write). Stereo is averaged. Throws on
+ * anything else (compressed).
  */
 export function parseWav(bytes: Uint8Array): { samples: Float32Array; rate: number } {
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -40,24 +41,38 @@ export function parseWav(bytes: Uint8Array): { samples: Float32Array; rate: numb
       channels = v.getUint16(body + 2, true);
       rate = v.getUint32(body + 4, true);
       bits = v.getUint16(body + 14, true);
+      // Extensible: the real format leads the sub-format field, when it's there.
+      if (format === 0xfffe) format = size >= 26 && v.getUint16(body + 24, true) === 3 ? 3 : 1;
     } else if (id === "data") {
       // Streaming servers write 0 or 0xFFFFFFFF when they don't know the length yet.
       if (size === 0 || body + size > bytes.length) size = bytes.length - body;
-      // 1 = PCM; 0xFFFE = extensible, which servers use for plain PCM too.
-      if ((format !== 1 && format !== 0xfffe) || bits !== 16 || channels < 1)
-        throw new Error("the speech server sent a WAV format BrewLM can't read (only 16-bit PCM)");
-      const frames = Math.floor(size / (2 * channels));
+      // 1 = PCM, 3 = float.
+      const read = channels < 1 ? null : sampleReader(v, format, bits);
+      if (!read) throw new Error("the speech server sent a WAV format BrewLM can't read (only PCM and 32-bit float)");
+      const width = bits / 8;
+      const frames = Math.floor(size / (width * channels));
       const samples = new Float32Array(frames);
       for (let i = 0; i < frames; i++) {
         let sum = 0;
-        for (let c = 0; c < channels; c++) sum += v.getInt16(body + (i * channels + c) * 2, true);
-        samples[i] = sum / channels / 32768;
+        for (let c = 0; c < channels; c++) sum += read(body + (i * channels + c) * width);
+        samples[i] = sum / channels;
       }
       return { samples, rate };
     }
     off = body + size + (size % 2); // chunks are word-aligned
   }
   throw new Error("the speech server sent a WAV file with no audio in it");
+}
+
+/** Reads one sample as −1…1 in a WAV sample format, or null when it's one BrewLM doesn't know. */
+function sampleReader(v: DataView, format: number, bits: number): ((at: number) => number) | null {
+  if (format === 3) return bits === 32 ? (at) => v.getFloat32(at, true) : null;
+  if (format !== 1) return null;
+  if (bits === 8) return (at) => (v.getUint8(at) - 128) / 128;
+  if (bits === 16) return (at) => v.getInt16(at, true) / 32768;
+  if (bits === 24) return (at) => ((v.getInt8(at + 2) << 16) | v.getUint16(at, true)) / 8388608;
+  if (bits === 32) return (at) => v.getInt32(at, true) / 2147483648;
+  return null;
 }
 
 /** Many mono float clips → one. */

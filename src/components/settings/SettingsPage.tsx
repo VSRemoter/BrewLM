@@ -28,6 +28,7 @@ import {
   type SettingHit,
 } from "../../lib/settingsIndex";
 import { loadSettings, patchSettings } from "../../lib/settings";
+import { replayTour } from "../../lib/tour";
 import type { Settings } from "../../lib/types";
 import type { UpdateInfo } from "../../lib/updates";
 import { platform } from "../../platform";
@@ -435,7 +436,15 @@ export default function SettingsPage({
                 {section === "sync" && <SyncSection />}
                 {section === "sharing" && <SharingSection />}
                 {section === "about" && (
-                  <AboutSection settings={settings} patch={patch} updateInfo={updateInfo} />
+                  <AboutSection
+                    settings={settings}
+                    patch={patch}
+                    updateInfo={updateInfo}
+                    onTour={() => {
+                      onClose();
+                      replayTour();
+                    }}
+                  />
                 )}
               </div>
             ) : (

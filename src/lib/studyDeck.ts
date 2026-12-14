@@ -9,7 +9,8 @@
  * Shared by the Studio panel and phone jobs (jobRunner.ts); they pass in how
  * to ground and how to call the model, so cost metering stays theirs.
  */
-import { extractJson } from "./llm";
+import { isMarked, SOURCE_FIELD, SOURCE_FIELD_PLAIN, trueSources } from "./citePlaces";
+import { extractJson, stripThinking } from "./llm";
 import type { Flashcard, QuizQuestion } from "./types";
 
 export type DeckKind = "flashcards" | "quiz";
@@ -33,6 +34,79 @@ export function deckCount(prompt: string): number | null {
 const norm = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 const keyOf = (kind: DeckKind, it: DeckItem) => norm(kind === "flashcards" ? (it as Flashcard).front : (it as QuizQuestion).question);
 
+/**
+ * The items in a reply. One slip in the JSON (each card in its own brackets, a
+ * stray comma or bracket, one broken card), common from small local models,
+ * doesn't lose the reply: every complete {…} in it is read on its own.
+ */
+export function readItems(reply: string): unknown[] {
+  try {
+    const v: unknown = JSON.parse(extractJson(reply));
+    if (Array.isArray(v)) return v.flat();
+    // {"flashcards": [...]}
+    const inner = v && typeof v === "object" ? Object.values(v).find(Array.isArray) : undefined;
+    if (inner?.some((x: unknown) => x && typeof x === "object")) return inner;
+  } catch {
+    /* read piece by piece below */
+  }
+  const text = stripThinking(reply);
+  const out: unknown[] = [];
+  for (let at = text.indexOf("{"); at >= 0; at = text.indexOf("{", at)) {
+    const end = objectEnd(text, at);
+    try {
+      if (end < 0) throw new Error("unfinished");
+      out.push(JSON.parse(text.slice(at, end)));
+      at = end;
+    } catch {
+      at++;
+    }
+  }
+  return out;
+}
+
+/** Where the {…} starting at `start` ends, braces inside strings aside; -1 when it doesn't. */
+function objectEnd(text: string, start: number): number {
+  let depth = 0;
+  let quoted = false;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c === "\\") i++;
+      else if (c === '"') quoted = false;
+    } else if (c === '"') quoted = true;
+    else if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return i + 1;
+  }
+  return -1;
+}
+
+/** Options copied from the format's example (studio.ts) rather than written: "first answer", "...", or a bare A, B, C, D. */
+const isPlaceholder = (options: string[]) =>
+  options.every((o) => /^(?:[.…\s]+|(?:first|second|third|fourth) answer)$/i.test(o.trim())) || options.map((o) => o.trim()).join("") === "ABCD".slice(0, options.length);
+
+/** An option's words: no "b)" in front, no case, no doubled spaces or closing stop. */
+const words = (t: string) => t.trim().replace(/^\(?[A-H][.):]\s+/i, "").toLowerCase().replace(/\s+/g, " ").replace(/\.$/, "");
+
+/**
+ * Which option is right: the one the model copied out as the answer, else the
+ * letter its explanation names ("The answer is B, as…"), else its index.
+ * The formats ask for the answer's words only: asked for an index, small models
+ * write the right answer and then miscount its place (or just count up); a wrong
+ * key is the worst thing a quiz can teach.
+ */
+function answerOf(o: Record<string, unknown>, options: string[]): number {
+  if (typeof o.answer === "string" && o.answer.trim()) {
+    const said = o.answer;
+    const hits = options.flatMap((x, i) => (words(x) === words(said) ? [i] : []));
+    if (hits.length === 1) return hits[0];
+    const letter = /^\s*\(?([A-H])[).:]?\s*$/.exec(said.toUpperCase());
+    if (letter && letter[1].charCodeAt(0) - 65 < options.length) return letter[1].charCodeAt(0) - 65;
+  }
+  const named = typeof o.explanation === "string" ? /\banswer is:?\s*\(?([A-H])(?:[).,:;]|\s*$|\s+(?:because|as|since)\b)/.exec(o.explanation) : null;
+  if (named && named[1].charCodeAt(0) - 65 < options.length) return named[1].charCodeAt(0) - 65;
+  return Number(o.answerIndex);
+}
+
 /** Only well-formed items: a card needs both sides, a question 2+ options and a valid answer. */
 export function cleanItems(kind: DeckKind, raw: unknown): DeckItem[] {
   if (!Array.isArray(raw)) return [];
@@ -46,8 +120,8 @@ export function cleanItems(kind: DeckKind, raw: unknown): DeckItem[] {
         out.push({ front: o.front.trim(), back: o.back.trim(), ...(source ? { source } : {}) });
     } else {
       const options = Array.isArray(o.options) ? o.options.filter((x): x is string => typeof x === "string" && !!x.trim()) : [];
-      const answerIndex = Number(o.answerIndex);
-      if (typeof o.question === "string" && o.question.trim() && options.length >= 2 && Number.isInteger(answerIndex) && answerIndex >= 0 && answerIndex < options.length)
+      const answerIndex = answerOf(o, options);
+      if (typeof o.question === "string" && o.question.trim() && options.length >= 2 && !isPlaceholder(options) && Number.isInteger(answerIndex) && answerIndex >= 0 && answerIndex < options.length)
         out.push({
           question: o.question.trim(),
           options,
@@ -82,7 +156,7 @@ export function checkPrompt(kind: DeckKind, items: DeckItem[]): string {
   const fix =
     kind === "flashcards"
       ? `"back": "the corrected answer"`
-      : `"answerIndex": the correct option's index, "explanation": "the corrected explanation"`;
+      : `"answer": "the correct option, copied exactly", "explanation": "the corrected explanation"`;
   return `Below are ${items.length} ${what} written from the sources above, numbered from 0. A student will memorise them for an exam, so check each one against the sources:
 - "ok": the sources support it as written.
 - "fix": its answer is wrong, incomplete or misleading according to the sources — give the correction.
@@ -90,7 +164,7 @@ export function checkPrompt(kind: DeckKind, items: DeckItem[]): string {
 Return ONLY a JSON array with one entry per item, in order, shaped like:
 [{"i": 0, "verdict": "ok"}, {"i": 1, "verdict": "fix", ${fix}}, {"i": 2, "verdict": "drop"}]
 
-${JSON.stringify(items.map((it, i) => ({ i, ...it })))}`;
+${JSON.stringify(items.map((it, i) => ({ i, ...it, ...("options" in it ? { answer: it.options[it.answerIndex], answerIndex: undefined } : {}) })))}`;
 }
 
 /** Apply the check's verdicts: corrections in, unsupported items out. Unreadable verdicts keep the item. */
@@ -114,7 +188,7 @@ export function applyCheck(kind: DeckKind, items: DeckItem[], raw: unknown): { i
         return;
       }
       const q = it as QuizQuestion;
-      const idx = Number(v.answerIndex);
+      const idx = kind === "quiz" ? answerOf(v, q.options) : -1;
       if (kind === "quiz" && Number.isInteger(idx) && idx >= 0 && idx < q.options.length) {
         out.push({ ...q, answerIndex: idx, ...(typeof v.explanation === "string" && v.explanation.trim() ? { explanation: v.explanation.trim() } : {}) });
         fixed++;
@@ -134,6 +208,8 @@ export interface DeckRun {
   system: (i: number, batches: number) => Promise<string>;
   /** One model call: system + user prompt → reply. */
   ask: (system: string, prompt: string) => Promise<string>;
+  /** What the deck is written from: a card can only cite these, and places they have. */
+  sources?: { title: string; text: string }[];
   onPhase?: (phase: string) => void;
   signal?: AbortSignal;
 }
@@ -154,6 +230,8 @@ export interface DeckResult {
 export async function writeDeck(run: DeckRun): Promise<DeckResult> {
   const want = deckCount(run.prompt);
   const size = BATCH_SIZE[run.kind];
+  // Sources with no pages aren't asked for one.
+  const base = run.sources && !isMarked(run.sources) ? run.prompt.replace(SOURCE_FIELD, SOURCE_FIELD_PLAIN) : run.prompt;
   const batches = want ? Math.max(1, Math.ceil(want / size)) : 1;
   const items: DeckItem[] = [];
   const seen = new Set<string>();
@@ -170,11 +248,11 @@ export async function writeDeck(run: DeckRun): Promise<DeckResult> {
     const where = batches > 1 ? ` (part ${Math.min(i + 1, batches)} of ${batches})` : "";
     run.onPhase?.(`Writing ${noun}${where}…`);
     const system = await run.system(part, batches);
-    const prompt = want ? batchPrompt(run.prompt, run.kind, n, items, { i: part, of: batches }) : run.prompt;
+    const prompt = want ? batchPrompt(base, run.kind, n, items, { i: part, of: batches }) : base;
     let batch: DeckItem[] = [];
     for (let attempt = 0; attempt < 2 && batch.length === 0; attempt++) {
       try {
-        batch = cleanItems(run.kind, JSON.parse(extractJson(await run.ask(system, prompt))));
+        batch = cleanItems(run.kind, readItems(await run.ask(system, prompt)));
       } catch (e) {
         if (e instanceof DOMException && e.name === "AbortError") throw e;
         batch = [];
@@ -189,7 +267,7 @@ export async function writeDeck(run: DeckRun): Promise<DeckResult> {
     if (batch.length === 0) continue;
     run.onPhase?.(`Checking answers against the sources${where}…`);
     try {
-      const checked = applyCheck(run.kind, batch, JSON.parse(extractJson(await run.ask(system, checkPrompt(run.kind, batch)))));
+      const checked = applyCheck(run.kind, batch, readItems(await run.ask(system, checkPrompt(run.kind, batch))));
       batch = checked.items;
       fixed += checked.fixed;
       dropped += checked.dropped;
@@ -200,7 +278,8 @@ export async function writeDeck(run: DeckRun): Promise<DeckResult> {
     items.push(...batch);
   }
   if (items.length === 0) throw new Error("The model returned an unexpected format. Try again.");
-  return { items: want ? items.slice(0, want) : items, fixed, dropped };
+  const cited = trueSources(items, run.sources ?? []);
+  return { items: want ? cited.slice(0, want) : cited, fixed, dropped };
 }
 
 /** " The answer check corrected 3 and dropped 1." — for the saved message; "" when it changed nothing. */

@@ -40,7 +40,7 @@ import type { Settings, Source, SourceChunk } from "./types";
 import { addUsage, newUsageAccumulator, recordAccumulated } from "./usage";
 import { withRetry } from "./retry";
 import { setSourceStatus, sourceStatus } from "./sourceStatus";
-import { buildKeywordIndex, decodeVector, encodeVector, type KeywordIndex } from "./keywordIndex";
+import { buildKeywordIndex, decodeVector, encodeVector, type KeywordIndex, tokenize } from "./keywordIndex";
 
 const CHUNK_SIZE = 1200;
 const CHUNK_OVERLAP = 150;
@@ -177,6 +177,60 @@ export function embedTargets(s: Settings): EmbedTarget[] {
   return targets;
 }
 
+/** The vectors in an embeddings reply, or null when it isn't one per text. */
+function readVectors(json: unknown, count: number): number[][] | null {
+  const data = (json as { data?: { embedding?: unknown }[] } | null)?.data;
+  return Array.isArray(data) && data.length === count && data.every((d) => Array.isArray(d?.embedding))
+    ? data.map((d) => d.embedding as number[])
+    : null;
+}
+
+/** Most texts one request to a local embedding server may carry, learned when it turned down more (url|model). */
+const localBatch = new Map<string, number>();
+/** A refusal that's about how much was sent, in the words servers use. */
+const TOO_MUCH = /batch|too (?:large|long|many)|maximum|exceed|context (?:length|size|window)|\btokens?\b/i;
+
+/**
+ * Embed on a local server. Servers and models differ in how much they take:
+ * Text Embeddings Inference allows 32 texts a request, and BERT-style models
+ * read 512 tokens, less than a passage in many languages. So a request turned
+ * down for its size is sent in halves, and a single text that's still too
+ * long is embedded by its opening part, rather than giving up on search by
+ * meaning altogether.
+ */
+async function embedLocal(texts: string[], t: EmbedTarget): Promise<number[][]> {
+  const id = `${t.url}|${t.model}`;
+  const most = localBatch.get(id) ?? texts.length;
+  if (texts.length > most) {
+    const out: number[][] = [];
+    for (let i = 0; i < texts.length; i += most) out.push(...(await embedLocal(texts.slice(i, i + most), t)));
+    return out;
+  }
+  const res = await platform.fetch(t.url, {
+    method: "POST",
+    headers: localHeaders(t.key),
+    body: JSON.stringify({ model: t.model, input: texts }),
+    connectTimeout: 30000,
+  });
+  if (res.ok) {
+    const vectors = readVectors(await res.json(), texts.length);
+    if (vectors) return vectors;
+    throw new Error("the embeddings service sent an unexpected answer");
+  }
+  const why = await res.text().catch(() => "");
+  if ([400, 413, 422, 500].includes(res.status) && (res.status === 413 || TOO_MUCH.test(why))) {
+    if (texts.length > 1) {
+      const half = Math.ceil(texts.length / 2);
+      const out = [...(await embedLocal(texts.slice(0, half), t)), ...(await embedLocal(texts.slice(half), t))];
+      // Only a limit on the number of texts is worth remembering; one long text says nothing about the rest.
+      if (/batch/i.test(why) && !/physical batch/i.test(why)) localBatch.set(id, Math.min(localBatch.get(id) ?? half, half));
+      return out;
+    }
+    if (texts[0].length > 400) return embedLocal([texts[0].slice(0, Math.floor(texts[0].length * 0.6))], t);
+  }
+  throw new Error(`HTTP ${res.status}`);
+}
+
 /**
  * Embed a batch of texts with the first target that answers. Throws the last
  * failure ("HTTP 429", a network error…) when none does, so the caller can
@@ -186,27 +240,20 @@ async function embedBatch(texts: string[], targets: EmbedTarget[]): Promise<numb
   let last: unknown = null;
   for (const t of targets) {
     try {
+      if (t.local) return await embedLocal(texts, t);
       const url = t.url;
       const res = await platform.fetch(url, {
         method: "POST",
-        headers: t.local ? localHeaders(t.key) : { "Content-Type": "application/json", Authorization: `Bearer ${t.key}` },
-        body: JSON.stringify(
-          t.local ? { model: t.model, input: texts } : { model: t.model, input: texts, dimensions: EMBED_DIMS }
-        ),
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${t.key}` },
+        body: JSON.stringify({ model: t.model, input: texts, dimensions: EMBED_DIMS }),
         connectTimeout: 30000,
       });
       if (!res.ok) {
         last = new Error(`HTTP ${res.status}`);
         continue;
       }
-      const json = (await res.json()) as { data?: { embedding?: unknown }[] };
-      if (
-        Array.isArray(json.data) &&
-        json.data.length === texts.length &&
-        json.data.every((d) => Array.isArray(d?.embedding))
-      ) {
-        return json.data.map((d) => d.embedding as number[]);
-      }
+      const vectors = readVectors(await res.json(), texts.length);
+      if (vectors) return vectors;
       last = new Error("the embeddings service sent an unexpected answer");
     } catch (e) {
       last = e; // try the next target
@@ -278,10 +325,6 @@ function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
 }
 
 /* ------------------------------ BM25 fallback ----------------------------- */
-
-function tokenize(t: string): string[] {
-  return t.toLowerCase().match(/[a-z0-9]{2,}/g) ?? [];
-}
 
 function bm25Scores(docs: string[], query: string): number[] {
   const qTerms = [...new Set(tokenize(query))];

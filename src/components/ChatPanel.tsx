@@ -66,7 +66,7 @@ import {
   sourceText,
   type SavedStep,
 } from "../lib/db";
-import { agentChat, agentInstructions, chatToolset, sumUsage, type AgentRun, type AgentStep, type Approval } from "../lib/agent";
+import { agentChat, agentInstructions, chatToolset, sourceShare, sumUsage, type AgentRun, type AgentStep, type Approval } from "../lib/agent";
 import {
   BackgroundError,
   BG_IMAGE_EXTENSIONS,
@@ -101,6 +101,7 @@ import {
 } from "../lib/mentions";
 import { canPrewarm, isAbortError, prewarmCache, type LlmMessage, type StreamUsage } from "../lib/llm";
 import { citeTargetOf, linkCitations, type CiteTarget } from "../lib/citations";
+import { citeRule, placesOfSource, type Places } from "../lib/citePlaces";
 import { chatExcerpts, excerptCap, wholeNotebookLimit } from "../lib/chatExcerpts";
 import { aiBlock, AI_TIERS, brewlmModelLabel, costLabel, costVsFast, loadAiConfig, TIER_DESCRIPTIONS } from "../lib/brewlmAi";
 import { AiBlockedNotice, BrewLmUsageRing } from "./settings/BrewLmAi";
@@ -180,6 +181,7 @@ import type { Artifact, ChatMessage, Folder, Settings, Source, Thinking } from "
 import { BrewingStatus, IconButton } from "./ui";
 import { addQuote, parseQuoteArg, pickQuote, QUOTE_AUTHOR_MAX, QUOTE_LIMIT, QUOTE_TEXT_MAX, type ChatQuote } from "../lib/quotes";
 import { openSettingsAt } from "../lib/settingsNav";
+import { askForAi, openAiSetup } from "../lib/tour";
 import { CHAT_QUOTES_ANCHOR } from "./settings/ChatQuotesCard";
 import { askPrompt, onAsk, type AskDetail } from "../lib/selectAsk";
 import { usePendingMessage } from "../lib/jump";
@@ -635,8 +637,11 @@ BrewLM is a private, local-first study workspace: your documents stay on your co
 Open **Settings** (gear icon, top right of any notebook):
 1. Pick a provider — **OpenAI**, **Anthropic**, or **OpenRouter** (one OpenRouter key gives you access to Claude, GPT, Gemini, Llama, DeepSeek and many more).
 2. Paste your API key. It is stored in the local database on your machine and is only sent to your chosen provider.
+   No key yet? **Turn on the AI** (at the top of the chat) signs you in to OpenRouter with your browser.
 3. Choose a model — or edit the model list to add/remove models.
 One key powers everything: chat, Studio tools, and web research.
+
+New here? Take the tour again from **Settings → About & Updates**.
 
 ## 2. Organize notebooks (homepage)
 - Create a **notebook** per class, project, or topic. Edit its title, description and cover anytime.
@@ -654,9 +659,9 @@ The **constitution** button adds a persona document — pick a template (Profess
 - **Drag files into the chat** to add them as sources and @-mention them automatically.
 - Keep several **chat threads** per notebook (Chats panel, bottom left): create, rename, delete, switch.
 - The AI can draw: ask for a mermaid flowchart, a diagram, or an SVG sketch and it renders inline.
-- **Look deeper**: in a notebook too big to send whole, the AI can search and read more of your sources before it answers (at most 3 extra rounds per message, counted in the reply's cost). Click **Looked deeper** above a reply to see what it searched and read. It can only read; it can't change or delete anything.
+- **Look deeper**: in a notebook too big to send whole, the AI can search and read more of your sources before it answers (at most 3 extra rounds per message, counted in the reply's cost on a cloud model). Click **Looked deeper** above a reply to see what it searched and read. It can only read; it can't change or delete anything.
 - **Study items from chat**: ask in your own words, e.g. "make me a hard quiz on chapter 3" or "flashcards on the NULL functions lessons". The AI sets it up and shows you a card with exactly what it will make; nothing is made until you click **Make it**, and it makes at most one per message. Flashcards, quizzes, mind maps and reports only (audio overviews and deep research stay in Studio). Not from the phone.
-- Both are cloud-model features, on by default; turn either off in Settings → AI Model → Response style.
+- Both are on by default; turn either off in Settings → AI Model → Response style. Local models need to be able to call tools, with a window of at least 16,384 tokens to look deeper and 8,192 for study items; the \`/quiz\`-style commands and Studio work with any model.
 
 ## 5. Studio (right panel)
 One click turns your sources into study materials. Every result is saved as an **artifact** you can reopen, **download** (.md / .mp3 / .wav), or **add back as a source**:
@@ -687,7 +692,7 @@ Type \`/\` in the composer to browse them (arrow keys + Enter).
 - \`/quote add "<quote>" — <author>\` — saves a quote to the list new, empty chats pick from, e.g. \`/quote add "Stay curious." — Anonymous\`. The author is optional. Up to ${QUOTE_LIMIT} quotes of ${QUOTE_TEXT_MAX} characters each. Edit, remove or turn them off in Settings → Appearance → New chat quotes.
 - \`/star\` — stars or un-stars this notebook (pinned order on the homepage).
 - \`/details [on|off]\` — shows or hides the token counts and cost under each AI reply and at the foot of each Studio output (e.g. "9.8k in · 637 out · $0.0042"). The cost is what OpenRouter billed; other providers show an estimate marked "~". Also in Settings → Appearance.
-- **Thinking effort** — the brain button beside Send in the chat box picks how hard reasoning models think before answering, app-wide: Auto (each model's own default), Low (faster and cheaper), Medium, or High (slower, better on hard questions). Models that don't reason ignore it, and local models don't show it. When it isn't Auto the button shows the level. Also in Settings → AI Model.
+- **Thinking effort** — the brain button beside Send in the chat box picks how hard reasoning models think before answering, app-wide: Auto (each model's own default), Low (faster and cheaper), Medium, or High (slower, better on hard questions). Local models also get Off, which answers straight away. Models that don't reason ignore it. When it isn't Auto the button shows the level. Also in Settings → AI Model.
 - \`/thinking show\` / \`/thinking hide\` — opens or folds the **Reasoning** above each reply by default (click it to open one either way). Local reasoning models show their full reasoning, Claude and some OpenRouter models a summary; OpenAI's own API shares none. Reasoning stays on this computer: it isn't synced and isn't sent back to the model. Also in Settings → Appearance.
 - \`/provider\` — OpenRouter only: shows which providers may run your model and which one answered last. \`/provider cheapest\`, \`fastest\`, \`quickest\` or \`default\` sets the priority for every model; \`/provider private\` skips providers that may train on your prompts and \`/provider zdr\` keeps to zero-data-retention ones (each toggles); \`/provider block <provider>\` never uses one (\`/provider unblock\` undoes). \`/provider pin groq, deepinfra\` tries those first for the current model, \`/provider only groq\` allows nothing else for it, and \`/provider unpin\` clears that. \`/provider off\` goes back to OpenRouter's default for the current model. Also in Settings → AI Model → Provider routing; rules in your OpenRouter account apply too.
 - \`/ground\` — toggles **source grounding** for this notebook. Off = free-form answers from the model's own knowledge (no sources sent, no citations, cheaper); @mention a source anytime to pull it into one answer. The state shows in the composer footer and sticks per notebook.
@@ -876,7 +881,7 @@ export function buildSystemParts(
     opts.role
       ? `# Rules\n${opts.role.rules}`
       : grounded
-      ? `# Default rules\n- Base answers on the user's sources first; say when something isn't covered.\n- Cite sources in parentheses by title, with the page, slide or time when the excerpt shows one (else the chapter or heading), e.g. (Source: Week 4 lecture.pdf, p. 12), (Source: Lecture 3.m4a, 1:05:00) or (Source: Pharmacology.epub, \"Beta blockers\"). One citation per claim, right after it.\n- When a message references @Title, the user is pointing at that material — center the answer on it.\n- ${formatRules}`
+      ? `# Default rules\n- Base answers on the user's sources first; say when something isn't covered.\n- ${citeRule(inDocumentOrder(sources.filter(isRetrievable)).map((s) => ({ title: s.title, text: sourceText(s) })))}\n- When a message references @Title, the user is pointing at that material — center the answer on it.\n- ${formatRules}`
       : `# Default rules\n- Source grounding is OFF in this notebook: answer from your own knowledge. None of the user's documents were sent with this conversation — do not claim to have read or cite specific sources.\n- Only if a message references @Title has the user handed you material — then center the answer on it and cite it.\n- ${formatRules}`
   );
 
@@ -1472,7 +1477,7 @@ export default function ChatPanel({
   );
   /** Titles a reply may cite, made into links (citations.ts). */
   const citeSources = useMemo(
-    () => sources.filter((s) => s.type !== "context").map((s) => ({ id: s.id, title: s.title })),
+    () => sources.filter((s) => s.type !== "context").map((s) => ({ id: s.id, title: s.title, places: placesOfSource(s.id, sourceText(s)) })),
     [sources]
   );
   /** Text sources' bodies — a reply already saved to Sources shows as saved. */
@@ -1951,21 +1956,17 @@ export default function ChatPanel({
     const c = await loadAiConfig();
     const arg = text.replace(/^\/model\s*/i, "").trim().toLowerCase();
     const tiers = AI_TIERS.map((t) => `\`${t}\``).join(", ");
-    const more = c.more ?? [];
     if (!arg)
-      return `BrewLM AI is on **${brewlmModelLabel(model)}**. Switch with \`/model fast\`, \`/model smart\` or \`/model best\`${
-        more.length ? `, or a model from Settings → AI Model → More models (${more.map((m) => m.label).join(", ")})` : ""
-      }.`;
+      return `BrewLM AI is on **${brewlmModelLabel(model)}**. Switch with \`/model fast\`, \`/model smart\` or \`/model best\`.`;
     const tier = AI_TIERS.find((t) => t === arg || c.tiers[t].label.toLowerCase() === arg || c.tiers[t].model === arg);
-    const extra = tier ? null : more.find((m) => m.label.toLowerCase() === arg || m.model === arg);
-    if (!tier && !extra)
-      return `BrewLM AI runs ${tiers}${more.length ? " and the models under Settings → AI Model → More models" : ""}. To use any other model, pick OpenRouter, OpenAI or Anthropic with your own key in **Settings → AI Model**.`;
-    const id = tier ? c.tiers[tier].model : extra!.model;
+    if (!tier)
+      return `BrewLM AI runs ${tiers}. To use any other model, pick OpenRouter, OpenAI or Anthropic with your own key in **Settings → AI Model**.`;
+    const id = c.tiers[tier].model;
     await chooseModel(id);
     // Warn when a model eats the allowance much faster than Fast.
     const ratio = await costVsFast(id);
     const cost = ratio && ratio >= 1.5 ? ` Each chat uses ${costLabel(ratio).replace(/ Fast$/, "")} as much of your allowance as one on Fast.` : "";
-    return `BrewLM AI switched to **${brewlmModelLabel(id)}**.${tier ? ` ${TIER_DESCRIPTIONS[tier]}` : ""}${cost}`;
+    return `BrewLM AI switched to **${brewlmModelLabel(id)}**. ${TIER_DESCRIPTIONS[tier]}${cost}`;
   };
 
   /** /imagemodel — show, switch or edit the model /image draws with (no LLM). */
@@ -3145,6 +3146,7 @@ export default function ChatPanel({
     const groundedNow = (notebookGrounded ?? 1) !== 0;
     // Size everything below to the window the local server really has.
     await ensureServerContext(settings, { load: true });
+    let budget = contextBudget(settings);
     let retrieved: RetrievedChunk[] | undefined;
     /** The conversation's kept excerpts (chatExcerpts.ts): the prompt's start stays the same between messages. */
     let groups: RetrievedChunk[][] | undefined;
@@ -3161,7 +3163,13 @@ export default function ChatPanel({
           void ensureIndexed(grounding, settings).catch(() => {});
         } else {
           await ensureIndexed(grounding, settings);
-          const ranked = await rankChunks(grounding, text, settings, contextBudget(settings).sources);
+          // A local window also has to hold what look-ups bring back, so less goes up front.
+          const share = await sourceShare(
+            { settings, apiKey: keyed, whole, grounded: groundedNow, fixedPrompt: isSummarize, study: studyActions, request: text },
+            budget
+          );
+          budget = { ...budget, sources: share };
+          const ranked = await rankChunks(grounding, text, settings, share);
           const mentionedIds = new Set(
             mentioned.filter((m) => m.group === "source").map((m) => m.id)
           );
@@ -3171,7 +3179,7 @@ export default function ChatPanel({
             // Kept for the rest of the chat: this message adds only what it needs that isn't there yet.
             if (chatId) {
               const sig = grounding.map((s) => `${s.id}:${sourceText(s).length}`).join("|");
-              groups = chatExcerpts(chatId, sig, filtered, await excerptCap(settings, keyed)).groups;
+              groups = chatExcerpts(chatId, sig, filtered, settings.provider === "local" ? share : await excerptCap(settings, keyed)).groups;
             }
           }
         }
@@ -3186,17 +3194,22 @@ export default function ChatPanel({
     const preparedMentions = await prepareMentions(mentioned, {
       query: text,
       settings,
-      budget: contextBudget(settings),
+      budget,
       localSources: sources,
       inline: (m) => whole && m.group === "source" && !m.notebookId && grounding.some((s) => s.id === m.id && isRetrievable(s)),
     }).catch((e) => {
       console.warn("mentions: prepare failed", e);
       return mentioned;
     });
-    const system = buildSystemParts(grounding, preparedMentions, retrieved, { grounded: groundedNow, constitution: (notebookConstitutionOn ?? 1) !== 0, budget: contextBudget(settings), whole, groups });
+    const system = buildSystemParts(grounding, preparedMentions, retrieved, { grounded: groundedNow, constitution: (notebookConstitutionOn ?? 1) !== 0, budget, whole, groups });
     markWarm(settings, system.stable);
 
     let acc = "";
+    /** What was streamed so far isn't the answer (a step before look-ups, or untagged reasoning). */
+    const discardDraft = () => {
+      acc = "";
+      setStreaming("");
+    };
     /** This reply's look-ups, saved beside it when it's done. */
     let turnSteps: AgentStep[] = [];
     // Look deeper: a notebook too big to send whole, on a model that takes
@@ -3223,11 +3236,7 @@ export default function ChatPanel({
               turnSteps = steps;
               setLiveSteps((prev) => ({ ...prev, [chatId]: steps }));
             },
-            // What it wrote before looking things up isn't the answer.
-            onDiscard: () => {
-              acc = "";
-              setStreaming("");
-            },
+            onDiscard: discardDraft,
           }
         : null;
     // Compaction still running from the last reply: wait for it, then send its summary.
@@ -3290,6 +3299,7 @@ export default function ChatPanel({
         // per-message excerpts would change before it every turn, so a history
         // breakpoint would only pay the write premium (seen on an 80k-token notebook).
         cacheHistory: !retrieved || !!groups,
+        onDiscard: discardDraft,
         onUsage: (u) => {
           // Looking deeper takes several rounds; the usage line shows them all.
           usage = sumUsage(usage, u);
@@ -3404,6 +3414,13 @@ export default function ChatPanel({
   const send = async (direct?: string) => {
     const text = (direct ?? draft).trim();
     if (!text || !chatId) return;
+    // No AI set up yet: offer the setup, and keep the question in the composer.
+    // (Commands go on: many work without the AI.)
+    if (!keyed && settings.provider !== "local" && !text.startsWith("/")) {
+      if (direct !== undefined) setDraft(text);
+      openAiSetup();
+      return;
+    }
 
     const clearComposer = () => {
       setDraft("");
@@ -3516,6 +3533,8 @@ export default function ChatPanel({
   };
   return (
     <section
+      data-tour={focused ? "chat" : undefined}
+      data-replying={streaming !== null || undefined}
       className="anim-panel-center relative flex h-full min-w-0 flex-1 flex-col bg-canvas"
       onPointerDownCapture={onFocusPane}
       onFocusCapture={onFocusPane}
@@ -3604,10 +3623,10 @@ export default function ChatPanel({
           )}
           {!keyed && (
             <button
-              onClick={onOpenSettings}
+              onClick={() => askForAi(settings.provider, onOpenSettings)}
               className="mr-1 flex items-center gap-1.5 rounded-full border border-warn-edge bg-warn-bg px-2.5 py-1 text-[11.5px] font-medium text-warn transition-colors hover:opacity-80"
             >
-              <Settings2 size={11} /> {settings.provider === "local" ? "Set up local server" : settings.provider === "brewlm" ? "Sign in for BrewLM AI" : "Add API key"}
+              <Settings2 size={11} /> {settings.provider === "local" ? "Set up local server" : settings.provider === "brewlm" ? "Sign in for BrewLM AI" : "Turn on the AI"}
             </button>
           )}
           {onToggleTemporary && (
@@ -4204,6 +4223,7 @@ export default function ChatPanel({
             </div>
           )}
           <div
+            data-tour="composer"
             className={`flex items-end gap-2 rounded-2xl border bg-panel p-2 pl-2 shadow-sm transition-colors ${
               streaming !== null ? "border-edge-soft" : "border-edge focus-within:border-ink-3"
             }`}
@@ -4937,7 +4957,7 @@ function Bubble({
   onOpenNotebook,
 }: {
   /** The notebook's sources, so citations of them in a reply become links (citations.ts). */
-  citeSources?: { id: string; title: string }[];
+  citeSources?: { id: string; title: string; places?: Places }[];
   /** Open a cited source at the page, slide or time it names. */
   onOpenCitation?: (sourceId: string, target: CiteTarget) => void;
   /** Entrance fade; off for a reply that just finished streaming in place. */

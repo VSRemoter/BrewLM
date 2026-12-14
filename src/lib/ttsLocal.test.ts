@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 /** A fake local speech server: records requests, answers from `server`. */
 const server = vi.hoisted(() => ({
   voices: ["af_heart", "af_bella", "am_michael"] as string[] | null,
-  reply: "mp3" as "mp3" | "wav" | "down" | "badvoice",
+  reply: "mp3" as "mp3" | "wav" | "down" | "badvoice" | "nomp3" | "opus",
   requests: [] as { url: string; body?: Record<string, unknown>; auth?: string }[],
 }));
 
@@ -21,7 +21,10 @@ vi.mock("../platform", () => ({
       if (url.endsWith("/audio/speech/voices")) return new Response("nope", { status: 404 });
       if (url.endsWith("/audio/speech")) {
         if (server.reply === "badvoice") return new Response(JSON.stringify({ detail: "Voice 'nova' not found" }), { status: 400 });
-        if (server.reply === "wav") return new Response(wavBytes([1000, 2000]));
+        const asked = JSON.parse(String(init?.body)).response_format;
+        if (server.reply === "nomp3" && asked === "mp3") return new Response(JSON.stringify({ detail: "Unsupported response_format: mp3" }), { status: 400 });
+        if (server.reply === "opus" && asked === "mp3") return new Response(new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0]));
+        if (server.reply === "wav" || server.reply === "nomp3" || server.reply === "opus") return new Response(wavBytes([1000, 2000]));
         return new Response(new Uint8Array([0x49, 0x44, 0x33, 1, 2]));
       }
       return new Response("not found", { status: 404 });
@@ -104,6 +107,17 @@ describe("local voices", () => {
     expect(out.audio).toMatch(/^data:audio\/wav;base64,/);
     const bytes = Uint8Array.from(atob(out.audio!.split(",")[1]), (c) => c.charCodeAt(0));
     expect(new DataView(bytes.buffer).getUint32(40, true)).toBe(8); // 4 samples × 2 bytes
+  });
+
+  it("asks for wav when the server can't do mp3, and remembers", async () => {
+    for (const [reply, port] of [["nomp3", 9001], ["opus", 9002]] as const) {
+      server.reply = reply;
+      server.requests = [];
+      const out = await synthesizeScript(script, settings({ localTtsBaseUrl: `localhost:${port}` }));
+      expect(out.audio).toMatch(/^data:audio\/wav;base64,/);
+      const formats = server.requests.filter((r) => r.url.endsWith("/audio/speech")).map((r) => r.body?.response_format);
+      expect(formats).toEqual(["mp3", "wav", "wav"]);
+    }
   });
 
   it("sends picks as they are when the server has no voice list", async () => {

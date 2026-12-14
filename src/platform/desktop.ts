@@ -58,6 +58,30 @@ export const platform: Platform = {
     },
   },
 
+  async oauth(state) {
+    let got: (code: string) => void = () => {};
+    const code = new Promise<string>((r) => (got = r));
+    // Listening before the port opens: the event can't be missed.
+    const stop = await listen<string>("oauth-code", (e) => {
+      stop();
+      got(e.payload);
+    });
+    try {
+      const port = await invoke<number>("oauth_listen", { state });
+      return {
+        callbackUrl: `http://localhost:${port}/callback`,
+        code,
+        cancel: () => {
+          stop();
+          void invoke("oauth_cancel");
+        },
+      };
+    } catch (e) {
+      stop();
+      throw e;
+    }
+  },
+
   blobs: {
     put: (bytes, ext) => invoke<string>("blob_put", bytes, { headers: { "x-blob-ext": ext } }),
     url: (name) => convertFileSrc(name, "brewblob"),

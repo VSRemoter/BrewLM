@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const server = vi.hoisted(() => ({
   kind: "a1111" as "a1111" | "openai" | "none" | "down",
   openaiUrlReply: false,
+  openaiEdits: false,
   requests: [] as { url: string; method: string; body?: Record<string, unknown> }[],
 }));
 const PNG = "iVBORw0KGgo" + "A".repeat(200);
@@ -12,7 +13,7 @@ vi.mock("./db", () => ({ getSetting: async () => "" }));
 vi.mock("../platform", () => ({
   platform: {
     fetch: async (url: string, init?: RequestInit) => {
-      server.requests.push({ url, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      server.requests.push({ url, method: init?.method ?? "GET", body: init?.body instanceof FormData ? Object.fromEntries(init.body.entries()) : init?.body ? JSON.parse(String(init.body)) : undefined });
       if (server.kind === "down") throw new TypeError("connection refused");
       const path = new URL(url).pathname;
       if (server.kind === "a1111") {
@@ -24,6 +25,7 @@ vi.mock("../platform", () => ({
         if (path === "/v1/models") return Response.json({ data: [{ id: "llama3" }, { id: "stablediffusion" }] });
         if (path === "/v1/images/generations")
           return Response.json({ data: [server.openaiUrlReply ? { url: "http://localhost:8080/generated/1.png" } : { b64_json: PNG }] });
+        if (path === "/v1/images/edits" && server.openaiEdits) return Response.json({ data: [{ b64_json: PNG }] });
         if (path === "/generated/1.png") return new Response(new Uint8Array([137, 80, 78, 71]), { headers: { "content-type": "image/png" } });
       }
       return new Response("Not Found", { status: 404 });
@@ -152,7 +154,19 @@ describe("generateLocalImages", () => {
     expect((await generateLocalImages(settings, { prompt: "a fox" })).images[0]).toBe("data:image/png;base64,iVBORw==");
   });
 
-  it("OpenAI-style: says it can't edit", async () => {
+  it("OpenAI-style: edits by sending the picture as a file, where the server can", async () => {
+    server.kind = "openai";
+    server.openaiEdits = true;
+    const out = await generateLocalImages(s({ localImageApi: "openai", localImageModel: "flux-kontext" }), { prompt: "stormy sky", reference: "data:image/jpeg;base64,QUJD" });
+    expect(out.images).toHaveLength(1);
+    const edit = server.requests.find((r) => r.url.endsWith("/v1/images/edits"))!;
+    expect(edit.body).toMatchObject({ model: "flux-kontext", prompt: "stormy sky" });
+    expect((edit.body!.image as File).name).toBe("picture.jpg");
+    server.openaiEdits = false;
+  });
+
+  it("OpenAI-style: says so when the server can't edit", async () => {
+    server.kind = "openai";
     await expect(
       generateLocalImages(s({ localImageApi: "openai" }), { prompt: "x", reference: "data:image/png;base64,QQ==" })
     ).rejects.toThrow(/only draw new pictures/);

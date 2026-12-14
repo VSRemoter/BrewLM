@@ -17,6 +17,18 @@ const OUTLINE = `- Biological Psychology: How biology shapes behaviour
   - Mind-Brain Problem
     - Monism — Mind and brain are inseparable`;
 
+describe("a map that copies the format's own words", () => {
+  it("reads \"Label: X\" with \"Definition: …\" below it as one node", () => {
+    const root = parseMindmap("- **Label: Lysosome**  \n  - **Definition**: Breaks down waste.\n  - Label: Enzymes: Work at pH 4.8", "T")!;
+    expect(root).toMatchObject({ label: "Lysosome", note: "Breaks down waste.", children: [{ label: "Enzymes", note: "Work at pH 4.8" }] });
+  });
+
+  it("leaves a real Definition branch alone", () => {
+    const root = parseMindmap("- Osmosis\n  - Definition: Water moving", "T")!;
+    expect(root.children[0]).toMatchObject({ label: "Definition", note: "Water moving" });
+  });
+});
+
 describe("parseMindmap", () => {
   it("splits labels from definitions", () => {
     const root = parseMindmap(OUTLINE, "Title")!;

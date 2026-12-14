@@ -816,6 +816,37 @@ textarea {
   animation: om-panel-right 0.38s var(--ease-out) 0.1s backwards;
 }
 
+/* The setup tour (TourGuide.tsx): the bright part glides between stops, and a
+   ring pulses around the thing to click. */
+.tour-glide {
+  transition:
+    left 0.35s var(--ease-out),
+    top 0.35s var(--ease-out),
+    width 0.35s var(--ease-out),
+    height 0.35s var(--ease-out);
+}
+.tour-ring {
+  border: 2px solid var(--color-accent);
+  animation: tour-pulse 1.8s ease-out infinite;
+}
+@keyframes tour-pulse {
+  from {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-accent) 55%, transparent);
+  }
+  70%,
+  to {
+    box-shadow: 0 0 0 12px transparent;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tour-glide {
+    transition: none;
+  }
+  .tour-ring {
+    animation: none;
+  }
+}
+
 /* Lists cascade in: each child rises a beat after the previous one (capped,
    so long lists never feel slow). Only plays when an item first appears. */
 .stagger > * {

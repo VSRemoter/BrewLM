@@ -1,4 +1,5 @@
 mod blobs;
+mod oauth;
 mod sandbox;
 mod server;
 mod sync;
@@ -164,6 +165,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             restart_app,
             set_app_icon,
+            oauth::oauth_listen,
+            oauth::oauth_cancel,
             server::start_sharing,
             server::stop_sharing,
             server::share_status,

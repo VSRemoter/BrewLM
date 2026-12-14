@@ -11,6 +11,7 @@ import {
   detectLocalServers,
   effectiveContext,
   ensureServerContext,
+  isEmbeddingModel,
   isSpeechModel,
   isTranscribeModel,
   isVisionModel,
@@ -24,14 +25,37 @@ import {
   parseVllmModels,
   parseVoiceList,
   readServerContext,
+  replyCap,
+  serverVisionModels,
+  visionServer,
 } from "./local";
 
 describe("isVisionModel", () => {
   it("spots common vision models by name", () => {
-    for (const id of ["qwen2.5vl:7b", "qwen3-vl:8b", "gemma3:4b", "llava:13b", "llama3.2-vision", "minicpm-v", "moondream"])
+    for (const id of ["qwen2.5vl:7b", "qwen3-vl:8b", "gemma3:4b", "llava:13b", "llama3.2-vision", "minicpm-v", "moondream",
+      "zai-org/GLM-4.5V", "Qwen/Qwen3.5-9B", "Qwen/Qwen3-VL-30B-A3B-Instruct", "microsoft/Phi-4-multimodal-instruct", "allenai/Molmo-7B-D-0924",
+      "LiquidAI/LFM2-VL-1.6B", "mistralai/Ministral-3-8B-Instruct-2512", "deepseek-ai/DeepSeek-OCR", "google/gemma-3n-E4B-it", "OpenGVLab/InternVL3-8B"])
       expect(isVisionModel(id), id).toBe(true);
-    for (const id of ["llama3.1:8b", "mistral:7b", "deepseek-r1:8b", "nomic-embed-text", "qwen2.5:14b"])
+    for (const id of ["llama3.1:8b", "mistral:7b", "deepseek-r1:8b", "nomic-embed-text", "qwen2.5:14b", "gemma3:1b-it-qat", "gemma3:270m",
+      "Qwen/Qwen3-8B", "zai-org/GLM-4.6", "microsoft/phi-4", "openbmb/MiniCPM4-8B", "ibm-granite/granite-4.0-h-small"])
       expect(isVisionModel(id), id).toBe(false);
+  });
+});
+
+describe("isEmbeddingModel", () => {
+  it("spots embedding models whose names don't say so", () => {
+    for (const id of ["sentence-transformers/all-mpnet-base-v2", "sentence-transformers/LaBSE", "BAAI/bge-m3", "intfloat/multilingual-e5-large", "all-minilm", "Qwen/Qwen3-Embedding-0.6B"])
+      expect(isEmbeddingModel(id), id).toBe(true);
+    for (const id of ["llama3.1:8b", "google/gemma-3-4b-it", "Qwen/Qwen3-8B"]) expect(isEmbeddingModel(id), id).toBe(false);
+  });
+});
+
+describe("chat models aren't mistaken for speech ones", () => {
+  it("keeps distilled and NVIDIA chat models", () => {
+    for (const id of ["deepseek-ai/DeepSeek-R1-Distill-Qwen-7B", "nvidia-nemotron-nano-9b-v2", "meta-llama/Llama-3.1-8B-Instruct"]) {
+      expect(isSpeechModel(id), id).toBe(false);
+      expect(isTranscribeModel(id), id).toBe(false);
+    }
   });
 });
 
@@ -246,5 +270,62 @@ describe("effectiveContext and ensureServerContext", () => {
     (platform as unknown as { kind: string }).kind = "web";
     await ensureServerContext(local("qwen3:0.6b"), { load: true });
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("what servers say a model can do", () => {
+  const read = (base: string, model: string) => readServerContext({ baseUrl: base, key: "" }, model);
+
+  it("reads Ollama's capabilities", async () => {
+    fakeServer({ "/api/ps": { models: [] }, "/api/show": { ...OLLAMA_SHOW, capabilities: ["completion", "tools", "thinking"] } });
+    expect(await read("http://localhost:11434/v1", "qwen3:0.6b")).toMatchObject({ tools: true, vision: false });
+    fakeServer({ "/api/ps": { models: [] }, "/api/show": { ...OLLAMA_SHOW, capabilities: ["completion"] } });
+    expect(await read("http://localhost:11434/v1", "gemma3:1b")).toMatchObject({ tools: false, vision: false });
+  });
+
+  it("reads LM Studio's two lists, and never rules tools out there", async () => {
+    fakeServer({
+      "/api/v1/models": {
+        models: [
+          { key: "a", type: "llm", max_context_length: 8192, loaded_instances: [], capabilities: { vision: true, trained_for_tool_use: true } },
+          { key: "b", type: "llm", max_context_length: 8192, loaded_instances: [], capabilities: { vision: false, trained_for_tool_use: false } },
+        ],
+      },
+    });
+    expect(await read("http://localhost:1234/v1", "a")).toMatchObject({ tools: true, vision: true });
+    const b = await read("http://localhost:1234/v1", "b");
+    expect(b?.vision).toBe(false);
+    expect(b?.tools).toBeUndefined();
+    fakeServer({ "/api/v0/models": { data: [{ id: "c", type: "vlm", max_context_length: 8192, capabilities: ["tool_use"] }] } });
+    expect(await read("http://localhost:1234/v1", "c")).toMatchObject({ tools: true, vision: true });
+  });
+
+  it("reads llama.cpp's props, and says nothing for vLLM", async () => {
+    fakeServer({ "/props": { ...LLAMA_PROPS, modalities: { vision: true, audio: false }, chat_template_caps: { supports_tools: true } } });
+    expect(await read("http://localhost:8080/v1", "m")).toMatchObject({ tools: true, vision: true });
+    fakeServer({ "/v1/models": { data: [{ id: "m", max_model_len: 32768 }] } });
+    const v = await read("http://localhost:8000/v1", "m");
+    expect(v?.tools).toBeUndefined();
+    expect(v?.vision).toBeUndefined();
+  });
+
+  it("finds which of a server's models see images without loading any", async () => {
+    const calls = fakeServer({ "/api/ps": { models: [] }, "/api/show": { capabilities: ["completion", "vision"] } });
+    expect([...(await serverVisionModels({ baseUrl: "http://localhost:11434/v1", key: "" }, ["my-finetune"]))]).toEqual([["my-finetune", true]]);
+    expect(calls.some((c) => c.includes("chat"))).toBe(false);
+    fakeServer({});
+    expect((await serverVisionModels({ baseUrl: "http://localhost:8000/v1", key: "" }, ["x"])).size).toBe(0);
+  });
+});
+
+describe("reply length and the vision server", () => {
+  it("lets a reply use up to half the window, within bounds", () => {
+    expect([2048, 8192, 32768, 131072].map(replyCap)).toEqual([1024, 4096, 16384, 16384]);
+  });
+
+  it("reads images on their own server when one is set", () => {
+    const chat = { localBaseUrl: "http://localhost:8000/v1", localKey: "c" };
+    expect(visionServer(chat)).toEqual({ baseUrl: "http://localhost:8000/v1", key: "c" });
+    expect(visionServer({ ...chat, localVisionBaseUrl: "192.168.1.20:8001", localVisionKey: "v" })).toEqual({ baseUrl: "http://192.168.1.20:8001/v1", key: "v" });
   });
 });

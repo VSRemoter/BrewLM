@@ -10,10 +10,13 @@ export default function AboutSection({
   settings,
   patch,
   updateInfo,
+  onTour,
 }: {
   settings: Settings;
   patch: (p: Partial<Settings>) => void;
   updateInfo: UpdateInfo | null;
+  /** Leave Settings and start the setup tour. */
+  onTour: () => void;
 }) {
   const [version, setVersion] = useState("");
   const [checking, setChecking] = useState(false);
@@ -80,6 +83,18 @@ export default function AboutSection({
             </Row>
           </>
         )}
+      </Card>
+
+      <SectionTitle title="Tour" />
+      <Card>
+        <Row setting="tour" label="Take the tour" desc="A three-minute look around, with a sample notebook.">
+          <button
+            onClick={onTour}
+            className="rounded-lg border border-edge bg-panel px-2.5 py-1 text-[12px] font-medium text-ink-2 transition-colors hover:bg-hover"
+          >
+            Start
+          </button>
+        </Row>
       </Card>
 
       <SectionTitle title="Links" setting="links" />

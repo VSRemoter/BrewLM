@@ -2,7 +2,8 @@
  * /image on this computer. Three kinds of local image server:
  *  - Automatic1111's API (/sdapi/v1/…), which Forge, SD.Next and Draw Things
  *    also serve: draws (txt2img) and edits (img2img from the picture);
- *  - OpenAI's /v1/images/generations (LocalAI and others): draws only;
+ *  - OpenAI's /v1/images/generations (LocalAI and others): draws, and edits
+ *    with /v1/images/edits where the server has it;
  *  - ComfyUI, which runs a workflow (comfyui.ts): draws, and edits when the
  *    workflow loads a picture.
  * Which one a server speaks is found by asking it (detectImageServer) and
@@ -112,11 +113,11 @@ export async function detectImageServer(s: Pick<Settings, "localImageBaseUrl" | 
 
 /**
  * Whether pictures made on this server can be edited: A1111-style servers
- * can, OpenAI-style ones only draw, and ComfyUI can when its workflow loads a
+ * can, OpenAI-style ones may (asking is the only way to know), and ComfyUI can when its workflow loads a
  * picture (the built-in one does).
  */
 export function localImageCanEdit(s: Pick<Settings, "localImageApi" | "localImageWorkflow">): boolean {
-  if (s.localImageApi === "a1111") return true;
+  if (s.localImageApi === "a1111" || s.localImageApi === "openai") return true;
   if (s.localImageApi !== "comfyui") return false;
   if (!s.localImageWorkflow?.trim()) return true;
   try {
@@ -124,6 +125,13 @@ export function localImageCanEdit(s: Pick<Settings, "localImageApi" | "localImag
   } catch {
     return false;
   }
+}
+
+/** A data URI's bytes as a file, and the extension that fits them. */
+function dataUriBlob(uri: string): { blob: Blob; ext: string } {
+  const type = /^data:([^;,]+)/.exec(uri)?.[1] ?? "image/png";
+  const bytes = Uint8Array.from(atob(uri.slice(uri.indexOf(",") + 1)), (c) => c.charCodeAt(0));
+  return { blob: new Blob([bytes], { type }), ext: type === "image/jpeg" ? "jpg" : (type.split("/")[1] ?? "png") };
 }
 
 export interface LocalImageOptions {
@@ -207,17 +215,25 @@ export async function generateLocalImages(
     }
   }
 
-  if (opts.reference) throw new Error("This image server can only draw new pictures, not edit them.");
+  const fields = { ...(model ? { model } : {}), prompt: opts.prompt, n, size: `${width}x${height}`, response_format: "b64_json" };
+  let body: BodyInit = JSON.stringify(fields);
+  let sent = headers;
+  if (opts.reference) {
+    const form = new FormData();
+    for (const [k, v] of Object.entries(fields)) form.append(k, String(v));
+    const { blob, ext } = dataUriBlob(opts.reference);
+    form.append("image", blob, `picture.${ext}`);
+    body = form;
+    sent = { ...headers };
+    delete sent["Content-Type"]; // the form sets its own boundary
+  }
   const res = await call(
-    `${openAiBase(s.localImageBaseUrl)}/images/generations`,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ ...(model ? { model } : {}), prompt: opts.prompt, n, size: `${width}x${height}`, response_format: "b64_json" }),
-      signal: opts.signal,
-    },
+    `${openAiBase(s.localImageBaseUrl)}/images/${opts.reference ? "edits" : "generations"}`,
+    { method: "POST", headers: sent, body, signal: opts.signal },
     what
   );
+  if (opts.reference && [404, 405, 501].includes(res.status))
+    throw new Error("This image server can only draw new pictures, not edit them. Forge, Automatic1111, Draw Things and ComfyUI can edit.");
   if (!res.ok) throw await failure(res, what);
   const json = (await res.json()) as { data?: { b64_json?: unknown; url?: unknown }[] };
   const images: string[] = [];

@@ -205,6 +205,10 @@ export interface Settings {
   localContext: number;
   /** Model on the local server that reads images ("" = none picked). */
   localVisionModel: string;
+  /** A separate server for image reading, for chat servers that hold one model at a time (vLLM, llama.cpp…); "" = the chat server. */
+  localVisionBaseUrl: string;
+  /** Optional bearer token for that server. */
+  localVisionKey: string;
   /** Where image sources are read (described and OCR'd). */
   visionRunsOn: RunsOn;
   /** Where audio and video sources are transcribed. */

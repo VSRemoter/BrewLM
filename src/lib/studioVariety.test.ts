@@ -79,7 +79,7 @@ describe("withVariety", () => {
     const base = buildQuizPrompt({ amount: "default", difficulty: "medium", sourceIds: [], description: "" });
     const out = withVariety(base, "NOTE");
     expect(out.indexOf("NOTE")).toBeLessThan(out.indexOf("Return ONLY"));
-    expect(out.trimEnd().endsWith('e.g. Robbins.pdf p. 412"}]')).toBe(true);
+    expect(out.trimEnd().endsWith('only if the text is marked with one"}]')).toBe(true);
     const map = withVariety(buildMindmapPrompt(""), "NOTE");
     expect(map.indexOf("NOTE")).toBeLessThan(map.indexOf("Format:"));
   });

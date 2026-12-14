@@ -25,7 +25,8 @@ export const LOCAL_CAPABLE: Record<MediaFeature, boolean> = { vision: true, tran
 type RouteSettings = Pick<
   Settings,
   "provider" | "visionRunsOn" | "transcribeRunsOn" | "localBaseUrl" | "localVisionModel" | "localSttBaseUrl" | "localSttEngine"
->;
+> &
+  Partial<Pick<Settings, "localVisionBaseUrl">>;
 
 export function runsOn(s: RouteSettings, f: MediaFeature): RunsOn {
   return (f === "vision" ? s.visionRunsOn : s.transcribeRunsOn) ?? "auto";
@@ -38,14 +39,14 @@ export function staysLocal(s: RouteSettings, f: MediaFeature): boolean {
 }
 
 /**
- * True when this computer is set up to do the job: images need the chat
- * server and a vision model on it; transcription needs its own server (the
+ * True when this computer is set up to do the job: images need a
+ * server (the chat server, or their own) and a vision model on it; transcription needs its own server (the
  * model is optional: servers fall back to their default), or the built-in
  * engine, whose downloaded model media.ts checks.
  */
 export function localReady(s: RouteSettings, f: MediaFeature): boolean {
   if (!LOCAL_CAPABLE[f]) return false;
-  if (f === "vision") return !!s.localBaseUrl.trim() && !!s.localVisionModel.trim();
+  if (f === "vision") return !!(s.localVisionBaseUrl?.trim() || s.localBaseUrl.trim()) && !!s.localVisionModel.trim();
   return (s.localSttEngine ?? "server") === "builtin" || !!s.localSttBaseUrl.trim();
 }
 

@@ -12,9 +12,36 @@
  * 13× smaller than the JSON they used to be kept as.
  */
 
-/** Words of two or more letters or digits, lowercased: the same tokens as ever (rag.ts). */
+/** Scripts written without spaces between words. */
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]+/u;
+const UNSPACED_RUNS = new RegExp(UNSPACED, "gu");
+
+/**
+ * Words of two or more letters or digits, lowercased, in any alphabet.
+ * Accents are dropped, so “resume” finds “résumé” (and a PDF's ﬁ ligature
+ * reads as “fi”). Chinese, Japanese, Thai and other scripts written without
+ * spaces become overlapping pairs of characters, the usual way to search them
+ * without a dictionary. Keyword search is all a local setup with no embedding
+ * model has, so it can't only work for English.
+ */
 export function tokenize(t: string): string[] {
-  return t.toLowerCase().match(/[a-z0-9]{2,}/g) ?? [];
+  // eslint-disable-next-line no-control-regex
+  if (!/[^\x00-\x7f]/.test(t)) return t.toLowerCase().match(/[a-z0-9]{2,}/g) ?? [];
+  const folded = t.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").normalize("NFC").toLowerCase();
+  const out: string[] = [];
+  for (const word of folded.match(/[\p{L}\p{N}\p{M}]+/gu) ?? []) {
+    if (!UNSPACED.test(word)) {
+      if (word.length > 1) out.push(word);
+      continue;
+    }
+    for (const part of word.split(UNSPACED)) if (part.length > 1) out.push(part);
+    for (const [run] of word.matchAll(UNSPACED_RUNS)) {
+      const chars = [...run];
+      if (chars.length === 1) out.push(run);
+      for (let i = 0; i + 1 < chars.length; i++) out.push(chars[i] + chars[i + 1]);
+    }
+  }
+  return out;
 }
 
 const K1 = 1.5;

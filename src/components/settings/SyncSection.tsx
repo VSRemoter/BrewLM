@@ -21,9 +21,11 @@ import {
   openBillingPortal,
   refreshAccount,
   openCheckout,
+  cancelPlan,
   changePlan,
   type PaidPlan,
   recoverSync,
+  requestRefund,
   setSyncApiKeys,
   setUpSync,
   type SignIn,
@@ -342,6 +344,8 @@ function formatBytes(n: number): string {
 
 const day = (ts: number) => new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
+const longDay = (ts: number) => new Date(ts).toLocaleDateString(undefined, { month: "long", day: "numeric", year: "numeric" });
+
 function planLine(a: AccountInfo): string {
   if (a.plan === "trial") {
     const days = Math.max(0, Math.ceil((a.trialEndsAt - Date.now()) / 86_400_000));
@@ -457,9 +461,181 @@ function PlanModal({ account, onClose }: { account: AccountInfo; onClose: () => 
   );
 }
 
+/** One way to leave, in LeaveModal: what it does, and the button that does it. */
+function LeaveChoice({ title, text, button, onClick, disabled }: { title: string; text: string; button: string; onClick: () => void; disabled: boolean }) {
+  return (
+    <div className="flex items-center justify-between gap-4 rounded-xl border border-edge px-4 py-3">
+      <div className="min-w-0">
+        <div className="text-[13.5px] font-semibold text-ink">{title}</div>
+        <div className="text-[12.5px] leading-relaxed text-ink-3">{text}</div>
+      </div>
+      <div className="shrink-0">
+        <GhostButton onClick={onClick} disabled={disabled}>
+          {button}
+        </GhostButton>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Leaving the plan: cancel at the period's end or, for a first payment under
+ * 14 days old, a full refund now. Refunds are offered here and not beside the
+ * plan, so people who are leaving find them and nobody else is nudged.
+ */
+function LeaveModal({ account, onClose }: { account: AccountInfo; onClose: () => void }) {
+  const [busy, setBusy] = useState<"cancel" | "refund" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<"cancelled" | "refunded" | "asked" | null>(null);
+  // As it was when this opened: the account changes under it once a choice goes through.
+  const [{ name, ai, ends, refund, cancelled }] = useState(() => ({
+    name: PLAN_LABEL[account.plan],
+    ai: account.plan === "pro" || account.plan === "max",
+    ends: account.periodEnd ? longDay(account.periodEnd) : "the end of the period you paid for",
+    refund: account.refund?.kind,
+    cancelled: account.cancelAtPeriodEnd,
+  }));
+
+  const run = async (what: "cancel" | "refund", go: () => Promise<"cancelled" | "refunded" | "asked">) => {
+    setBusy(what);
+    setError(null);
+    try {
+      setDone(await go());
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const cancel = () => void run("cancel", () => cancelPlan().then(() => "cancelled" as const));
+  const askRefund = () => void run("refund", requestRefund);
+
+  if (done)
+    return (
+      <Modal
+        title={done === "cancelled" ? `${name} is cancelled` : done === "refunded" ? "Your refund is on its way" : "Request sent"}
+        onClose={onClose}
+        footer={<GhostButton onClick={onClose}>Done</GhostButton>}
+      >
+        <p className="text-[13px] leading-relaxed text-ink-2">
+          {done === "cancelled"
+            ? `You keep ${name} until ${ends}, and you won't be charged again.`
+            : done === "refunded"
+              ? "Your plan has ended and you won't be charged again. The money usually reaches your card within 10 days. We've emailed you a confirmation."
+              : `We'll look at your last payment and reply to ${account.email}. Your plan carries on as it is until then.`}
+        </p>
+      </Modal>
+    );
+
+  return (
+    <Modal
+      title={cancelled ? "Get a refund" : `Cancel ${name}?`}
+      onClose={onClose}
+      footer={
+        <GhostButton onClick={onClose} disabled={busy !== null}>
+          {cancelled ? "Close" : "Keep plan"}
+        </GhostButton>
+      }
+    >
+      <div className="flex flex-col gap-3">
+        {!cancelled && (
+          <LeaveChoice
+            title="Cancel at the end"
+            text={`Keep ${name}${ai ? " and BrewLM AI" : ""} until ${ends}. You won't be charged again.`}
+            button={busy === "cancel" ? "Cancelling…" : "Cancel plan"}
+            onClick={cancel}
+            disabled={busy !== null}
+          />
+        )}
+        {refund === "full" && (
+          <LeaveChoice
+            title="Refund and end now"
+            text={`Get back everything you paid. ${name}${ai ? " and BrewLM AI stop" : " stops"} right away.`}
+            button={busy === "refund" ? "Refunding…" : "Refund"}
+            onClick={askRefund}
+            disabled={busy !== null}
+          />
+        )}
+        {error && <p className="text-[12px] text-danger">{error}</p>}
+        <p className="text-[12px] leading-relaxed text-ink-3">
+          Your notebooks stay on this {HERE} either way.
+          {refund === "ask" && (
+            <>
+              {" "}
+              Something wrong with your last payment?{" "}
+              <button
+                type="button"
+                onClick={askRefund}
+                disabled={busy !== null}
+                className="text-ink-2 underline underline-offset-2 hover:text-ink disabled:opacity-40"
+              >
+                {busy === "refund" ? "Sending…" : "Ask for a refund"}
+              </button>
+            </>
+          )}
+        </p>
+      </div>
+    </Modal>
+  );
+}
+
+/** Cancelling, in plain sight: leaving must never be harder than calling the bank. */
+function LeaveRow({ account, onError, onLeave }: { account: AccountInfo; onError: (e: string | null) => void; onLeave: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const name = PLAN_LABEL[account.plan];
+  const refund = account.refund;
+  const ends = account.periodEnd ? longDay(account.periodEnd) : null;
+
+  const keep = async () => {
+    setBusy(true);
+    onError(null);
+    try {
+      await cancelPlan(true);
+    } catch (e) {
+      onError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const about = account.cancelAtPeriodEnd
+    ? `${name} ends${ends ? ` on ${ends}` : " soon"}. You won't be charged again.`
+    : `Cancel any time and keep ${name} until ${ends ?? "the end of the period"}.`;
+  const money =
+    refund?.kind === "full" && refund.until
+      ? ` Full refund available until ${longDay(refund.until)}${
+          account.plan === "pro" || account.plan === "max" ? ", as long as you've used less than half of a month's AI" : ""
+        }.`
+      : refund?.kind === "asked"
+        ? " We have your refund request and will reply by email."
+        : "";
+  return (
+    <Row setting="sync-cancel" label="Cancel plan" desc={about + money}>
+      <div className="flex gap-1.5">
+        {account.cancelAtPeriodEnd ? (
+          <>
+            <GhostButton disabled={busy} onClick={() => void keep()}>
+              {busy ? "Saving…" : "Keep my plan"}
+            </GhostButton>
+            {/* Already leaving, so the refund has no other way in. */}
+            {(refund?.kind === "full" || refund?.kind === "ask") && (
+              <GhostButton disabled={busy} onClick={onLeave}>
+                Refund…
+              </GhostButton>
+            )}
+          </>
+        ) : (
+          <GhostButton onClick={onLeave}>Cancel plan…</GhostButton>
+        )}
+      </div>
+    </Row>
+  );
+}
+
 function AccountCard({ account }: { account: AccountInfo }) {
   // Opens straight away when a "See plans" button sent us here.
   const [choosing, setChoosing] = useState(() => takePlanPicker());
+  const [leaving, setLeaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const used = Math.min(1, account.usedBytes / Math.max(1, account.limitBytes));
   const paid = account.plan === "sync" || account.plan === "plus" || account.plan === "pro" || account.plan === "max";
@@ -479,6 +655,7 @@ function AccountCard({ account }: { account: AccountInfo }) {
           )}
         </Row>
         {(account.plan === "pro" || account.plan === "max") && <BrewLmAiStatusRow />}
+        {paid && account.refund !== undefined && <LeaveRow account={account} onError={setError} onLeave={() => setLeaving(true)} />}
         {/* Without a plan the server still reports a limit, but nothing can be uploaded,
             so "of 10 GB" would read as space you can still fill. */}
         <Row
@@ -508,6 +685,7 @@ function AccountCard({ account }: { account: AccountInfo }) {
       )}
       {error && <Footnote>{error}</Footnote>}
       {choosing && <PlanModal account={account} onClose={() => setChoosing(false)} />}
+      {leaving && <LeaveModal account={account} onClose={() => setLeaving(false)} />}
     </>
   );
 }

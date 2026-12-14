@@ -119,6 +119,13 @@ export interface Platform {
    */
   sandboxUrl(): string;
 
+  /**
+   * Desktop only: wait for the browser to come back from a provider's sign-in
+   * page (oauth.rs). Resolves to the callback address to give the provider and
+   * a promise of the code; `cancel` stops waiting (the code never arrives).
+   */
+  oauth?(state: string): Promise<{ callbackUrl: string; code: Promise<string>; cancel(): void }>;
+
   /** Desktop only: commands from the app's menu bar (e.g. "close-tab"). Returns an unsubscribe. */
   onMenu?(handler: (command: string) => void): () => void;
 }

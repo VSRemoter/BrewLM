@@ -13,7 +13,7 @@ vi.mock("./sync", () => ({
   getSyncStatus: () => ({ state: "on", syncApiKeys: true, account: plan ? { plan } : undefined }),
 }));
 
-const { aiBlock, brewlmChatModels, costLabel, costVsFast, brewlmModelLabel, openRouterApi, OPENROUTER_API, planHasAi, SIGN_IN_FOR_AI, speaksOpenRouter, tierOf, aiConfigNow } = await import("./brewlmAi");
+const { aiBlock, brewlmChatModels, costLabel, costVsFast, brewlmModelLabel, currentBrewlmModel, openRouterApi, OPENROUTER_API, planHasAi, SIGN_IN_FOR_AI, speaksOpenRouter, tierOf, aiConfigNow } = await import("./brewlmAi");
 
 beforeEach(() => {
   server = null;
@@ -81,10 +81,18 @@ describe("BrewLM AI allowance", () => {
     expect(costLabel(0.4)).toBe("cheaper than Fast");
   });
 
-  it("lists the tiers before More models", () => {
-    const all = brewlmChatModels();
-    expect(all.slice(0, 3)).toEqual(["z-ai/glm-5.3-flash", "deepseek/deepseek-v4.1-flash-1017", "openai/gpt-6.1-sol"]);
-    expect(all.length).toBeGreaterThan(3);
-    expect(brewlmModelLabel("x-ai/grok-4.7")).toBe("Grok 4.7");
+  it("offers the three tiers and nothing else", () => {
+    expect(brewlmChatModels()).toEqual(["z-ai/glm-5.3-flash", "deepseek/deepseek-v4.1-flash-1214", "meta/muse-ember"]);
+  });
+
+  it("starts on Smart", () => {
+    expect(aiConfigNow().defaultTier).toBe("smart");
+  });
+
+  it("moves a saved choice of a retired model to its tier", () => {
+    expect(brewlmModelLabel("openai/gpt-6.1-sol")).toBe("Best");
+    expect(currentBrewlmModel("openai/gpt-6.1-sol")).toBe("meta/muse-ember");
+    expect(currentBrewlmModel("qwen/qwen3.8-flash")).toBe("deepseek/deepseek-v4.1-flash-1214");
+    expect(currentBrewlmModel("someone/else")).toBe("someone/else");
   });
 });

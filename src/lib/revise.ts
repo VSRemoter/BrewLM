@@ -4,7 +4,8 @@
  * The desktop's Studio panel and Revise from a paired phone (jobRunner.ts)
  * both run this.
  */
-import { complete, extractJson, isAbortError } from "./llm";
+import { complete, isAbortError } from "./llm";
+import { cleanItems, readItems } from "./studyDeck";
 import { INTERACTIVE_REVISE_FORMAT, parseInteractive, writePage } from "./interactive";
 import { MINDMAP_FORMAT } from "./studio";
 import { documentFromReply, documentReviseContent, documentReviseFormat, parseDocument } from "./document";
@@ -45,7 +46,7 @@ export const REVISE_FORMAT: Record<ArtifactKind, string> = {
   flashcards:
     'Return ONLY the revised flashcards as a JSON array shaped exactly like: [{"front": "question or term", "back": "concise answer"}]',
   quiz:
-    'Return ONLY the revised quiz as a JSON array shaped exactly like: [{"question": "...", "options": ["A", "B", "C", "D"], "answerIndex": 0, "explanation": "why the answer is correct"}]',
+    'Return ONLY the revised quiz as a JSON array shaped exactly like: [{"question": "the question", "options": ["first answer", "second answer", "third answer", "fourth answer"], "answer": "the correct answer, copied exactly from options", "explanation": "why the answer is correct"}]',
   mindmap: `Return ONLY the revised outline. ${MINDMAP_FORMAT}`,
   notes:
     "Return ONLY the revised markdown notes — no preface, no commentary.",
@@ -110,10 +111,9 @@ export async function reviseOutput(opts: {
 
   let data: string;
   if (a.kind === "flashcards" || a.kind === "quiz") {
-    const parsed = JSON.parse(extractJson(raw));
-    if (!Array.isArray(parsed) || parsed.length === 0)
-      throw new Error("The model returned an unexpected format. Try again.");
-    data = JSON.stringify(parsed);
+    const items = cleanItems(a.kind, readItems(raw));
+    if (items.length === 0) throw new Error("The model returned an unexpected format. Try again.");
+    data = JSON.stringify(items);
   } else if (a.kind === "mindmap") {
     data = raw
       .replace(/```(?:markdown|md)?\s*\n?/g, "")

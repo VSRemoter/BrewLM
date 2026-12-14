@@ -1,6 +1,6 @@
 /**
  * Local / self-hosted models: any OpenAI-compatible server the user runs
- * (Ollama, LM Studio, llama.cpp, Jan, vLLM…). Requests go through the Tauri
+ * (Ollama, LM Studio, llama.cpp, Strata, vLLM, SGLang, Jan…). Requests go through the Tauri
  * HTTP plugin — i.e. the app's Rust backend — so servers need no CORS setup
  * and nothing is routed through a third party.
  *
@@ -49,6 +49,14 @@ export async function loadLocalServer(): Promise<LocalServer> {
   };
 }
 
+/** The server that reads images: its own when one is set, else the chat server. */
+export function visionServer(
+  s: Pick<Settings, "localBaseUrl" | "localKey"> & Partial<Pick<Settings, "localVisionBaseUrl" | "localVisionKey">>
+): { baseUrl: string; key: string } {
+  const own = normalizeBaseUrl(s.localVisionBaseUrl ?? "");
+  return own ? { baseUrl: own, key: s.localVisionKey ?? "" } : { baseUrl: normalizeBaseUrl(s.localBaseUrl), key: s.localKey };
+}
+
 /** The stored context-window choice: a size in tokens, or AUTO_CONTEXT ("" and junk read as Automatic). */
 export function parseLocalContext(raw: string): number {
   const n = Number.parseInt(raw, 10);
@@ -61,21 +69,32 @@ export function localHeaders(key: string): Record<string, string> {
   return h;
 }
 
+/** A reranker: neither chats nor embeds, though its name often looks like an embedding model's. */
+export const isRerankModel = (id: string): boolean => /rerank/i.test(id);
+
 /** Embedding-only models can't chat — keep them out of the chat model list. */
 export function isEmbeddingModel(id: string): boolean {
-  return /embed|bge-|e5-|minilm|nomic-embed|gte-/i.test(id);
+  return /embed|\bbge-|\be5-|minilm|\bgte-|all-mpnet|multi-qa-|paraphrase-|\blabse|\bsbert|arctic-embed|sentence-t5|\brerank/i.test(id);
 }
 
 /**
- * Likely able to read images, judging by the name (Ollama and LM Studio don't
- * say over the OpenAI API). Only used to sort and pre-pick; the Test button
- * in Settings → Local models is the real check.
+ * Likely able to read images, judging by the name. Only a guess to sort and
+ * pre-pick with: servers that say (serverVisionModels) are believed instead,
+ * and the Test button in Settings → Local models is the real check.
  */
 export function isVisionModel(id: string): boolean {
-  return /vision|[-_.:]vl\b|vl[-_.:]|llava|bakllava|gemma-?3|gemma-?4|minicpm-?v|pixtral|moondream|internvl|smolvlm|granite.*vision|llama-?4|mistral-small-?3\.[12]|qwen\d?(\.\d)?-?omni/i.test(
-    id
-  );
+  // Text-only members of families that otherwise see.
+  if (/gemma-?3[-:](?:1b|270m)|minicpm-?\d(?!.*v)/i.test(id)) return false;
+  return VISION_NAMES.some((re) => re.test(id));
 }
+
+const VISION_NAMES = [
+  /vision|visual|[-_.:/]vl\d*\b|\d-?vl\b|vl[-_.:\d]/i,
+  /llava|bakllava|minicpm-?[vo]|pixtral|moondream|molmo|aya-vision|idefics|smolvlm|internvl|intern-s1|ovis|deepseek-?vl|janus|kimi-vl|cogvlm|florence|fuyu|paligemma|nvlm|eagle/i,
+  /gemma-?3n|gemma-?[34]|llama-?4|mistral-small-?(?:3\.[12]|4)|mistral-(?:medium|large)-?3|ministral-?3|magistral-small-?(?:2509|1\.2)|devstral-small-?2/i,
+  /qwen-?3\.[5-9]|qwen-?[4-9]\b|qwen[\d.]*-?omni|glm-?\d(?:\.\d)?v|phi-?(?:3(?:\.5)?-v|4-(?:multimodal|reasoning-vision))/i,
+  /\bocr|ocr\b|docling|nanonets|got-ocr/i,
+];
 
 /** Model ids the server reports at GET {base}/models. Throws with a readable reason. */
 export async function listLocalModels(server?: Pick<LocalServer, "baseUrl" | "key">, connectTimeout = 4000): Promise<string[]> {
@@ -128,12 +147,12 @@ export function localHostVoices(
 
 /** Speech models among a server's models (Speaches also lists Whisper; LocalAI lists everything). */
 export function isSpeechModel(id: string): boolean {
-  return /kokoro|tts|piper|orpheus|xtts|chatterbox|melo|outetts|kitten|parler|bark|zonos|csm|dia-|f5|vits|sesame/i.test(id) && !isEmbeddingModel(id) && !/whisper|transcri|stt/i.test(id);
+  return /kokoro|tts|piper|orpheus|chatterbox|\bmelo|kitten|parler|\bbark\b|zonos|\bcsm\b|\bdia-|\bf5\b|\bvits|sesame/i.test(id) && !isEmbeddingModel(id) && !/whisper|transcri|stt/i.test(id);
 }
 
 /** Speech-to-text models among a server's models (Speaches lists its TTS models too). */
 export function isTranscribeModel(id: string): boolean {
-  return /whisper|transcri|parakeet|canary|moonshine|sensevoice|stt|voxtral|distil/i.test(id) && !isEmbeddingModel(id);
+  return /whisper|transcri|parakeet|canary|moonshine|sensevoice|\bstt\b|\basr\b|voxtral|\bdistil-(?:large|medium|small)/i.test(id) && !isEmbeddingModel(id);
 }
 
 /** Voice ids out of the shapes servers use: ["af_heart"], {voices: [...]}, {data: [{id}]}… */
@@ -171,7 +190,6 @@ export async function listLocalVoices(server: { baseUrl: string; key: string }):
   return null;
 }
 
-/** Where the popular local runners listen by default. */
 /**
  * Where the popular local runners listen by default. Several share a port
  * (8080: llama.cpp, Strata, mlx_lm.server, LocalAI, llamafile; 8000: vLLM,
@@ -190,6 +208,8 @@ const DETECT_TARGETS: { label: string; port: number; path?: string }[] = [
   { label: "GPT4All", port: 4891 },
   { label: "MLX Omni Server", port: 10240 },
   { label: "Docker Model Runner", port: 12434, path: "/engines/v1" },
+  { label: "LiteLLM", port: 4000 },
+  { label: "exo", port: 52415 },
 ];
 
 export interface FoundServer {
@@ -276,6 +296,16 @@ export function budgetForContext(contextTokens: number): ContextBudget {
   };
 }
 
+/**
+ * The longest reply a local model may write when Max output is automatic. The
+ * budget above holds a quarter of the window free, so an answer always has
+ * room; a short prompt leaves far more than that, and an interactive page or a
+ * document needs it. llm.ts still cuts this to the room the prompt leaves.
+ */
+export function replyCap(contextTokens: number): number {
+  return Math.max(512, Math.min(16_384, Math.floor(contextTokens / 2)));
+}
+
 export function contextBudget(s: Pick<Settings, "provider" | "localContext" | "localBaseUrl" | "model">): ContextBudget {
   return s.provider === "local" ? budgetForContext(effectiveContext(s)) : CLOUD_BUDGET;
 }
@@ -306,6 +336,53 @@ export interface ServerContext {
   loaded: number | null;
   /** The model's own maximum, when the server says. */
   max: number | null;
+  /** Whether it can call tools; left out when the server doesn't say (vLLM, SGLang…). */
+  tools?: boolean;
+  /** Whether it can read images; left out when the server doesn't say. */
+  vision?: boolean;
+}
+
+/** The abilities a server names for a model. */
+export type ModelAbilities = Pick<ServerContext, "tools" | "vision">;
+
+/** Ollama POST /api/show: "capabilities": ["completion", "tools", "vision"…] (older versions don't say). */
+export function parseOllamaAbilities(json: unknown): ModelAbilities {
+  const caps = (json as { capabilities?: unknown } | null)?.capabilities;
+  return Array.isArray(caps) && caps.length ? { tools: caps.includes("tools"), vision: caps.includes("vision") } : {};
+}
+
+/**
+ * LM Studio's model list: capabilities { vision, trained_for_tool_use } in
+ * /api/v1, type "vlm" and capabilities ["tool_use"] in /api/v0. It can prompt
+ * any model into calling tools, so one not trained for it isn't ruled out.
+ */
+export function parseLmStudioAbilities(json: unknown, model: string): ModelAbilities {
+  const o = json as { models?: unknown; data?: unknown } | null;
+  type Entry = { key?: unknown; id?: unknown; type?: unknown; capabilities?: unknown; loaded_instances?: unknown };
+  const list = (Array.isArray(o?.models) ? o.models : Array.isArray(o?.data) ? o.data : []) as Entry[];
+  const m = list.find(
+    (e) => e.key === model || e.id === model || (Array.isArray(e.loaded_instances) && e.loaded_instances.some((i: { id?: unknown }) => i?.id === model))
+  );
+  if (!m) return {};
+  if (Array.isArray(m.capabilities)) return { vision: m.type === "vlm", ...(m.capabilities.includes("tool_use") ? { tools: true } : {}) };
+  const caps = m.capabilities as { vision?: unknown; trained_for_tool_use?: unknown } | undefined;
+  if (caps && typeof caps === "object")
+    return {
+      ...(typeof caps.vision === "boolean" ? { vision: caps.vision } : {}),
+      ...(caps.trained_for_tool_use === true ? { tools: true } : {}),
+    };
+  return typeof m.type === "string" ? { vision: m.type === "vlm" } : {};
+}
+
+/** llama.cpp GET /props: modalities { vision } and what the model's chat template supports. */
+export function parseLlamaAbilities(json: unknown): ModelAbilities {
+  const o = json as { modalities?: { vision?: unknown }; chat_template_caps?: { supports_tools?: unknown; supports_tool_calls?: unknown } } | null;
+  const caps = o?.chat_template_caps;
+  return {
+    ...(typeof o?.modalities?.vision === "boolean" ? { vision: o.modalities.vision } : {}),
+    // llama.cpp can still prompt a template without tools into calling them, so only a yes is news.
+    ...(caps?.supports_tools === true || caps?.supports_tool_calls === true ? { tools: true } : {}),
+  };
 }
 
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : null);
@@ -428,21 +505,55 @@ export async function readServerContext(server: { baseUrl: string; key: string }
   const k = parseKoboldContext(kobold);
   if (k) return { server: "KoboldCpp", loaded: k, max: null };
   // Strata lists an unloaded model too; its window is known only once loaded.
-  if (isStrataStatus(strata)) return { server: "Strata", loaded: parseLlamaProps(props) ?? parseLlamaSlots(slots), max: null };
+  if (isStrataStatus(strata)) return { server: "Strata", loaded: parseLlamaProps(props) ?? parseLlamaSlots(slots), max: null, ...parseLlamaAbilities(props) };
   const ollama = parseOllamaPs(ps, model);
   if (ollama !== undefined) {
     const show = await getJson(`${root}/api/show`, server.key, { method: "POST", body: JSON.stringify({ model }) });
-    return { server: "Ollama", loaded: ollama, max: parseOllamaShow(show) };
+    return { server: "Ollama", loaded: ollama, max: parseOllamaShow(show), ...parseOllamaAbilities(show) };
   }
   const lm = parseLmStudioModels(lms, model);
-  if (lm) return { server: "LM Studio", ...lm };
+  if (lm) return { server: "LM Studio", ...lm, ...parseLmStudioAbilities(lms, model) };
   const t = parseTabbyModel(tabby);
   if (t) return { server: "TabbyAPI", loaded: t, max: null };
   const llama = parseLlamaProps(props) ?? parseLlamaSlots(slots);
-  if (llama) return { server: "llama.cpp", loaded: llama, max: null };
+  if (llama) return { server: "llama.cpp", loaded: llama, max: null, ...parseLlamaAbilities(props) };
   const v = parseVllmModels(models, model);
   if (v) return { server: vllmModel(models, model)?.owned_by === "sglang" ? "SGLang" : "vLLM", loaded: v, max: v };
   return null;
+}
+
+/**
+ * Which of a server's models can read images, as the server itself reports
+ * (Ollama, LM Studio, llama.cpp; nothing is loaded to ask). Models it says
+ * nothing about are left out of the map, and the name is all there is to go by.
+ */
+export async function serverVisionModels(server: { baseUrl: string; key: string }, models: string[]): Promise<Map<string, boolean>> {
+  const out = new Map<string, boolean>();
+  const root = serverRoot(server.baseUrl);
+  if (!root || !models.length) return out;
+  const note = (model: string, a: ModelAbilities) => {
+    if (a.vision !== undefined) out.set(model, a.vision);
+  };
+  const [ps, props, lms] = await Promise.all([
+    getJson(`${root}/api/ps`, server.key),
+    getJson(`${root}/props`, server.key),
+    getJson(`${root}/api/v1/models`, server.key).then((j) => j ?? getJson(`${root}/api/v0/models`, server.key)),
+  ]);
+  for (const m of models) note(m, parseLmStudioAbilities(lms, m));
+  if (out.size) return out;
+  // llama.cpp serves one model at a time; with several listed, /props isn't about all of them.
+  if (models.length === 1) note(models[0], parseLlamaAbilities(props));
+  if (parseOllamaPs(ps, "") !== undefined) {
+    const ask = models.slice(0, 60);
+    for (let i = 0; i < ask.length; i += 8) {
+      await Promise.all(
+        ask.slice(i, i + 8).map(async (m) =>
+          note(m, parseOllamaAbilities(await getJson(`${root}/api/show`, server.key, { method: "POST", body: JSON.stringify({ model: m }) })))
+        )
+      );
+    }
+  }
+  return out;
 }
 
 interface CachedContext {
