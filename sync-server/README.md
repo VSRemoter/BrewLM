@@ -89,6 +89,12 @@ account, so a new key only gets what's left. Top-ups (a one-time Polar
 product) add credit that carries over while the plan lasts. The hourly cron
 grants, revokes and rolls over; webhooks do it right away.
 
+Requests go to the cheapest provider that's up, except where `AI_ROUTING`
+(src/aiConfig.ts) says otherwise: it sets the web search engine and, per
+model, a preferred provider or OpenRouter's half-price tier. A provider can be
+cheap because it's broken (one ignored pictures altogether), so try a model
+with real requests before switching to it.
+
 Conflicts are last-writer-wins on each change's hybrid logical clock
 (`<ms>:<counter>:<device>`), checked here and again on the device
 (`src-tauri/src/sync.rs`). The desktop engine is `src/lib/sync.ts`.

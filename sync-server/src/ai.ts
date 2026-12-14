@@ -34,7 +34,7 @@
  * never logged.
  */
 import { userForSession, type User } from "./auth";
-import { AI_CONFIG, AI_ESTIMATES, AI_MONTHLY, AI_RAMP_DAYS, AI_RAMP_SHARE, AI_TOPUP_CREDIT, AI_TRIAL } from "./aiConfig";
+import { AI_CONFIG, AI_ESTIMATES, AI_MONTHLY, AI_RAMP_DAYS, AI_RAMP_SHARE, AI_ROUTING, AI_TOPUP_CREDIT, AI_TRIAL } from "./aiConfig";
 import { BLOCKED_MESSAGE, currentPause, isBlocked, PAUSED_MESSAGE } from "./aiGuard";
 import { overLimit } from "./limits";
 import { createKey, deleteKey, getKey, openKey, OpenRouterError, openRouterConfigured, sealKey, updateKey, usd } from "./openrouter";
@@ -450,11 +450,41 @@ export function modelAllowed(model: unknown): boolean {
   return ALLOWED_MODELS.has(suffix ? model.slice(0, -suffix.length) : model);
 }
 
+/** A model id without its variant (":online"). */
+function baseModel(model: string): string {
+  const suffix = MODEL_SUFFIXES.find((s) => model.endsWith(s));
+  return suffix ? model.slice(0, -suffix.length) : model;
+}
+
+/** Whether a chat request carries a recording (apps up to 5.11 transcribe with a chat model). */
+const hasAudio = (body: Record<string, unknown>) =>
+  Array.isArray(body.messages) &&
+  body.messages.some((m: { content?: unknown } | null) => Array.isArray(m?.content) && m.content.some((p: { type?: unknown } | null) => p?.type === "input_audio"));
+
+/**
+ * Who serves a chat request, and which search engine it uses, where the app
+ * didn't say (AI_ROUTING): the cheapest provider that's up, or the one the
+ * config puts first with the cheapest as backup.
+ */
+function routeChat(body: Record<string, unknown>): void {
+  const model = String(body.model);
+  const route = AI_ROUTING.models[baseModel(model)];
+  if (body.provider === undefined) {
+    body.provider = { ...(route?.order ? { order: route.order } : {}), sort: "price" };
+    // ":floor" also lets OpenRouter's flex endpoints compete on price; it can't join another variant,
+    // and recordings (never tried on flex) stay on the normal service.
+    if (route?.floor && model === baseModel(model) && !hasAudio(body)) body.model = `${model}:floor`;
+  }
+  if (Array.isArray(body.plugins))
+    body.plugins = body.plugins.map((p: unknown) =>
+      p && typeof p === "object" && (p as { id?: unknown }).id === "web" && (p as { engine?: unknown }).engine === undefined ? { ...p, ...AI_ROUTING.web } : p
+    );
+}
+
 /** The thinking level the config sets for a tier's model, if any (used only when the app sends none). */
 function defaultEffort(model: unknown): string | undefined {
   if (typeof model !== "string") return undefined;
-  const suffix = MODEL_SUFFIXES.find((s) => model.endsWith(s));
-  const id = suffix ? model.slice(0, -suffix.length) : model;
+  const id = baseModel(model);
   const tiers: { model: string; effort?: string }[] = Object.values(AI_CONFIG.tiers);
   return tiers.find((t) => t.model === id)?.effort;
 }
@@ -521,6 +551,18 @@ async function upstreamError(env: Env, res: Response, row: AiAccount, now: numbe
 }
 
 /**
+ * OpenRouter holds back credit for every request in progress, across all of
+ * BrewLM's keys, and refuses more (402) once a share of the account's balance
+ * is held. Speech holds far more than it costs (a $4 balance allowed two lines
+ * at once, 2026-12-14). Requests finish in seconds, so wait and ask again; a
+ * bigger balance is the real fix.
+ */
+const BUSY_WAITS_MS = [1000, 2000, 4000, 6000];
+async function isBusy(res: Response): Promise<boolean> {
+  return (await res.clone().text().catch(() => "")).includes("in_flight_budget_exhausted");
+}
+
+/**
  * POST /v1/ai/openrouter/<endpoint>: forwards one of BrewLM's AI requests to
  * OpenRouter with the account's key, for a model the config allows. The
  * request is OpenRouter's own format, so the app only swaps the base URL and
@@ -550,9 +592,9 @@ async function proxy(req: Request, env: Env, user: User, endpoint: string, now =
   if (await isBlocked(env, user.id)) return orFail(403, BLOCKED_MESSAGE);
   // OpenRouter's per-user id, for its abuse checks; the account id is opaque.
   if (endpoint === "chat/completions" || endpoint === "audio/transcriptions") body.user = user.id;
-  // The cheapest provider that's up serves each request (the config's prices
-  // assume it); OpenRouter falls back to the next one if it fails.
-  if (endpoint === "chat/completions" && body.provider === undefined) body.provider = { sort: "price" };
+  // Who serves it, and the search engine (the config's prices assume both);
+  // OpenRouter falls back to the next provider if one fails.
+  if (endpoint === "chat/completions") routeChat(body);
   // Thinking effort on Auto: the tier's own level, where the config sets one.
   if (endpoint === "chat/completions" && body.reasoning === undefined) {
     const effort = defaultEffort(body.model);
@@ -563,7 +605,7 @@ async function proxy(req: Request, env: Env, user: User, endpoint: string, now =
     body.provider = { order: [...AI_CONFIG.roles.stt.providers] };
   const payload = JSON.stringify(body);
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0, busy = 0; attempt < 2; attempt++) {
     const acct = await accountKey(env, user.id, now);
     if (!acct) return orFail(402, NO_AI);
     const res = await fetch(`${env.OPENROUTER_API_URL.replace(/\/$/, "")}/${endpoint}`, {
@@ -581,6 +623,12 @@ async function proxy(req: Request, env: Env, user: User, endpoint: string, now =
       // The key was deleted or expired on OpenRouter's side: replace it once.
       await res.body?.cancel();
       await forgetKey(env, acct.row, now);
+      continue;
+    }
+    if (res.status === 402 && busy < BUSY_WAITS_MS.length && (await isBusy(res))) {
+      await res.body?.cancel();
+      await scheduler.wait(BUSY_WAITS_MS[busy++]);
+      attempt--;
       continue;
     }
     if (!res.ok) return upstreamError(env, res, acct.row, now);

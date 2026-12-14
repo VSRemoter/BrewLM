@@ -44,6 +44,7 @@ const orKeys = new Map<string, { key: string; name: string; limit: number | null
 /** The last inference request per key hash (test files run at once, so never one shared "last"). */
 const orLast = new Map<string, { path: string; auth: string | null; referer: string | null; body: unknown }>();
 let orBroke = false;
+let orBusyDone = false;
 let orCredits = { total: 100, used: 0 };
 const INFERENCE = ["/chat/completions", "/audio/speech", "/audio/transcriptions", "/embeddings", "/images"];
 async function fakeOpenRouter(req: Request, url: URL): Promise<Response> {
@@ -78,6 +79,14 @@ async function fakeOpenRouter(req: Request, url: URL): Promise<Response> {
       );
     }
     if (orBroke) return Response.json({ error: { message: "Insufficient credits", code: 402 } }, { status: 402 });
+    // Too many requests in progress for the balance: refused once, then fine.
+    if ((body as { input?: unknown }).input === "busy/once" && !orBusyDone) {
+      orBusyDone = true;
+      return Response.json(
+        { error: { message: "This request would exceed your available credits given your current in-flight requests.", code: 402, metadata: { reason: "in_flight_budget_exhausted", limit_source: "openrouter_in_flight_budget" } } },
+        { status: 402 }
+      );
+    }
     if ((body as { input?: unknown }).input === "fail/budget")
       return Response.json(
         {

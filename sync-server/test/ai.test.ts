@@ -2,7 +2,7 @@ import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { cycleOf, reconcile, reconcileAll, restOfMonth, type AiAccount } from "../src/ai";
-import { AI_CONFIG, AI_ESTIMATES, AI_MONTHLY, AI_TOPUP_CREDIT, AI_TRIAL } from "../src/aiConfig";
+import { AI_CONFIG, AI_ESTIMATES, AI_MONTHLY, AI_ROUTING, AI_TOPUP_CREDIT, AI_TRIAL } from "../src/aiConfig";
 import { sha256 } from "../src/auth";
 
 
@@ -228,6 +228,7 @@ describe("BrewLM AI proxy", () => {
     expect(other.error).toMatch(/doesn't run openai\/gpt-9-ultra/);
     expect((await ask(p.session, { ...chat, models: [AI_CONFIG.tiers.fast.model, "openai/gpt-9-ultra"] }, "chat/completions")).status).toBe(403);
     expect((await ask(p.session, { model: AI_CONFIG.roles.tts.model, input: "hi", voice: "Puck" }, "audio/speech")).status).toBe(200);
+    expect((await ask(p.session, { model: AI_CONFIG.roles.tts.english.model, input: "hi", voice: "Ava_v3.1" }, "audio/speech")).status).toBe(200);
     const stt = { model: AI_CONFIG.roles.stt.model, input_audio: { data: "AAAA", format: "m4a" } };
     expect((await ask(p.session, stt, "audio/transcriptions")).status).toBe(200);
     const sentStt = await last((await row(p.id))!.key_hash!);
@@ -266,6 +267,34 @@ describe("BrewLM AI proxy", () => {
     expect(await send({ model: AI_CONFIG.tiers.smart.model })).toBeUndefined();
   });
 
+  it("routes to the config's providers and search engine only when the app names none", async () => {
+    const p = await account("proxy-routing@example.com", "pro");
+    const send = async (body: Record<string, unknown>) => {
+      expect((await ask(p.session, { messages: [{ role: "user", content: "hi" }], ...body }, "chat/completions")).status).toBe(200);
+      return (await last((await row(p.id))!.key_hash!)).body;
+    };
+    const smart = AI_CONFIG.tiers.smart.model;
+    const vision = AI_CONFIG.roles.vision;
+    // Every routed model is one the config runs (a tier's model changed without its route would go unnoticed).
+    const used = JSON.stringify([AI_CONFIG.tiers, AI_CONFIG.roles]);
+    for (const model of Object.keys(AI_ROUTING.models)) expect(used).toContain(`"${model}"`);
+
+    expect((await send({ model: AI_CONFIG.tiers.fast.model })).provider).toEqual({ sort: "price" });
+    expect((await send({ model: smart })).provider).toEqual({ sort: "price" });
+    expect((await send({ model: `${smart}:online` })).provider).toEqual({ sort: "price" });
+    expect(await send({ model: vision })).toMatchObject({ model: `${vision}:floor`, provider: { sort: "price" } });
+    expect((await send({ model: `${vision}:online` })).model).toBe(`${vision}:online`);
+    const recording = [{ role: "user", content: [{ type: "text", text: "Transcribe" }, { type: "input_audio", input_audio: { data: "AAAA", format: "wav" } }] }];
+    expect((await send({ model: vision, messages: recording })).model).toBe(vision);
+    // The app's own choice stays as sent.
+    expect(await send({ model: vision, provider: { order: ["x"] } })).toMatchObject({ model: vision, provider: { order: ["x"] } });
+
+    const web = (extra = {}) => ({ id: "web", max_results: 5, ...extra });
+    expect((await send({ model: smart, plugins: [web(), { id: "file-parser" }] })).plugins).toEqual([web(AI_ROUTING.web), { id: "file-parser" }]);
+    expect((await send({ model: smart, plugins: [web({ engine: "exa" })] })).plugins).toEqual([web({ engine: "exa" })]);
+    expect((await send({ model: smart })).plugins).toBeUndefined();
+  });
+
   it("says when the month's allowance is used up, and blames nobody when BrewLM's credit is", async () => {
     const p = await account("proxy-spent@example.com", "pro");
     await getKey(p.session);
@@ -283,6 +312,9 @@ describe("BrewLM AI proxy", () => {
     expect(other.status).toBe(403);
     expect(other.error).toBe("Not available in your region. See");
     expect(other.text).not.toMatch(/openrouter\.ai|provider detail/);
+
+    // Briefly too many requests in progress for BrewLM's balance: the proxy waits and asks again.
+    expect((await ask(p.session, { ...EMBED, input: "busy/once" })).status).toBe(200);
 
     // BrewLM's own budget on OpenRouter is no fault of the subscriber's: "unavailable", no details.
     const budget = await ask(p.session, { ...EMBED, input: "fail/budget" });

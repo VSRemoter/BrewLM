@@ -16,11 +16,13 @@ export const AI_CONFIG = {
   /** What users pick between (model names stay hidden in the app). */
   tiers: {
     fast: { label: "Fast", model: "z-ai/glm-5.3-flash" },
-    smart: { label: "Smart", model: "deepseek/deepseek-v4.1-flash-1017" },
+    smart: { label: "Smart", model: "deepseek/deepseek-v4.1-flash-1214" },
     /**
      * `effort`: the thinking level the proxy asks for when the app sends none
      * (Thinking effort on Auto). Muse Ember's own default is max, which is slow
      * and thinks through far more tokens; a level the user picks still wins.
+     * Fast has none on purpose: "low" saved about 6% a reply and got more of the
+     * test questions wrong (9 of 116, against 2).
      */
     best: { label: "Best", model: "meta/muse-ember", effort: "high" },
   },
@@ -38,6 +40,7 @@ export const AI_CONFIG = {
     "x-ai/grok-4.7": "best",
     "google/gemini-4-argon": "best",
     "moonshotai/kimi-k3.1-pro": "best",
+    "deepseek/deepseek-v4.1-flash-1017": "smart",
     "openai/gpt-6-luna": "smart",
     "qwen/qwen3.8-flash": "smart",
     "mistralai/mistral-large-4-0": "smart",
@@ -47,9 +50,19 @@ export const AI_CONFIG = {
   roles: {
     /** Titles, chunk summaries, condensing: always cheap, whatever tier is picked. */
     background: "z-ai/glm-5.3-flash",
-    research: { planner: "deepseek/deepseek-v4.1-flash-1017", reader: "z-ai/glm-5.3-flash" },
+    research: { planner: "deepseek/deepseek-v4.1-flash-1214", reader: "z-ai/glm-5.3-flash" },
     // HeyGen voices: nadine, tabitha, noelle, meredith, sabrina, bram, gareth, lucian, weston, vincent.
-    tts: { model: "heygen/heygen-voice-1-turbo", voices: { host: "nadine", cohost: "gareth" } },
+    tts: {
+      model: "heygen/heygen-voice-1-turbo",
+      voices: { host: "nadine", cohost: "gareth" },
+      /**
+       * English scripts, at 40% of HeyGen's price ($0.0145 for 10 minutes, measured 2026-12-14). These
+       * voices speak only English, so the app keeps other languages on HeyGen, which also takes over when
+       * this one fails. App versions that don't know the field use HeyGen for everything. Others: American
+       * Abby, Annie, Beth, Andy, David…; British Emily, Luna, Eric, Luca.
+       */
+      english: { model: "qwen/qwen-audio-3.1-tts-flash", voices: { host: "Ava_v3.1", cohost: "Brian_v3.1" } },
+    },
     /** Speech to text, through OpenRouter's /audio/transcriptions (not a chat model). */
     stt: { model: "openai/whisper-large-v3-turbo", providers: ["deepinfra"] },
     /** Reads pictures, scanned pages and slides. */
@@ -67,15 +80,42 @@ export const AI_CONFIG = {
 } as const;
 
 /**
+ * How the proxy (ai.ts) asks OpenRouter for the cheapest service that is still
+ * accurate. Kept out of AI_CONFIG: the app doesn't need it. Each choice was
+ * measured with real requests on 2026-12-14; measure again before changing one.
+ */
+export const AI_ROUTING = {
+  /**
+   * Web search (Deep Research, /search, /fetch) for requests that name no
+   * engine: $0.001 a search against $0.007 for OpenRouter's default (Exa),
+   * with results as relevant in the four languages compared (English, Spanish,
+   * German, Japanese), and good ones in Arabic, Russian, Hindi and Chinese.
+   */
+  web: { engine: "parallel", mode: "fast" },
+  /** By model (`order`: providers to try first); one that isn't here, like Smart's, goes to the cheapest provider that's up. */
+  models: {
+    /**
+     * `floor`: Google's half-price "flex" service first, then the normal one by
+     * itself when flex is full. Same model, same accuracy on test scans. (GLM 5.3
+     * Flash is cheaper still, but misread 3.5 times as many values on poor scans,
+     * and its cheapest provider ignores pictures altogether.)
+     */
+    "google/gemini-3.5-flash-lite": { floor: true },
+  } as Record<string, { order?: string[]; floor?: boolean }>,
+} as const;
+
+/**
  * Rough cost of one of each thing, in US dollars of OpenRouter credit, for the
- * "≈ N left" estimates (prices checked 2026-11-07, transcription 2026-12-11; cheapest providers first,
+ * "≈ N left" estimates (prices checked 2026-11-07, transcription 2026-12-11, research 2026-12-14; cheapest providers first,
  * rounded up to stay on the safe side). Never sent to the app: it shows
  * counts and a percentage, not dollars.
  */
 export const AI_ESTIMATES = {
   chats: 0.001, // a Fast (GLM 5.3 Flash) reply with ~20k tokens of sources
-  audioOverviews: 0.05, // ~10 minutes: ~9,000 characters of HeyGen voice ($4/M) plus the script
-  researchRuns: 0.08, // mostly web-search fees
+  // ~10 minutes: ~9,000 characters of HeyGen voice ($4/M) plus the script. English ones cost about
+  // $0.02 on apps that use tts.english; lower this once most do.
+  audioOverviews: 0.05,
+  researchRuns: 0.02, // up to 6 searches (~$0.0015 each with the reader model) plus planning and the report
   // Whisper Large V3 Turbo: $0.012/hour on DeepInfra, tried first; Groq and Prime Intellect
   // ($0.04/hour) take over only when it's down. (5.11 and older still use Gemini, ~$0.065/hour.)
   transcriptionHours: 0.015,
