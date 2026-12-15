@@ -14,7 +14,11 @@
  * Storage: the vault keeps running totals of record and blob bytes and
  * refuses writes that would take it past the caller's plan limit (writes that
  * shrink it, like deletes, always go through). Each record counts its payload,
- * its key and a fixed overhead, so a flood of empty records isn't free. A file
+ * its key (in UTF-8 bytes, as stored) and a fixed overhead, so a flood of
+ * empty records isn't free. File totals (bytes and count, landed and on their
+ * way) are kept by triggers on every change to `blobs` and `uploads`, so no
+ * request adds files up row by row: that cost grew with every file, and empty
+ * files are free to make. A vault holds at most MAX_FILES files. A file
  * counts from the moment its upload is let in (`reserveBlob`): an upload in
  * progress holds its full size, and when it lands (`commitBlob`) the size R2
  * reports replaces it. Anything stored under the vault in R2 counts, even if
@@ -56,9 +60,64 @@ export const SWEEP_GRACE_MS = 2 * 60 * 1000;
 export const STALE_UPLOAD_MS = 2 * 60 * 60 * 1000;
 /** What a record costs beyond its payload and key (seq, version, device, row). */
 export const RECORD_OVERHEAD = 100;
-/** A record's counted size, in SQL over the `changes` table. */
-const RECORD_BYTES = `length(payload) + length(key) + ${RECORD_OVERHEAD}`;
-const ACCOUNTING_VERSION = 2;
+/** A record's counted size, in SQL over the `changes` table: UTF-8 bytes, as SQLite stores text. */
+const RECORD_BYTES = `length(CAST(payload AS BLOB)) + length(CAST(key AS BLOB)) + ${RECORD_OVERHEAD}`;
+/** 3: records counted in UTF-8 bytes (not characters), file totals kept by triggers. */
+const ACCOUNTING_VERSION = 3;
+
+/** UTF-8 length of a string, as SQLite stores it (a lone surrogate is stored as 3 bytes). */
+export function utf8Length(s: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      n += 4;
+      i++;
+    } else n += 3;
+  }
+  return n;
+}
+/** A change's counted size (RECORD_BYTES, before it's stored). */
+const changeBytes = (c: { key: string; payload: string }) => utf8Length(c.payload) + utf8Length(c.key) + RECORD_OVERHEAD;
+
+/**
+ * Files one vault may hold (counted and on their way). Far above a real
+ * library, and the most a sweep can be told about (index.ts MAX_LIVE). The
+ * storage limit alone wouldn't stop millions of empty files.
+ */
+export const MAX_FILES = 200_000;
+/**
+ * Uploads let in and not yet settled, per vault. The app sends one file at a
+ * time per device; an upload cut off holds its place until it's settled
+ * (STALE_UPLOAD_MS), so abandoned ones can't pile up past this.
+ */
+export const MAX_OPEN_UPLOADS = 32;
+
+/** Running totals of `blobs` and `uploads` (usage rows), kept on every change to either. */
+const FILE_TRIGGERS = [
+  `CREATE TRIGGER IF NOT EXISTS blobs_ins AFTER INSERT ON blobs BEGIN
+     UPDATE usage SET v = v + NEW.size WHERE k = 'blob_bytes';
+     UPDATE usage SET v = v + 1 WHERE k = 'blob_count';
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS blobs_upd AFTER UPDATE OF size ON blobs BEGIN
+     UPDATE usage SET v = v + NEW.size - OLD.size WHERE k = 'blob_bytes';
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS blobs_del AFTER DELETE ON blobs BEGIN
+     UPDATE usage SET v = v - OLD.size WHERE k = 'blob_bytes';
+     UPDATE usage SET v = v - 1 WHERE k = 'blob_count';
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS uploads_ins AFTER INSERT ON uploads BEGIN
+     UPDATE usage SET v = v + NEW.size WHERE k = 'upload_bytes';
+     UPDATE usage SET v = v + 1 WHERE k = 'upload_count';
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS uploads_del AFTER DELETE ON uploads BEGIN
+     UPDATE usage SET v = v - OLD.size WHERE k = 'upload_bytes';
+     UPDATE usage SET v = v - 1 WHERE k = 'upload_count';
+   END`,
+];
+const FILE_TOTALS = ["blob_bytes", "blob_count", "upload_bytes", "upload_count"];
 /**
  * Records live in the Durable Object (10 GB at most, and dearer than R2):
  * whatever the plan, they stop here. The app moves rows over 1 MB to R2.
@@ -66,7 +125,7 @@ const ACCOUNTING_VERSION = 2;
 export const MAX_RECORD_BYTES = 2 * 1024 ** 3;
 /**
  * Uploads let in per day (UTC), times the account's cap factor (limits.ts
- * capFactor: doubled in its first week, for a first sync). Above a real
+ * capFactor: doubled in a paid account's first week, for a first sync). Above a real
  * library's day, and a cap on what a flood costs: about $0.70 a month in R2
  * writes. Past it, uploads wait for the next day; nothing else stops.
  */
@@ -102,8 +161,6 @@ export type StoredChange = Change & {
   seq: number;
   device: string;
 };
-
-class StorageFull extends Error {}
 
 export class Vault extends DurableObject<Env> {
   private sql: SqlStorage;
@@ -147,13 +204,19 @@ export class Vault extends DurableObject<Env> {
       started INTEGER NOT NULL
     )`);
     this.sql.exec("INSERT OR IGNORE INTO usage (k, v) VALUES ('epoch', 0)");
-    // New vaults, and ones counted before keys and overhead were: (re)count records once.
+    for (const k of FILE_TOTALS) this.sql.exec("INSERT OR IGNORE INTO usage (k, v) VALUES (?, 0)", k);
+    for (const t of FILE_TRIGGERS) this.sql.exec(t);
+    // New vaults, and ones counted the old way: (re)count records and files once.
     const acct = this.sql.exec<{ v: number }>("SELECT v FROM usage WHERE k = 'accounting'").toArray()[0]?.v ?? 0;
     if (acct < ACCOUNTING_VERSION)
       this.ctx.storage.transactionSync(() => {
         this.sql.exec(
           `INSERT OR REPLACE INTO usage (k, v) SELECT 'records', coalesce(sum(${RECORD_BYTES}), 0) FROM changes`
         );
+        this.sql.exec("INSERT OR REPLACE INTO usage (k, v) SELECT 'blob_bytes', coalesce(sum(size), 0) FROM blobs");
+        this.sql.exec("INSERT OR REPLACE INTO usage (k, v) SELECT 'blob_count', count(*) FROM blobs");
+        this.sql.exec("INSERT OR REPLACE INTO usage (k, v) SELECT 'upload_bytes', coalesce(sum(size), 0) FROM uploads");
+        this.sql.exec("INSERT OR REPLACE INTO usage (k, v) SELECT 'upload_count', count(*) FROM uploads");
         this.sql.exec("INSERT OR REPLACE INTO usage (k, v) VALUES ('accounting', ?)", ACCOUNTING_VERSION);
       });
     this.sql.exec(`CREATE TABLE IF NOT EXISTS links (
@@ -220,13 +283,16 @@ export class Vault extends DurableObject<Env> {
     return { ok: true, version: version + 1 };
   }
 
-  /** Bytes stored: records (the change log) and blobs (files in R2, landed or on their way). */
+  /** Bytes stored: records (the change log) and blobs (files in R2, landed or on their way). Running totals only. */
   usage(): { records: number; blobs: number; total: number } {
-    const records = this.sql.exec<{ v: number }>("SELECT v FROM usage WHERE k = 'records'").one().v;
-    const landed = this.sql.exec<{ s: number | null }>("SELECT sum(size) AS s FROM blobs").one().s ?? 0;
-    const moving = this.sql.exec<{ s: number | null }>("SELECT sum(size) AS s FROM uploads").one().s ?? 0;
-    const blobs = landed + moving;
+    const records = this.counter("records");
+    const blobs = this.counter("blob_bytes") + this.counter("upload_bytes");
     return { records, blobs, total: records + blobs };
+  }
+
+  /** Files counted and on their way (running totals). */
+  fileCount(): { files: number; uploading: number } {
+    return { files: this.counter("blob_count"), uploading: this.counter("upload_count") };
   }
 
   /**
@@ -242,12 +308,15 @@ export class Vault extends DurableObject<Env> {
     limit: number,
     factor = 1,
     now = Date.now()
-  ): Promise<{ ok: boolean; token: string; busy?: boolean }> {
-    await this.settleUploads(vault, now);
+  ): Promise<{ ok: boolean; token: string; busy?: boolean; crowded?: boolean; tooMany?: boolean }> {
     const day = `uploads:${new Date(now).toISOString().slice(0, 10)}`;
-    const today = this.sql.exec<{ v: number }>("SELECT v FROM usage WHERE k = ?", day).toArray()[0]?.v ?? 0;
-    if (today >= MAX_UPLOADS_PER_DAY * factor) return { ok: false, token: "", busy: true };
+    // Before settling: a refused upload costs no storage lookups.
+    if (this.counter(day) >= MAX_UPLOADS_PER_DAY * factor) return { ok: false, token: "", busy: true };
+    await this.settleUploads(vault, now);
+    const { files, uploading } = this.fileCount();
+    if (uploading >= MAX_OPEN_UPLOADS) return { ok: false, token: "", crowded: true };
     const counted = this.sql.exec<{ size: number }>("SELECT size FROM blobs WHERE id = ?", id).toArray()[0]?.size ?? -1;
+    if (counted < 0 && files + uploading >= MAX_FILES) return { ok: false, token: "", tooMany: true };
     if (size > counted && this.usage().total + size > limit) return { ok: false, token: "" };
     const token = crypto.randomUUID();
     this.ctx.storage.transactionSync(() => {
@@ -293,13 +362,25 @@ export class Vault extends DurableObject<Env> {
     );
   }
 
+  private settling: Promise<void> | null = null;
+
   /**
    * Uploads unfinished for hours were most likely cut off before their
    * bookkeeping: count whatever R2 holds for them and drop the reservation.
+   * One at a time: a call made while one runs waits for it instead of looking
+   * up the same files again.
    */
-  private async settleUploads(vault: string, now: number): Promise<void> {
+  private settleUploads(vault: string, now: number): Promise<void> {
+    this.settling ??= this.settleNow(vault, now).finally(() => (this.settling = null));
+    return this.settling;
+  }
+
+  private async settleNow(vault: string, now: number): Promise<void> {
     const stale = this.sql
-      .exec<{ token: string; id: string }>("SELECT token, id FROM uploads WHERE started < ?", now - STALE_UPLOAD_MS)
+      .exec<{ token: string; id: string }>(
+        `SELECT token, id FROM uploads WHERE started < ? LIMIT ${MAX_OPEN_UPLOADS}`,
+        now - STALE_UPLOAD_MS
+      )
       .toArray();
     for (const u of stale) {
       const obj = await this.env.BLOBS.head(`${vault}/${u.id}`);
@@ -436,25 +517,43 @@ export class Vault extends DurableObject<Env> {
     now = Date.now()
   ): { accepted: number; stale: string[]; cursor: number; usedBytes: number; full?: boolean; busy?: boolean } {
     const stale: string[] = [];
-    let accepted = 0;
     // Checked before anything is written, so a refused push costs no writes; a
     // push let in at the edge can pass the cap by at most MAX_PUSH.
     const day = `changes:${new Date(now).toISOString().slice(0, 10)}`;
     if (changes.length > 0 && this.counter(day) >= MAX_CHANGES_PER_DAY * factor)
       return { accepted: 0, stale: [], cursor: this.cursor(), usedBytes: this.usage().total, busy: true };
-    try {
+    // Decide every change, and the storage it adds, before writing any: a push
+    // refused for space must cost no writes. (Rows written and then rolled back
+    // are still billed, and a refused push never reaches the daily cap.)
+    const seen = new Map<string, { hlc: string; len: number } | null>();
+    const take: Change[] = [];
+    let delta = 0;
+    for (const c of changes) {
+      let cur = seen.get(c.key);
+      if (cur === undefined)
+        cur =
+          this.sql
+            .exec<{ hlc: string; len: number }>(`SELECT hlc, ${RECORD_BYTES} AS len FROM changes WHERE key = ?`, c.key)
+            .toArray()[0] ?? null;
+      if (cur && cur.hlc >= c.hlc) {
+        seen.set(c.key, cur);
+        stale.push(c.key);
+        continue;
+      }
+      const len = changeBytes(c);
+      delta += len - (cur?.len ?? 0);
+      seen.set(c.key, { hlc: c.hlc, len });
+      take.push(c);
+    }
+    if (delta > 0) {
+      const used = this.usage();
+      if (used.total + delta > limit || used.records + delta > MAX_RECORD_BYTES)
+        return { accepted: 0, stale: [], cursor: this.cursor(), usedBytes: used.total, full: true };
+    }
+    if (take.length > 0)
       this.ctx.storage.transactionSync(() => {
         let seq = this.cursor();
-        let delta = 0;
-        for (const c of changes) {
-          const cur = this.sql
-            .exec<{ hlc: string; len: number }>(`SELECT hlc, ${RECORD_BYTES} AS len FROM changes WHERE key = ?`, c.key)
-            .toArray()[0];
-          if (cur && cur.hlc >= c.hlc) {
-            stale.push(c.key);
-            continue;
-          }
-          delta += c.payload.length + c.key.length + RECORD_OVERHEAD - (cur?.len ?? 0);
+        for (const c of take) {
           seq += 1;
           this.sql.exec(
             `INSERT INTO changes (key, seq, hlc, device, payload) VALUES (?, ?, ?, ?, ?)
@@ -466,29 +565,17 @@ export class Vault extends DurableObject<Env> {
             device,
             c.payload
           );
-          accepted += 1;
-        }
-        if (delta > 0) {
-          const used = this.usage();
-          if (used.total + delta > limit || used.records + delta > MAX_RECORD_BYTES) throw new StorageFull();
         }
         this.sql.exec("UPDATE usage SET v = v + ? WHERE k = 'records'", delta);
-        if (accepted > 0) {
-          // One counter per day; earlier days' go.
-          this.sql.exec("DELETE FROM usage WHERE k LIKE 'changes:%' AND k != ?", day);
-          this.sql.exec(
-            "INSERT INTO usage (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = v + excluded.v",
-            day,
-            accepted
-          );
-        }
+        // One counter per day; earlier days' go.
+        this.sql.exec("DELETE FROM usage WHERE k LIKE 'changes:%' AND k != ?", day);
+        this.sql.exec(
+          "INSERT INTO usage (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = v + excluded.v",
+          day,
+          take.length
+        );
       });
-    } catch (e) {
-      if (e instanceof StorageFull)
-        return { accepted: 0, stale: [], cursor: this.cursor(), usedBytes: this.usage().total, full: true };
-      throw e;
-    }
-    return { accepted, stale, cursor: this.cursor(), usedBytes: this.usage().total };
+    return { accepted: take.length, stale, cursor: this.cursor(), usedBytes: this.usage().total };
   }
 
   /**

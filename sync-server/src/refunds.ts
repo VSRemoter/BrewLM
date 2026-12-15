@@ -22,7 +22,9 @@
 import { planSpentSince, reconcile, topupLeft } from "./ai";
 import { AI_MONTHLY } from "./aiConfig";
 import { isBlocked, purchasesBlocked, PURCHASES_BLOCKED_MESSAGE } from "./aiGuard";
-import type { User } from "./auth";
+import { inboxOf, type User } from "./auth";
+
+export { inboxOf };
 import { refundQuote } from "./billing";
 import { sendAdminEmail, sendUserEmail } from "./email";
 import { polar, PolarError } from "./polar";
@@ -127,17 +129,6 @@ async function planOrders(env: Env, userId: string): Promise<Order[]> {
     .bind(userId)
     .all<Order>();
   return results;
-}
-
-/** The inbox behind an address: a.b+x@gmail.com and ab@googlemail.com are one person. */
-export function inboxOf(email: string): string {
-  const at = email.lastIndexOf("@");
-  let name = email.slice(0, at).toLowerCase();
-  let domain = email.slice(at + 1).toLowerCase();
-  if (name.indexOf("+") > 0) name = name.slice(0, name.indexOf("+"));
-  if (domain === "googlemail.com") domain = "gmail.com";
-  if (domain === "gmail.com") name = name.replaceAll(".", "");
-  return `${name}@${domain}`;
 }
 
 /** When the person had their full refund, on this account or another one of theirs (null = not yet). */

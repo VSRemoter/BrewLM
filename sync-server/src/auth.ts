@@ -13,19 +13,28 @@
  *
  * Only SHA-256 hashes of the pending id, link token and session are stored.
  *
- * Abuse: new accounts can't use throwaway inboxes (disposable.ts), sign-in
- * emails are limited per address and per network, and with TURNSTILE_SITE_KEY
+ * Abuse: new accounts can't use throwaway inboxes (disposable.ts), a free
+ * trial is given once per inbox (inboxOf: a.b+x@gmail.com is ab@gmail.com),
+ * sign-in emails are limited per address, per network (an IPv6 /64 counts as
+ * one), and for everyone together per hour, and with TURNSTILE_SITE_KEY
  * and TURNSTILE_SECRET set the confirm page asks for a Cloudflare Turnstile
  * check, verified here before the sign-in is approved.
  */
 import { isDisposableEmail } from "./disposable";
 import { sendSignInEmail } from "./email";
+import { ipKey } from "./limits";
 
 export const SIGN_IN_TTL_MS = 15 * 60 * 1000;
 export const TRIAL_MS = 14 * 24 * 60 * 60 * 1000;
 const MAX_SIGN_INS_PER_HOUR = 5;
 /** Per network address, across emails: stops the server being used to spam people. */
 const MAX_SIGN_INS_PER_IP_HOUR = 20;
+/**
+ * Sign-in emails for everyone together, per hour: far above real use, and a
+ * ceiling on what a flood from many addresses can send (and cost) before the
+ * sync guard (syncGuard.ts) says so.
+ */
+export const MAX_SIGN_INS_PER_HOUR_ALL = 500;
 /** A session unused this long stops working (each use extends it). */
 export const SESSION_IDLE_MS = 90 * 24 * 60 * 60 * 1000;
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,63}$/;
@@ -38,6 +47,17 @@ export interface User {
 }
 
 const enc = new TextEncoder();
+
+/** The inbox behind an address: a.b+x@gmail.com and ab@googlemail.com are one person. */
+export function inboxOf(email: string): string {
+  const at = email.lastIndexOf("@");
+  let name = email.slice(0, at).toLowerCase();
+  let domain = email.slice(at + 1).toLowerCase();
+  if (name.indexOf("+") > 0) name = name.slice(0, name.indexOf("+"));
+  if (domain === "googlemail.com") domain = "gmail.com";
+  if (domain === "gmail.com") name = name.replaceAll(".", "");
+  return `${name}@${domain}`;
+}
 
 /** Does the request carry ADMIN_TOKEN (compared in constant time)? Never true when it isn't set. */
 export function isAdmin(req: Request, env: Env): boolean {
@@ -93,14 +113,25 @@ export async function startSignIn(req: Request, env: Env): Promise<Response> {
 
   const now = Date.now();
   const hourAgo = now - 60 * 60 * 1000;
-  const ip = req.headers.get("cf-connecting-ip") ?? "";
+  const rawIp = req.headers.get("cf-connecting-ip") ?? "";
+  const ip = rawIp ? ipKey(rawIp) : "";
+  // A burst from one network stops here, before the database.
+  if (ip && !(await env.ACCOUNT_RATE.limit({ key: `signin:${ip}` })).success)
+    return json({ error: "Too many sign-in emails. Try again in an hour." }, 429);
+  // Each count reads only the rows it counts (sign_ins_email, sign_ins_ip, sign_ins_created).
   const recent = await env.DB.prepare(
-    "SELECT sum(email = ?) AS byEmail, sum(ip = ? AND ip != '') AS byIp FROM sign_ins WHERE created_at > ?"
+    `SELECT (SELECT count(*) FROM sign_ins WHERE email = ?1 AND created_at > ?3) AS byEmail,
+            (SELECT count(*) FROM sign_ins WHERE ip = ?2 AND ip != '' AND created_at > ?3) AS byIp,
+            (SELECT count(*) FROM sign_ins WHERE created_at > ?3) AS byAll`
   )
     .bind(email, ip, hourAgo)
-    .first<{ byEmail: number | null; byIp: number | null }>();
+    .first<{ byEmail: number; byIp: number; byAll: number }>();
   if ((recent?.byEmail ?? 0) >= MAX_SIGN_INS_PER_HOUR || (recent?.byIp ?? 0) >= MAX_SIGN_INS_PER_IP_HOUR)
     return json({ error: "Too many sign-in emails. Try again in an hour." }, 429);
+  if ((recent?.byAll ?? 0) >= MAX_SIGN_INS_PER_HOUR_ALL) {
+    console.warn(`auth: ${recent?.byAll} sign-in emails this hour; refusing more`);
+    return json({ error: "BrewLM is getting a lot of sign-ins right now. Try again in a little while." }, 429);
+  }
   // Old attempts are no use to anyone; keep the table small.
   await env.DB.prepare("DELETE FROM sign_ins WHERE created_at < ?").bind(now - 24 * 60 * 60 * 1000).run();
 
@@ -216,8 +247,13 @@ export async function pollSignIn(req: Request, env: Env): Promise<Response> {
     .bind(now, pendingHash)
     .run();
   if (claimed.meta.changes !== 1) return json({ status: "expired" });
-  await env.DB.prepare("INSERT OR IGNORE INTO users (id, email, created_at, trial_ends_at) VALUES (?, ?, ?, ?)")
-    .bind(crypto.randomUUID(), row.email, now, now + TRIAL_MS)
+  // One free trial per inbox: another account at the same inbox starts without one.
+  const inbox = inboxOf(row.email);
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO users (id, email, inbox, created_at, trial_ends_at)
+     SELECT ?1, ?2, ?3, ?4, CASE WHEN EXISTS (SELECT 1 FROM users WHERE inbox = ?3) THEN ?4 ELSE ?5 END`
+  )
+    .bind(crypto.randomUUID(), row.email, inbox, now, now + TRIAL_MS)
     .run();
   const user = (await env.DB.prepare("SELECT * FROM users WHERE email = ?").bind(row.email).first<User>())!;
   const session = randomToken();

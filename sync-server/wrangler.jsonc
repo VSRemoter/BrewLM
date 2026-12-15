@@ -69,6 +69,11 @@
     // the plan or trial ended, with warning emails 30 and 7 days before
     // (src/retention.ts). "0" turns deletion off.
     "LAPSED_DELETE_DAYS": "60",
+    "SYNC_ALERT_REQUESTS": "1000000",
+    "SYNC_CEILING_REQUESTS": "5000000",
+    "SYNC_ALERT_NEW_ACCOUNTS": "100",
+    "SYNC_ALERT_SIGN_INS": "300",
+    "SYNC_ALERT_SHARE_UPLOADS": "100000",
     // Cloudflare Turnstile on the sign-in confirm page (empty = off). The secret
     // is TURNSTILE_SECRET.
     "TURNSTILE_SITE_KEY": "0x4AAAAAAGwbqty8m7YbOtVX"

@@ -189,12 +189,28 @@ refunds to head off a chargeback).
 
 R2 and Durable Objects have no spending cap of their own. If storage or
 request costs ever run away, `npx wrangler secret put SYNC_PAUSED` (value 1)
-stops them within seconds, without a deploy: every vault, shared-link and
-page-fetch request answers 503 ("paused") before it reaches D1, a Durable
-Object or R2. Devices keep their libraries and retry on their own; shared
-links show as unavailable. Accounts, billing, webhooks, BrewLM AI and the
-hourly clean-ups (which only delete) keep running.
+stops them within seconds, without a deploy: every vault, shared-link,
+page-fetch and sign-in-start request answers 503 ("paused") before it reaches
+D1, a Durable Object or R2. Devices keep their libraries and retry on their
+own; shared links show as unavailable. Signed-in accounts, billing, webhooks,
+BrewLM AI and the hourly clean-ups (which only delete) keep running.
 `npx wrangler secret delete SYNC_PAUSED` resumes.
+
+The sync guard (src/syncGuard.ts) does the same by itself. Every 10 minutes
+it adds up all accounts' requests today: past `SYNC_ALERT_REQUESTS` it emails
+REPORT_EMAIL, past `SYNC_CEILING_REQUESTS` it pauses the same routes until
+midnight UTC. It also emails when new accounts, sign-in emails (in the past
+hour) or uploads to shared links (today) pass their `SYNC_ALERT_*` var. Each
+email goes out once a day. Raise the vars in wrangler.jsonc as BrewLM grows.
+
+    GET  /v1/admin/sync          → { paused, today, limits }        (ADMIN_TOKEN)
+    POST /v1/admin/sync/pause    { "paused": true|false, "reason"? }
+
+Per-account caps (limits.ts, vault.ts, shares.ts) bound what one account can
+cost; the guard is for many at once. A free trial is given once per inbox
+(Gmail dots and `+tags` don't make a new one) and gets no first-week
+allowance. Sign-in emails are limited per address, per IPv6 /64 and to 500 an
+hour for everyone.
 
 ### Protecting BrewLM AI (src/aiGuard.ts)
 

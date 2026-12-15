@@ -25,7 +25,7 @@ AI_KEY_SECRET=
 # the usual way.)
 AI_PAUSED=
 # Emergency stop for Sync and shared links, without a deploy: `wrangler secret put SYNC_PAUSED` with 1
-# answers every vault, shared-link and page-fetch request with 503 before it touches storage;
+# answers every vault, shared-link, page-fetch and sign-in-start request with 503 before it touches storage;
 # `wrangler secret delete SYNC_PAUSED` resumes. Accounts, billing and BrewLM AI keep working.
 SYNC_PAUSED=
 # Optional. Cloudflare Turnstile's secret for the sign-in confirm page (with TURNSTILE_SITE_KEY in wrangler.jsonc).

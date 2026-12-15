@@ -21,9 +21,29 @@ export const DAILY_REQUESTS = 30_000;
 export const NEW_ACCOUNT_DAYS = 7;
 export const NEW_ACCOUNT_FACTOR = 2;
 
-/** The daily caps' multiplier for this account: NEW_ACCOUNT_FACTOR in its first week, else 1. */
-export const capFactor = (user: { created_at: number }, now = Date.now()): number =>
-  now - user.created_at < NEW_ACCOUNT_DAYS * 86_400_000 ? NEW_ACCOUNT_FACTOR : 1;
+/**
+ * The daily caps' multiplier for this account: NEW_ACCOUNT_FACTOR in its first
+ * week, else 1. Never for a free trial (`trial`): trials cost nothing to make,
+ * so each one's caps are what a run of throwaway accounts multiplies.
+ */
+export const capFactor = (user: { created_at: number; trial?: boolean }, now = Date.now()): number =>
+  !user.trial && now - user.created_at < NEW_ACCOUNT_DAYS * 86_400_000 ? NEW_ACCOUNT_FACTOR : 1;
+
+/**
+ * The network a request comes from, for per-address limits: an IPv4 address
+ * as it is, an IPv6 address cut to its /64. One IPv6 customer usually holds a
+ * whole /64 (18 quintillion addresses), so a limit per full address limits
+ * nothing.
+ */
+export function ipKey(ip: string): string {
+  if (!ip.includes(":")) return ip;
+  const [head, tail = ""] = ip.toLowerCase().split("::");
+  const left = head ? head.split(":") : [];
+  const right = ip.includes("::") && tail ? tail.split(":") : [];
+  // An IPv4 tail (::ffff:1.2.3.4) is two groups; it only matters past the /64.
+  const groups = ip.includes("::") ? [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill("0"), ...right] : left;
+  return `${groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "") || "0").join(":")}::/64`;
+}
 export const SAMPLE = 50;
 /** Days of counts kept (the hourly cron deletes older ones). */
 const KEEP_DAYS = 2;
@@ -41,7 +61,7 @@ const over = new Map<string, string>();
 export async function overLimit(
   env: Env,
   /** The account, or just its id (no first-week allowance). */
-  user: string | { id: string; created_at: number },
+  user: string | { id: string; created_at: number; trial?: boolean },
   now = Date.now(),
   random = Math.random
 ): Promise<string | null> {

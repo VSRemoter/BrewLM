@@ -304,7 +304,7 @@ describe("data kept without a plan", () => {
 });
 
 describe("the emergency stop", () => {
-  it("answers sync, shared-link and page-fetch requests with 503 before touching storage, and nothing else", async () => {
+  it("answers sync, shared-link, page-fetch and sign-in-start requests with 503 before touching storage, and nothing else", async () => {
     const paused = { ...env, SYNC_PAUSED: "1" } as Env;
     const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
     const ask = (path: string, init?: RequestInit, e = paused) => worker.fetch(new Request(`https://sync.test${path}`, init), e, ctx);
@@ -316,6 +316,7 @@ describe("the emergency stop", () => {
       [`/v1/shares/${"ab".repeat(16)}`, undefined],
       [`/v1/shares/${"ab".repeat(16)}/blobs/f`, undefined],
       ["/v1/fetch", { method: "POST", body: "{}" }],
+      ["/v1/auth/start", { method: "POST", body: "{}" }],
     ] as const) {
       const res = await ask(path, init);
       expect(res.status, path).toBe(503);

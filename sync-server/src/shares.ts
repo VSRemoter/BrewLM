@@ -38,7 +38,14 @@
  * vault (index.ts lowers the vault's limit by them). An upload holds its size
  * from the moment it's let in (`reserve`, one statement that checks every
  * limit, so uploads running at once can't share the same free space) until
- * it's recorded; the hourly sweep settles ones a crash left behind. Two
+ * it's recorded; the hourly sweep settles ones a crash left behind. An owner
+ * has at most MAX_UPLOADS_IN_FLIGHT at once, so abandoned ones can't pile up.
+ *
+ * Nothing stays in storage uncounted: a file that stops being counted (a link
+ * stopped while it arrived, a snapshot replaced, an upload that lost its
+ * place) is listed in share_r2_deletes in the same transaction, then deleted
+ * after the response (`ctx.waitUntil`, which outlives a client that hangs up)
+ * and, failing that, by the hourly sweep. Two
  * uploads of one file: the copy R2 kept is the one counted (`uploaded_at`). Each manifest version is
  * its own R2 object, so a reader never sees half of an update: the new one is
  * stored first, then the version (and object name) moves, then the old one goes.
@@ -50,7 +57,7 @@
  * and what's served comes from Cloudflare's cache when it can. Requests are
  * limited per address and per link (SHARE_RATE, wrangler.jsonc).
  */
-import { overLimit } from "./limits";
+import { ipKey, overLimit } from "./limits";
 import { isAdmin, userForSession, type User } from "./auth";
 import { entitlement } from "./billing";
 import { sendReportEmail } from "./email";
@@ -104,7 +111,13 @@ const SWEEP_BATCH = 25;
 /** An upload still unrecorded after this is settled by the hourly sweep (vault.ts STALE_UPLOAD_MS). */
 export const STALE_SHARE_UPLOAD_MS = 2 * 60 * 60 * 1000;
 /** Abandoned uploads settled per sweep run: each costs a storage lookup. */
-const SETTLE_BATCH = 50;
+const SETTLE_BATCH = 200;
+/** Uploads one owner may have let in and not yet recorded (the app sends one at a time). */
+export const MAX_UPLOADS_IN_FLIGHT = 32;
+/** Listed deletions handled per sweep run (one storage call per 1,000). */
+const DELETE_BATCH = 1000;
+/** A listed deletion younger than this is left to the request that listed it. */
+const DELETE_GRACE_MS = 10 * 60 * 1000;
 
 const PREFIX = (id: string) => `_shares/${id}/`;
 /** Each upload gets its own object, so two devices publishing at once can't overwrite each other's. */
@@ -138,6 +151,7 @@ function json(body: unknown, status = 200, extra: Record<string, string> = {}): 
 const fail = (status: number, error: string) => json({ error }, status);
 const SLOW_DOWN = "Too many requests. Wait a minute and try again.";
 const BUSY_LINK = "This shared notebook is very busy right now. Wait a minute and try again.";
+const CROWDED = "Too many uploads at once. Wait a few minutes and try again.";
 const UPLOADS_TODAY =
   "This account has uploaded an unusually large number of files to shared links today. Try again after midnight UTC.";
 const GONE = "This shared notebook is no longer available.";
@@ -153,7 +167,7 @@ async function flooding(env: Env, key: string): Promise<boolean> {
 export async function sharedBytes(env: Env, ownerId: string): Promise<number> {
   const row = await env.DB.prepare(
     `SELECT (SELECT coalesce(sum(manifest_bytes + blob_bytes), 0) FROM shares WHERE owner_id = ?1 AND stopped_at IS NULL)
-       + (SELECT coalesce(sum(size), 0) FROM share_uploads WHERE owner_id = ?1) AS n`
+       + (${OWNER_MOVING}) AS n`
   )
     .bind(ownerId)
     .first<{ n: number }>();
@@ -161,6 +175,52 @@ export async function sharedBytes(env: Env, ownerId: string): Promise<number> {
 }
 
 const shareBytes = (s: ShareRow) => s.manifest_bytes + s.blob_bytes;
+
+/**
+ * Bytes of an owner's (?1) uploads in flight to links still in use. A stopped
+ * link's leftover uploads hold nothing: their files are deleted, never counted.
+ */
+const OWNER_MOVING = `SELECT coalesce(sum(u.size), 0) FROM share_uploads u JOIN shares s ON s.id = u.share_id
+  WHERE u.owner_id = ?1 AND s.stopped_at IS NULL`;
+
+/** Is a listed deletion's object counted (again)? SQL over share_r2_deletes `d`. */
+const D_COUNTED = `CASE WHEN d.blob IS NULL
+    THEN EXISTS (SELECT 1 FROM shares s WHERE s.id = d.share_id AND s.manifest_key = d.key)
+    ELSE EXISTS (SELECT 1 FROM share_blobs b JOIN shares s ON s.id = b.share_id
+                 WHERE b.share_id = d.share_id AND b.id = d.blob AND s.stopped_at IS NULL) END`;
+
+/**
+ * Delete listed objects that nothing counts, and forget them; ones counted
+ * again by now are only forgotten; ones being uploaded right now wait. With
+ * `keys`, just those (the request that listed them); otherwise the oldest
+ * listed over DELETE_GRACE_MS ago (the hourly sweep).
+ */
+export async function drainDeletes(env: Env, keys: string[] | null = null, now = Date.now()): Promise<number> {
+  if (keys && keys.length === 0) return 0;
+  const where = keys ? `d.key IN (${keys.map(() => "?").join(",")})` : "d.created_at < ?";
+  const { results } = await env.DB.prepare(
+    `SELECT d.key, ${D_COUNTED} AS counted, EXISTS (SELECT 1 FROM share_uploads u WHERE u.key = d.key) AS moving
+     FROM share_r2_deletes d WHERE ${where} ORDER BY d.created_at LIMIT ${DELETE_BATCH}`
+  )
+    .bind(...(keys ?? [now - DELETE_GRACE_MS]))
+    .all<{ key: string; counted: number; moving: number }>();
+  const gone = results.filter((r) => !r.counted && !r.moving).map((r) => r.key);
+  if (gone.length) await env.BLOBS.delete(gone);
+  const done = results.filter((r) => r.counted || !r.moving).map((r) => r.key);
+  for (let i = 0; i < done.length; i += IN_BATCH) {
+    const part = done.slice(i, i + IN_BATCH);
+    await env.DB.prepare(`DELETE FROM share_r2_deletes WHERE key IN (${part.map(() => "?").join(",")})`).bind(...part).run();
+  }
+  return gone.length;
+}
+
+/** Run listed deletions after the response, if the request has a context to outlive it; else now. */
+async function deleteListed(env: Env, ctx: ExecutionContext | undefined, keys: string[]): Promise<void> {
+  if (keys.length === 0) return;
+  const run = drainDeletes(env, keys).catch((e) => console.error(`shares: delete failed (the sweep retries): ${e instanceof Error ? e.message : String(e)}`));
+  if (ctx) ctx.waitUntil(run.then(() => {}));
+  else await run;
+}
 
 const getShare = (env: Env, id: string) => env.DB.prepare("SELECT * FROM shares WHERE id = ?").bind(id).first<ShareRow>();
 
@@ -198,12 +258,13 @@ async function reserve(
          (SELECT manifest_bytes + blob_bytes FROM shares WHERE id = ?2)
            + (SELECT coalesce(sum(size), 0) FROM share_uploads WHERE share_id = ?2) + ?6 <= ?8
          AND ?9 + (SELECT coalesce(sum(manifest_bytes + blob_bytes), 0) FROM shares WHERE owner_id = ?3 AND stopped_at IS NULL)
-           + (SELECT coalesce(sum(size), 0) FROM share_uploads WHERE owner_id = ?3) + ?6 <= ?10))
+           + (${OWNER_MOVING.replaceAll("?1", "?3")}) + ?6 <= ?10))
+       AND (SELECT count(*) FROM share_uploads WHERE owner_id = ?3) < ?12
        AND (?5 IS NULL OR EXISTS (SELECT 1 FROM share_blobs WHERE share_id = ?2 AND id = ?5)
          OR (SELECT blob_count FROM shares WHERE id = ?2)
            + (SELECT count(*) FROM share_uploads WHERE share_id = ?2 AND blob IS NOT NULL) < ?11)`
   )
-    .bind(token, share.id, user.id, key, blob, size, Date.now(), MAX_SHARE_BYTES, vault.total, limitBytes, MAX_SHARE_FILES)
+    .bind(token, share.id, user.id, key, blob, size, Date.now(), MAX_SHARE_BYTES, vault.total, limitBytes, MAX_SHARE_FILES, MAX_UPLOADS_IN_FLIGHT)
     .run();
   return res.meta.changes === 1 ? token : null;
 }
@@ -248,7 +309,7 @@ function recordFile(env: Env, id: string, blob: string, size: number, uploadedAt
  * that no link counts.
  */
 async function settleUploads(env: Env, now: number): Promise<void> {
-  const { results } = await env.DB.prepare(`SELECT * FROM share_uploads WHERE started < ? LIMIT ${SETTLE_BATCH}`)
+  const { results } = await env.DB.prepare(`SELECT * FROM share_uploads WHERE started < ? ORDER BY started LIMIT ${SETTLE_BATCH}`)
     .bind(now - STALE_SHARE_UPLOAD_MS)
     .all<{ token: string; share_id: string; key: string; blob: string | null }>();
   for (const u of results) {
@@ -271,8 +332,10 @@ async function settleUploads(env: Env, now: number): Promise<void> {
  * row stays, marked stopped, so the link answers 410; otherwise it goes too.
  *
  * Marked stopped first: an upload still in flight then finds the link stopped
- * when it records its file, and removes the file itself. Otherwise it could
- * land after the listing below and stay in storage, counted against no one.
+ * when it records its file, and lists the file for deletion. Otherwise it
+ * could land after the listing below and stay in storage, counted against no
+ * one. Its reservation stays until then (or until the hourly sweep settles
+ * it, if the upload was cut off), so the file is never forgotten.
  */
 async function destroy(env: Env, id: string, keepRecord: boolean): Promise<void> {
   await env.DB.prepare("UPDATE shares SET stopped_at = coalesce(stopped_at, ?) WHERE id = ?").bind(Date.now(), id).run();
@@ -284,8 +347,6 @@ async function destroy(env: Env, id: string, keepRecord: boolean): Promise<void>
   } while (cursor);
   await env.DB.batch([
     env.DB.prepare("DELETE FROM share_blobs WHERE share_id = ?").bind(id),
-    // Uploads still in flight find their reservation gone and delete what they stored.
-    env.DB.prepare("DELETE FROM share_uploads WHERE share_id = ?").bind(id),
     keepRecord
       ? env.DB.prepare("UPDATE shares SET manifest_key = '', manifest_bytes = 0, blob_bytes = 0, blob_count = 0 WHERE id = ?").bind(id)
       : env.DB.prepare("DELETE FROM shares WHERE id = ?").bind(id),
@@ -378,7 +439,7 @@ function contentLength(req: Request): number | Response {
 }
 
 export async function shareRoutes(req: Request, env: Env, path: string, ctx?: ExecutionContext): Promise<Response | null> {
-  if (path === "/v1/shares") return ownerRoutes(req, env, null, null);
+  if (path === "/v1/shares") return ownerRoutes(req, env, ctx, null, null);
   const admin = /^\/v1\/admin\/shares\/([0-9a-f]{32})$/.exec(path);
   if (admin) return adminRoute(req, env, admin[1]);
   const m = /^\/v1\/shares\/([^/]+)(?:\/(manifest|sweep|report|blobs\/missing|blobs\/([^/]+)))?$/.exec(path);
@@ -388,7 +449,7 @@ export async function shareRoutes(req: Request, env: Env, path: string, ctx?: Ex
   if (blob !== undefined && !BLOB_RE.test(blob)) return fail(400, "bad blob id");
   if (op === "report") return req.method === "POST" ? report(req, env, id) : fail(405, "method not allowed");
   const publicRead = req.method === "GET" && (op === undefined || op === "manifest" || blob !== undefined);
-  return publicRead ? publicRoutes(req, env, ctx, id, op, blob) : ownerRoutes(req, env, id, op ?? null, blob);
+  return publicRead ? publicRoutes(req, env, ctx, id, op, blob) : ownerRoutes(req, env, ctx, id, op ?? null, blob);
 }
 
 /** Does the owner still have a plan, or lost it under LAPSED_GRACE_MS ago? */
@@ -404,7 +465,7 @@ async function ownerActive(env: Env, ownerId: string, now = Date.now()): Promise
 }
 
 async function report(req: Request, env: Env, id: string): Promise<Response> {
-  const ip = req.headers.get("cf-connecting-ip") ?? "unknown";
+  const ip = ipKey(req.headers.get("cf-connecting-ip") ?? "unknown");
   if (await flooding(env, `share-ip:${ip}`)) return fail(429, SLOW_DOWN);
   const body = await req.json<{ reason?: unknown }>().catch(() => ({}) as { reason?: unknown });
   const reason = typeof body.reason === "string" ? body.reason.trim() : "";
@@ -464,9 +525,24 @@ export async function sweepShares(env: Env, now = Date.now()): Promise<{ removed
     .all<{ id: string; version: number }>();
   for (const r of results) await destroy(env, r.id, r.version > 0);
   await settleUploads(env, now);
+  await drainDeletes(env, null, now);
+  // Stopped links forgotten after a year: whatever storage still holds under
+  // one goes first, so nothing is left there that no record points to.
+  const { results: old } = await env.DB.prepare(
+    `SELECT id FROM shares WHERE stopped_at IS NOT NULL AND stopped_at < ? LIMIT ${SWEEP_BATCH}`
+  )
+    .bind(now - STOPPED_KEPT_MS)
+    .all<{ id: string }>();
+  for (const { id } of old) {
+    const page = await env.BLOBS.list({ prefix: PREFIX(id), limit: 1000 });
+    if (page.objects.length) await env.BLOBS.delete(page.objects.map((o) => o.key));
+    if (page.truncated) continue; // the rest next hour
+    await env.DB.prepare("DELETE FROM shares WHERE id = ? AND NOT EXISTS (SELECT 1 FROM share_uploads WHERE share_id = ?)")
+      .bind(id, id)
+      .run();
+  }
   await env.DB.batch([
     env.DB.prepare("DELETE FROM share_reports WHERE created_at < ?").bind(now - REPORTS_KEPT_MS),
-    env.DB.prepare("DELETE FROM shares WHERE stopped_at IS NOT NULL AND stopped_at < ?").bind(now - STOPPED_KEPT_MS),
     env.DB.prepare("DELETE FROM share_upload_days WHERE day < ?").bind(new Date(now - 2 * DAY_MS).toISOString().slice(0, 10)),
   ]);
   return { removed: results.length };
@@ -480,7 +556,7 @@ async function publicRoutes(
   op: string | undefined,
   blob: string | undefined
 ) {
-  const ip = req.headers.get("cf-connecting-ip") ?? "unknown";
+  const ip = ipKey(req.headers.get("cf-connecting-ip") ?? "unknown");
   if (await flooding(env, `share-ip:${ip}`)) return fail(429, SLOW_DOWN);
   // Many addresses at one link: the per-address limit alone wouldn't stop them.
   if (!(await env.SHARE_RATE.limit({ key: `share:${id}` })).success) return fail(429, BUSY_LINK);
@@ -521,7 +597,7 @@ async function publicRoutes(
   return res;
 }
 
-async function ownerRoutes(req: Request, env: Env, id: string | null, op: string | null, blob?: string) {
+async function ownerRoutes(req: Request, env: Env, ctx: ExecutionContext | undefined, id: string | null, op: string | null, blob?: string) {
   const user = await userForSession(env, req.headers.get("authorization")?.replace(/^Bearer /, "") ?? "");
   if (!user) return fail(401, "unauthorized");
   const limited = await overLimit(env, user.id);
@@ -573,7 +649,8 @@ async function ownerRoutes(req: Request, env: Env, id: string | null, op: string
   if (!share || share.owner_id !== user.id) return fail(404, "no such share");
 
   if (op === null && req.method === "DELETE") {
-    await destroy(env, id, share.version > 0);
+    // Already stopped: its files went then (and nothing can be added since).
+    if (share.stopped_at === null) await destroy(env, id, share.version > 0);
     return new Response(null, { status: 204 });
   }
   // A stopped link can't be changed or brought back; its owner makes a new one.
@@ -656,6 +733,9 @@ async function ownerRoutes(req: Request, env: Env, id: string | null, op: string
   if (!mayWrite) return fail(402, "Sharing links come with a BrewLM Sync plan.");
   const size = contentLength(req);
   if (size instanceof Response) return size;
+  // For the message only: reserve() itself enforces it.
+  const inFlight = await env.DB.prepare("SELECT count(*) AS n FROM share_uploads WHERE owner_id = ?").bind(user.id).first<{ n: number }>();
+  if ((inFlight?.n ?? 0) >= MAX_UPLOADS_IN_FLIGHT) return fail(429, CROWDED);
 
   if (blob !== undefined) {
     const prior = await env.DB.prepare("SELECT size FROM share_blobs WHERE share_id = ? AND id = ?")
@@ -675,30 +755,23 @@ async function ownerRoutes(req: Request, env: Env, id: string | null, op: string
       await release(env, token);
       return fail(502, "upload didn't complete");
     }
-    // One transaction: record the file and give back the reservation.
+    // One transaction: record the file, list it for deletion if no link in
+    // use counts it now (stopped while it came in, or this upload outlived its
+    // reservation), and give back the reservation. A copy R2 stored later
+    // being the counted one is fine: it's under the same name.
     const results = await env.DB.batch([
       ...recordFile(env, id, blob, stored.size, stored.uploaded.getTime(), token),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO share_r2_deletes (key, share_id, blob, created_at)
+         SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM share_blobs b JOIN shares s ON s.id = b.share_id
+           WHERE b.share_id = ?2 AND b.id = ?3 AND s.stopped_at IS NULL)`
+      ).bind(key, id, blob, Date.now()),
       env.DB.prepare("DELETE FROM share_uploads WHERE token = ?").bind(token),
     ]);
-    const recorded = results[1].meta.changes === 1;
-    const held = results[3].meta.changes === 1;
-    if (held && recorded) return json({ ok: true });
+    if (results[3].meta.changes === 0) return json({ ok: true });
+    await deleteListed(env, ctx, [key]);
     const now = await getShare(env, id);
-    if (!now || now.stopped_at !== null) {
-      // Stopped while the file came in: it mustn't stay behind.
-      await env.BLOBS.delete(key);
-      return fail(404, "no such share");
-    }
-    // Let in, not recorded, link in use: a copy R2 stored later is the counted one.
-    if (held) return json({ ok: true });
-    // Outlived its reservation (the sweep settled it as abandoned). Counted
-    // after all if the sweep found this copy; otherwise it mustn't stay.
-    const counted = await env.DB.prepare("SELECT uploaded_at FROM share_blobs WHERE share_id = ? AND id = ?")
-      .bind(id, blob)
-      .first<{ uploaded_at: number }>();
-    if (counted?.uploaded_at === stored.uploaded.getTime()) return json({ ok: true });
-    const current = await env.BLOBS.head(key);
-    if (current && current.etag === stored.etag && current.uploaded.getTime() === stored.uploaded.getTime()) await env.BLOBS.delete(key);
+    if (!now || now.stopped_at !== null) return fail(404, "no such share");
     return fail(502, "upload didn't complete");
   }
 
@@ -720,21 +793,30 @@ async function ownerRoutes(req: Request, env: Env, id: string | null, op: string
     await release(env, token);
     return fail(502, "upload didn't complete");
   }
-  const [moved, held] = await env.DB.batch([
+  // One transaction: move the link to this version and list the snapshot no
+  // longer used for deletion (the old one if it moved; else this upload's own:
+  // another device published first, or this upload outlived its reservation).
+  const now = Date.now();
+  const isCurrent = "EXISTS (SELECT 1 FROM shares WHERE id = ?2 AND manifest_key = ?3)";
+  const [moved, , , held] = await env.DB.batch([
     env.DB.prepare(
       `UPDATE shares SET version = ?, manifest_key = ?, manifest_bytes = ?, updated_at = ?
        WHERE id = ? AND version = ? AND stopped_at IS NULL AND EXISTS (SELECT 1 FROM share_uploads WHERE token = ?)`
-    ).bind(next, key, stored.size, Date.now(), id, expect, token),
+    ).bind(next, key, stored.size, now, id, expect, token),
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO share_r2_deletes (key, share_id, blob, created_at) SELECT ?1, ?2, NULL, ?4 WHERE NOT ${isCurrent}`
+    ).bind(key, id, key, now),
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO share_r2_deletes (key, share_id, blob, created_at) SELECT ?1, ?2, NULL, ?4 WHERE ?1 != '' AND ${isCurrent}`
+    ).bind(share.manifest_key, id, key, now),
     env.DB.prepare("DELETE FROM share_uploads WHERE token = ?").bind(token),
   ]);
   if (moved.meta.changes !== 1) {
-    // Another device published first (its version stays), or this upload
-    // outlived its reservation. Each version has its own object: delete it.
-    await env.BLOBS.delete(key);
+    await deleteListed(env, ctx, [key]);
     if (held.meta.changes !== 1) return fail(502, "upload didn't complete");
-    const now = await getShare(env, id);
-    return json({ error: "the link changed", version: now?.version ?? 0 }, 409);
+    const cur = await getShare(env, id);
+    return json({ error: "the link changed", version: cur?.version ?? 0 }, 409);
   }
-  if (share.manifest_key) await env.BLOBS.delete(share.manifest_key);
+  await deleteListed(env, ctx, share.manifest_key ? [share.manifest_key] : []);
   return json({ version: next });
 }

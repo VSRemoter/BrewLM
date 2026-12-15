@@ -18,7 +18,9 @@
  *   /v1/shares…                      shared notebook links (shares.ts)
  *   /v1/ai/…                         BrewLM AI: model config, the proxy to OpenRouter, usage (ai.ts)
  *   /v1/admin/ai…                    BrewLM AI pause switch and account blocks (aiGuard.ts; ADMIN_TOKEN)
- *   (SYNC_PAUSED, a secret, answers every vault, /v1/shares and /v1/fetch route with 503: the emergency stop)
+ *   (SYNC_PAUSED, a secret, answers every vault, /v1/shares, /v1/fetch and /v1/auth/start route with 503:
+ *    the emergency stop; the sync guard (syncGuard.ts) pauses the same routes by itself past its ceiling)
+ *   /v1/admin/sync…                  the sync guard's figures and pause switch (syncGuard.ts; ADMIN_TOKEN)
  *   GET    /v1/admin/billing/refund-quote?email=   what to refund for the latest plan payment (billing.ts; ADMIN_TOKEN)
  *
  * A vault (one user's library, a Durable Object + R2 prefix):
@@ -55,7 +57,8 @@ import { capFactor, overLimit, sweepRequestDays } from "./limits";
 import { cancelPlan, finishRefunds, refundOption, requestRefund } from "./refunds";
 import { retentionSweep } from "./retention";
 import { sharedBytes, shareRoutes, sweepShares } from "./shares";
-import { HLC_RE, MAX_ENVELOPE, MAX_KEY, MAX_PAYLOAD, MAX_PULL, MAX_PUSH, type Change, Vault } from "./vault";
+import { currentSyncPause, syncAdminRoutes, syncWatch } from "./syncGuard";
+import { HLC_RE, MAX_ENVELOPE, MAX_FILES, MAX_KEY, MAX_PAYLOAD, MAX_PULL, MAX_PUSH, type Change, utf8Length, Vault } from "./vault";
 
 export { Vault };
 
@@ -78,8 +81,8 @@ function json(body: unknown, status = 200): Response {
 
 const fail = (status: number, error: string) => json({ error }, status);
 
-/** A push's records together; Durable Object calls carry at most 32 MB. */
-const MAX_PUSH_CHARS = 20_000_000;
+/** A push's records together, in UTF-8 bytes; Durable Object calls carry at most 32 MB. */
+const MAX_PUSH_BYTES = 20_000_000;
 
 
 const bearer = (req: Request) => req.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
@@ -110,14 +113,16 @@ async function vaultCaller(req: Request, env: Env, vault: string): Promise<Calle
   const user = await userForSession(env, bearer(req));
   if (!user) return fail(401, "unauthorized");
   if (user.id !== vault) return fail(403, "not your vault");
-  const limited = await overLimit(env, user);
-  if (limited) return fail(429, limited);
   const ent = await entitlement(env, user);
+  // A free trial gets no first-week allowance (limits.ts capFactor).
+  const who = { ...user, trial: ent.plan === "trial" };
+  const limited = await overLimit(env, who);
+  if (limited) return fail(429, limited);
   // Shared links use the same storage as the library.
   return {
     canWrite: ent.canSync,
     limitBytes: Math.max(0, ent.limitBytes - (await sharedBytes(env, user.id))),
-    factor: capFactor(user),
+    factor: capFactor(who),
   };
 }
 
@@ -126,15 +131,21 @@ async function fetchCaller(req: Request, env: Env): Promise<string | Response> {
   if (isDevToken(req, env)) return "dev";
   const user = await userForSession(env, bearer(req));
   if (!user) return fetchFail(401, "Signed out — sign in again in Settings → Sync.");
-  const limited = await overLimit(env, user);
+  const ent = await entitlement(env, user);
+  const limited = await overLimit(env, { ...user, trial: ent.plan === "trial" });
   if (limited) return fetchFail(429, limited);
-  if (!(await entitlement(env, user)).canSync)
+  if (!ent.canSync)
     return fetchFail(402, "Your free trial has ended. Choose a plan to add web pages from this device.");
   return user.id;
 }
 
 const NO_PLAN = "Your free trial has ended. Choose a plan to keep syncing; your library can still be downloaded.";
 
+/**
+ * Sizes in UTF-8 bytes, as they're stored: a row the Durable Object can't
+ * hold (2 MB) would fail the push halfway, after writes that are billed even
+ * though they're rolled back.
+ */
 function validChanges(v: unknown): v is Change[] {
   return (
     Array.isArray(v) &&
@@ -148,9 +159,10 @@ function validChanges(v: unknown): v is Change[] {
         typeof c.hlc === "string" &&
         HLC_RE.test(c.hlc) &&
         typeof c.payload === "string" &&
-        c.payload.length <= MAX_PAYLOAD
+        c.payload.length <= MAX_PAYLOAD &&
+        utf8Length(c.payload) <= MAX_PAYLOAD
     ) &&
-    v.reduce((n, c) => n + c.payload.length, 0) <= MAX_PUSH_CHARS
+    v.reduce((n, c) => n + utf8Length(c.payload), 0) <= MAX_PUSH_BYTES
   );
 }
 
@@ -237,6 +249,7 @@ export default {
     const log = (what: string) => (e: unknown) => console.error(`${what}: ${e instanceof Error ? e.message : String(e)}`);
     if (event.cron === "*/10 * * * *") {
       ctx.waitUntil(spendWatch(env).catch(log("ai spend watch")).then(() => {}));
+      ctx.waitUntil(syncWatch(env).catch(log("sync guard")).then(() => {}));
       return;
     }
     ctx.waitUntil(sweepShares(env).then((r) => r.removed && console.log(`shares: removed ${r.removed}`)));
@@ -255,19 +268,26 @@ export default {
 /** The emergency stop for Sync and shared links (README): set to anything but "" or "0". */
 export const syncPaused = (env: Env): boolean => !!env.SYNC_PAUSED && env.SYNC_PAUSED !== "0";
 const PAUSED = "BrewLM Sync is paused for a short while. Everything on your devices is safe, and syncing picks up on its own.";
-/** What SYNC_PAUSED stops: everything that reads or writes vaults, shared links or fetched pages (admin take-downs aside). */
-const PAUSABLE = /^\/v1\/(vaults\/|shares(\/|$)|fetch$)/;
+/**
+ * What SYNC_PAUSED (and the sync guard) stops: everything that reads or writes
+ * vaults, shared links or fetched pages (admin take-downs aside), and new
+ * sign-in emails. Signed-in devices, billing and BrewLM AI carry on.
+ */
+const PAUSABLE = /^\/v1\/(vaults\/|shares(\/|$)|fetch$|auth\/start$)/;
 
 async function route(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(req.url);
-  // Before anything else, so a paused request costs no database, Durable Object or storage call.
-  if (syncPaused(env) && PAUSABLE.test(url.pathname)) return fail(503, PAUSED);
+  // Before anything else, so a paused request costs no Durable Object or storage call (and, with
+  // SYNC_PAUSED, no database call; the guard's pause is one read per isolate every 10 seconds).
+  if (PAUSABLE.test(url.pathname) && (syncPaused(env) || (await currentSyncPause(env)))) return fail(503, PAUSED);
   const account = await accountRoutes(req, env, url.pathname);
   if (account) return account;
   const shared = await shareRoutes(req, env, url.pathname, ctx);
   if (shared) return shared;
   const aiAdmin = await aiAdminRoutes(req, env, url.pathname);
   if (aiAdmin) return aiAdmin;
+  const syncAdmin = await syncAdminRoutes(req, env, url.pathname);
+  if (syncAdmin) return syncAdmin;
   const billingAdmin = await billingAdminRoutes(req, env, url.pathname);
   if (billingAdmin) return billingAdmin;
   const ai = await aiRoutes(req, env, url.pathname);
@@ -348,6 +368,10 @@ async function route(req: Request, env: Env, ctx?: ExecutionContext): Promise<Re
       if (size > MAX_BLOB) return fail(413, "blob too large");
       const reserved = await stub.reserveBlob(vault, blobId, size, caller.limitBytes, caller.factor);
       if (reserved.busy) return fail(429, "Too many uploads today. Syncing continues tomorrow.");
+      if (reserved.crowded) return fail(429, "Too many uploads at once. Syncing tries again shortly.");
+      // Answered as "storage full", so the app stops sending files the same way.
+      if (reserved.tooMany)
+        return json({ error: "storage full", reason: `A library can hold up to ${MAX_FILES.toLocaleString("en-US")} files.` }, 413);
       if (!reserved.ok) return fail(413, "storage full");
       let stored: R2Object | null = null;
       try {
