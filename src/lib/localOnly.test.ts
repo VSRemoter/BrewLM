@@ -80,8 +80,8 @@ vi.mock("../platform", async () => {
   };
 });
 
-import { createNotebook, getDb } from "./db";
-import { isLocalRow, loadLocalScope, setLocalOnly, syncFootprint } from "./localOnly";
+import { blobRecency, createNotebook, getDb, referencedBlobRefs } from "./db";
+import { isLocalRow, loadLocalScope, notebooksWithFilesHere, setFilesHere, setLocalOnly, syncFootprint } from "./localOnly";
 import { cloneNotebook, readSnapshot } from "./share";
 import { syncTesting } from "./sync";
 import { decryptRecord, deriveKeys, encryptRecord, hiddenId, newVaultKey, type VaultKeys } from "./vaultCrypto";
@@ -325,5 +325,56 @@ describe("keep on this device only", () => {
     expect(isLocalRow(scope, "messages", "m1", { chat_id: "c1", notebook_id: "n" })).toBe(true);
     expect(isLocalRow(scope, "messages", "m2", { chat_id: "c2", notebook_id: "n" })).toBe(false);
     expect(isLocalRow(scope, "images", "i1", { chat_id: "c1", notebook_id: "n" })).toBe(true);
+  });
+
+  it("a notebook whose files stay here: its rows sync, its files don't", async () => {
+    const d = await getDb();
+    const lecture = await createNotebook("Old lectures", "", "");
+    const current = await createNotebook("This week", "", "");
+    const oldFile = `${"a".repeat(64)}.pdf`;
+    const newFile = `${"b".repeat(64)}.pdf`;
+    for (const [id, nb, file] of [["s-old", lecture.id, oldFile], ["s-new", current.id, newFile]] as const)
+      await d.execute(
+        "INSERT INTO sources (id, notebook_id, type, title, content, created_at) VALUES ($1, $2, 'pdf', 'Slides', $3, 1)",
+        [id, nb, `Page one text\n![](brewblob:${file})`]
+      );
+    await setFilesHere([lecture.id], [current.id]);
+    expect(await notebooksWithFilesHere()).toEqual(new Set([lecture.id]));
+
+    // Only the synced notebook's file is offered to the server…
+    const synced = (await referencedBlobRefs({ synced: true })).map((r) => r.replace("brewblob:", ""));
+    expect(synced).toContain(newFile);
+    expect(synced).not.toContain(oldFile);
+
+    syncTesting.media.onServer.clear();
+    syncTesting.media.toUpload.clear();
+    await sync();
+    // …while both sources' text reaches it.
+    expect((await onServer("sources", "s-old"))?.row?.content).toContain("Page one text");
+    expect((await onServer("sources", "s-new"))?.row?.content).toContain("Page one text");
+    expect(syncTesting.media.onServer.has(newFile)).toBe(true);
+    expect(syncTesting.media.onServer.has(oldFile)).toBe(false);
+    expect(syncTesting.media.toUpload.has(oldFile)).toBe(false);
+
+    // Letting its files sync again offers them once more.
+    await setFilesHere([], [lecture.id]);
+    expect((await referencedBlobRefs({ synced: true })).map((r) => r.replace("brewblob:", ""))).toContain(oldFile);
+  });
+
+  it("files are ranked by when their notebook was last used", async () => {
+    const d = await getDb();
+    const older = await createNotebook("Older", "", "");
+    const newer = await createNotebook("Newer", "", "");
+    await d.execute("UPDATE notebooks SET updated_at = 100 WHERE id = $1", [older.id]);
+    await d.execute("UPDATE notebooks SET updated_at = 200 WHERE id = $1", [newer.id]);
+    const shared = `${"c".repeat(64)}.png`;
+    const own = `${"d".repeat(64)}.png`;
+    await d.execute(
+      "INSERT INTO artifacts (id, notebook_id, kind, title, data, created_at) VALUES ('x1', $1, 'report', 'A', $2, 1), ('x2', $3, 'report', 'B', $4, 1)",
+      [older.id, `brewblob:${own} brewblob:${shared}`, newer.id, `brewblob:${shared}`]
+    );
+    const rank = await blobRecency();
+    expect(rank.get(own)).toBe(100);
+    expect(rank.get(shared)).toBe(200); // in both: the newer notebook counts
   });
 });

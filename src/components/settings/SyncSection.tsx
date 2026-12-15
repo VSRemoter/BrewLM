@@ -44,6 +44,7 @@ import { platform } from "../../platform";
 import { confirmAction } from "../ConfirmDialog";
 import { BrewLmAiStatusRow } from "./BrewLmAi";
 import { takePlanPicker } from "../../lib/settingsNav";
+import SyncFitDialog from "../SyncFitDialog";
 
 /** What to call the device this runs on ("this computer" / "this device"). */
 const HERE = platform.kind === "desktop" ? "computer" : "device";
@@ -636,6 +637,7 @@ function AccountCard({ account }: { account: AccountInfo }) {
   // Opens straight away when a "See plans" button sent us here.
   const [choosing, setChoosing] = useState(() => takePlanPicker());
   const [leaving, setLeaving] = useState(false);
+  const [fitting, setFitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const used = Math.min(1, account.usedBytes / Math.max(1, account.limitBytes));
   const paid = account.plan === "sync" || account.plan === "plus" || account.plan === "pro" || account.plan === "max";
@@ -676,6 +678,15 @@ function AccountCard({ account }: { account: AccountInfo }) {
             </div>
           ) : null}
         </Row>
+        {account.canSync && platform.kind === "desktop" && (
+          <Row
+            setting="sync-what"
+            label="What syncs"
+            desc="Notes and text sync for every notebook. Choose which notebooks' files sync too."
+          >
+            <GhostButton onClick={() => setFitting(true)}>Choose…</GhostButton>
+          </Row>
+        )}
       </Card>
       {!account.canSync && (
         <Footnote>
@@ -686,6 +697,15 @@ function AccountCard({ account }: { account: AccountInfo }) {
       {error && <Footnote>{error}</Footnote>}
       {choosing && <PlanModal account={account} onClose={() => setChoosing(false)} />}
       {leaving && <LeaveModal account={account} onClose={() => setLeaving(false)} />}
+      {fitting && (
+        <SyncFitDialog
+          onClose={() => setFitting(false)}
+          onSeePlans={() => {
+            setFitting(false);
+            setChoosing(true);
+          }}
+        />
+      )}
     </>
   );
 }
@@ -911,7 +931,7 @@ function OnCard({ status }: { status: SyncStatus }) {
             status.error
               ? `Couldn't sync: ${status.error}`
               : status.storageFull
-                ? "Your sync storage is full. Changes that fit keep syncing; the rest waits here until you free up space or choose a bigger plan."
+                ? "Your sync storage is full. Changes that fit keep syncing; the rest waits here until you free up space, pick what syncs, or choose a bigger plan."
               : (status.lastSyncAt ? `Up to date · last synced ${formatTime(status.lastSyncAt)}` : "Syncing…") +
                 (status.tooLarge
                   ? ` · ${status.tooLarge === 1 ? "1 file is" : `${status.tooLarge} files are`} over 100 MB, too large to sync: ${status.tooLarge === 1 ? "it stays" : "they stay"} on this device (Data & Storage lists ${status.tooLarge === 1 ? "it" : "them"})`

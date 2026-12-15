@@ -427,6 +427,7 @@ async function ensureSyncTracking(db: SqlDb): Promise<void> {
     ) WITHOUT ROWID`);
   await db.execute("DELETE FROM sync_held");
   // Forget marks of items deleted since (once nothing about them waits to go up).
+  await db.execute("DELETE FROM sync_local WHERE tbl = 'notebook_files' AND row_id NOT IN (SELECT id FROM notebooks)");
   for (const tbl of ["notebooks", "sources", "chats", "artifacts"]) {
     await db.execute(
       `DELETE FROM sync_local WHERE tbl = '${tbl}' AND row_id NOT IN (SELECT id FROM ${tbl})
@@ -1187,9 +1188,10 @@ export async function referencedBlobRefs(opts: { synced?: boolean } = {}): Promi
   const localNb = "(SELECT id FROM notebooks WHERE share_id != '' UNION SELECT row_id FROM sync_local WHERE tbl = 'notebooks')";
   const marked = (tbl: string) => `(SELECT row_id FROM sync_local WHERE tbl = '${tbl}')`;
   const own = opts.synced ? ` AND id NOT IN ${localNb}` : "";
+  // Notebooks whose files stay here (localOnly.ts FILES_HERE): their rows sync, their files don't.
   const ownChild = (tbl: string, inChat = false) =>
     opts.synced
-      ? ` AND notebook_id NOT IN ${localNb} AND id NOT IN ${marked(tbl)}` +
+      ? ` AND notebook_id NOT IN ${localNb} AND notebook_id NOT IN ${marked("notebook_files")} AND id NOT IN ${marked(tbl)}` +
         (inChat ? ` AND COALESCE(chat_id, '') NOT IN ${marked("chats")}` : "")
       : "";
   const rows = await d.select<{ v: string }[]>(
@@ -1204,6 +1206,31 @@ export async function referencedBlobRefs(opts: { synced?: boolean } = {}): Promi
       (opts.synced ? "" : `\n     UNION ALL SELECT ref FROM source_originals`)
   );
   return [...new Set(rows.flatMap((r) => blobRefsIn(r.v)))];
+}
+
+/**
+ * When each file's notebook was last used (its `updated_at`), by file name
+ * (no `brewblob:` prefix): Sync uploads newest first. A file in several
+ * notebooks takes the newest.
+ */
+export async function blobRecency(): Promise<Map<string, number>> {
+  const d = await getDb();
+  const has = (col: string) => `instr(${col}, 'brewblob:') > 0`;
+  const rows = await d.select<{ v: string; t: number }[]>(
+    `SELECT cover AS v, updated_at AS t FROM notebooks WHERE ${has("cover")}
+     UNION ALL SELECT chat_bg, updated_at FROM notebooks WHERE ${has("chat_bg")}
+     UNION ALL SELECT x.content, n.updated_at FROM sources x JOIN notebooks n ON n.id = x.notebook_id WHERE ${has("x.content")}
+     UNION ALL SELECT x.data, n.updated_at FROM images x JOIN notebooks n ON n.id = x.notebook_id WHERE ${has("x.data")}
+     UNION ALL SELECT x.data, n.updated_at FROM artifacts x JOIN notebooks n ON n.id = x.notebook_id WHERE ${has("x.data")}
+     UNION ALL SELECT x.content, n.updated_at FROM messages x JOIN notebooks n ON n.id = x.notebook_id WHERE ${has("x.content")}`
+  );
+  const out = new Map<string, number>();
+  for (const r of rows)
+    for (const ref of blobRefsIn(r.v)) {
+      const name = ref.slice("brewblob:".length);
+      out.set(name, Math.max(out.get(name) ?? 0, r.t));
+    }
+  return out;
 }
 
 /* --------------------------------- Chats ------------------------------- */

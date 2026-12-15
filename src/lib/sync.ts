@@ -37,8 +37,8 @@
  */
 import { platform } from "../platform";
 import { BLOB_PREFIX, blobRefsIn, markArrived, MAX_SYNC_FILE_BYTES, mediaBytes, mediaFileSize, putBlob } from "./blobs";
-import { getDb, referencedBlobRefs, SYNCED_TABLES, uid } from "./db";
-import { isLocalRow, loadLocalScope, onLocalOnlyChange } from "./localOnly";
+import { blobRecency, getDb, referencedBlobRefs, SYNCED_TABLES, uid } from "./db";
+import { filesStayHere, isLocalRow, loadLocalScope, onLocalOnlyChange } from "./localOnly";
 import {
   createEnvelope,
   decryptBlob,
@@ -158,6 +158,12 @@ export interface SyncStatus {
   storageFull?: boolean;
   /** Recordings kept on this device because they'd fill the plan's storage (fitsInSync). */
   noRoom?: number;
+  /**
+   * Desktop: the size of the files this device's synced notebooks point at
+   * (what the plan has to hold), measured when files are scanned. Bigger than
+   * the plan's room → SyncFitDialog offers to choose which notebooks' files sync.
+   */
+  libraryBytes?: number;
 }
 
 /** How often the outbox is checked (locally — no request unless there's something to send). */
@@ -176,8 +182,14 @@ const MAX_RECORD = 50_000_000;
 const FILE_TABLES = new Set(["notebooks", "folders", "sources", "images", "artifacts"]);
 /** Tables whose rows can point at media files (refresh views when files land). */
 const MEDIA_TABLES = ["notebooks", "folders", "sources", "images", "artifacts", "messages"];
-/** A file another device hasn't uploaded yet is retried this often. */
+/**
+ * A file the server doesn't have is asked for again after this, doubling with
+ * each miss up to DOWNLOAD_RETRY_MAX_MS: one another device is still uploading
+ * arrives soon, while one it keeps to itself (files too large to sync, or a
+ * notebook whose files stay on that device) costs a few checks a day.
+ */
 const DOWNLOAD_RETRY_MS = 30_000;
+const DOWNLOAD_RETRY_MAX_MS = 6 * 60 * 60_000;
 /**
  * How often the plan is refreshed while syncing (and whenever Settings → Sync
  * opens). Storage use doesn't wait for this: every pull, push, upload and
@@ -689,7 +701,8 @@ async function push(cfg: SyncConfig, keys: VaultKeys, device: string, clock: Clo
         oversized.add(label);
         continue;
       }
-      const refs = blobRefsIn(json);
+      // A notebook whose files stay here: the row goes up without them.
+      const refs = row && !local && filesStayHere(scope, row) ? [] : blobRefsIn(json);
       for (const ref of refs) media.toUpload.add(ref.slice(BLOB_PREFIX.length));
       let pointer: string | null = null;
       if (json.length > MAX_INLINE) {
@@ -804,6 +817,14 @@ const media = {
   wanted: new Set<string>(),
   /** Files the server didn't have yet → when to ask again. */
   retryAt: new Map<string, number>(),
+  /** Times in a row the server didn't have a file (sets the next wait). */
+  misses: new Map<string, number>(),
+  /**
+   * When each file's notebook was last used: uploads go newest first, so a
+   * library bigger than the plan fills it with what's in use. Files met in a
+   * push (just added or changed) aren't here and go before everything.
+   */
+  rank: new Map<string, number>(),
   /** Files uploaded this session (for the activity log). */
   uploaded: 0,
   /**
@@ -827,7 +848,7 @@ const RECORDING_EXT = /\.(m4a|mp3|wav|ogg|opus|weba|webm|aac|flac|mp4|mov)$/i;
  * Space always left free for notes, documents and pictures: a recording goes
  * up only if this much stays free after it (10% of the plan, at most 1 GB).
  */
-function syncReserve(limitBytes: number): number {
+export function syncReserve(limitBytes: number): number {
   return Math.min(1024 ** 3, Math.floor(limitBytes * 0.1));
 }
 
@@ -868,9 +889,23 @@ const fileId = (keys: VaultKeys, name: string) => hiddenId(keys, `file:${name}`)
 
 async function scanMedia(): Promise<void> {
   const names = (await referencedBlobRefs({ synced: true })).map((r) => r.slice(BLOB_PREFIX.length));
+  const live = new Set(names);
+  // What stopped syncing since the last scan (kept on this device) no longer goes up.
+  for (const n of media.toUpload) if (!live.has(n)) media.toUpload.delete(n);
+  for (const n of media.wanted) if (!live.has(n)) media.wanted.delete(n);
   const absent = new Set(await platform.blobs.missing(names));
   for (const n of names) (absent.has(n) ? media.wanted : media.toUpload).add(n);
+  media.rank = await blobRecency();
   media.scanned = true;
+  if (platform.kind === "desktop") {
+    let bytes = 0;
+    for (const n of names) {
+      if (absent.has(n)) continue;
+      const size = await mediaFileSize(n);
+      if (size > 0 && size <= MAX_SYNC_FILE_BYTES) bytes += size;
+    }
+    setStatus({ libraryBytes: bytes });
+  }
 }
 
 /** Upload files the server lacks. */
@@ -879,7 +914,9 @@ async function uploadMedia(cfg: SyncConfig, keys: VaultKeys): Promise<void> {
   for (const n of media.toUpload) if (media.onServer.has(n) || media.tooLarge.has(n)) media.toUpload.delete(n);
   if (await storageFullNow()) return; // they wait for free space
   if (pastUploadBudget()) return; // the next cycle carries on
-  const pending = [...media.toUpload];
+  // Newest first (media.rank): what's in use reaches the server before a full plan stops the rest.
+  const rankOf = (n: string) => media.rank.get(n) ?? Number.MAX_SAFE_INTEGER;
+  const pending = [...media.toUpload].sort((a, b) => rankOf(b) - rankOf(a));
   for (let i = 0; i < pending.length; i += 1000) {
     const names = pending.slice(i, i + 1000);
     const ids = await Promise.all(names.map((n) => fileId(keys, n)));
@@ -1036,6 +1073,21 @@ async function downloadMedia(cfg: SyncConfig, keys: VaultKeys): Promise<number> 
   const due = [...media.wanted].filter((n) => downloadsUpFront(n) && (media.retryAt.get(n) ?? 0) <= now);
   if (due.length === 0) return 0;
   const absent = new Set(await platform.blobs.missing(due));
+  // One question for many files instead of a request each: files the server
+  // doesn't have wait longer every time (DOWNLOAD_RETRY_*).
+  const notThere = new Set<string>();
+  const toFetch = due.filter((n) => absent.has(n));
+  for (let i = 0; i < toFetch.length; i += 1000) {
+    const names = toFetch.slice(i, i + 1000);
+    const ids = await Promise.all(names.map((n) => fileId(keys, n)));
+    const missing = new Set((await api<{ missing: string[] }>(cfg, "blobs/missing", { ids })).missing);
+    names.forEach((n, j) => missing.has(ids[j]) && notThere.add(n));
+  }
+  const missed = (name: string) => {
+    const n = (media.misses.get(name) ?? 0) + 1;
+    media.misses.set(name, n);
+    media.retryAt.set(name, now + Math.min(DOWNLOAD_RETRY_MAX_MS, DOWNLOAD_RETRY_MS * 2 ** (n - 1)));
+  };
   let landed = 0;
   // Like uploads, a big download is spread over cycles (the rest stays wanted).
   const until = now + CYCLE_UPLOAD_MS;
@@ -1048,13 +1100,18 @@ async function downloadMedia(cfg: SyncConfig, keys: VaultKeys): Promise<number> 
       media.wanted.delete(name); // already here
       continue;
     }
+    if (notThere.has(name)) {
+      missed(name);
+      continue;
+    }
     const result = await fetchFile(cfg, keys, name);
     if (result === "absent") {
-      media.retryAt.set(name, now + DOWNLOAD_RETRY_MS);
+      missed(name);
       continue;
     }
     media.wanted.delete(name);
     media.retryAt.delete(name);
+    media.misses.delete(name);
     if (result !== "landed") continue;
     markArrived(name);
     landed += 1;
@@ -1321,7 +1378,9 @@ if (typeof window !== "undefined") window.addEventListener("focus", () => (wakeS
 // now only need removing from the server (a small deletion), so look again.
 onLocalOnlyChange(() => {
   oversized.clear();
-  wakeSoon = true;
+  // Which files sync may have changed: look again, and let the server free what stopped syncing.
+  media.scanned = false;
+  requestStorageSweep();
 });
 
 /** Is there anything this device should send now? (local checks only) */

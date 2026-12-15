@@ -18,9 +18,19 @@
  *
  * Turning it back on queues the item and everything in it, so the next push
  * uploads them as new versions.
+ *
+ * Lighter than that, a notebook's files alone can stay here (`notebook_files`
+ * in `sync_local`, set by the picker in SyncFitDialog.tsx when the library is
+ * bigger than the plan): its notes, chats and source text still sync, but the
+ * files its rows point at (PDFs, recordings, pictures) aren't uploaded, and
+ * the server lets go of any it had. Other devices see the rows without those
+ * files, as they already do for files too large to sync.
  */
 import { BLOB_PREFIX, blobRefsIn } from "./blobs";
 import { getDb } from "./db";
+
+/** `sync_local.tbl` for "this notebook's files stay on this device". */
+export const FILES_HERE = "notebook_files";
 
 /** What can be marked, and the rows each one covers. */
 export type LocalItemTable = "notebooks" | "sources" | "chats" | "artifacts";
@@ -54,6 +64,8 @@ export interface LocalScope {
   marked: Set<string>;
   /** Local rows with no live copy on the server, as `tbl:id`. */
   gone: Set<string>;
+  /** Notebooks whose files stay on this device (their rows still sync). */
+  filesHere: Set<string>;
 }
 
 export async function loadLocalScope(): Promise<LocalScope> {
@@ -69,7 +81,32 @@ export async function loadLocalScope(): Promise<LocalScope> {
     chats: new Set(marks.filter((m) => m.tbl === "chats").map((m) => m.row_id)),
     marked: new Set(marks.map((m) => `${m.tbl}:${m.row_id}`)),
     gone: new Set(gone.map((r) => r.k)),
+    filesHere: new Set(marks.filter((m) => m.tbl === FILES_HERE).map((m) => m.row_id)),
   };
+}
+
+/** Whether a synced row's files stay on this device (its notebook's files are kept here). */
+export function filesStayHere(scope: LocalScope, row: Record<string, unknown> | undefined): boolean {
+  return !!row && typeof row.notebook_id === "string" && scope.filesHere.has(row.notebook_id);
+}
+
+/** Notebooks whose files stay on this device. */
+export async function notebooksWithFilesHere(): Promise<Set<string>> {
+  const d = await getDb();
+  const rows = await d.select<{ row_id: string }[]>("SELECT row_id FROM sync_local WHERE tbl = $1", [FILES_HERE]);
+  return new Set(rows.map((r) => r.row_id));
+}
+
+/**
+ * Keep these notebooks' files on this device, and sync the rest's files.
+ * Nothing needs queueing: the rows don't change, only which files Sync
+ * uploads (sync.ts looks again when it hears of the change).
+ */
+export async function setFilesHere(here: Iterable<string>, synced: Iterable<string>): Promise<void> {
+  const d = await getDb();
+  for (const id of here) await d.execute("INSERT OR IGNORE INTO sync_local (tbl, row_id) VALUES ($1, $2)", [FILES_HERE, id]);
+  for (const id of synced) await d.execute("DELETE FROM sync_local WHERE tbl = $1 AND row_id = $2", [FILES_HERE, id]);
+  for (const fn of listeners) fn();
 }
 
 /** Whether a row (as stored here, or as another device sent it) stays on this device. */

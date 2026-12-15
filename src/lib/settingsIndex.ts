@@ -155,6 +155,7 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   { id: "sync-account", section: "sync", label: "Account and plan", help: "Your BrewLM account, plan and trial.", keywords: "subscription billing upgrade plus pro max plans" },
   { id: "sync-cancel", section: "sync", label: "Cancel plan", help: "Stop your plan renewing.", keywords: "cancel subscription unsubscribe refund money back stop billing end plan" },
   { id: "sync-storage", section: "sync", label: "Sync storage", help: "How much of your sync storage is used.", keywords: "space quota full" },
+  { id: "sync-what", section: "sync", label: "What syncs", help: "Choose which notebooks' files sync when your library is bigger than your plan.", keywords: "choose pick notebooks files storage full space too big this device" },
   { id: "sync-setup", section: "sync", label: "Turn on sync", help: "Create a sync password; your library is encrypted with it.", keywords: "encryption password start" },
   { id: "sync-unlock", section: "sync", label: "Unlock sync", help: "Enter your sync password, recovery key or a code from another device.", keywords: "password recovery key forgot" },
   { id: "sync-status", section: "sync", label: "Sync status", help: "When your library last synced, and any problem.", keywords: "last synced error" },

@@ -50,6 +50,8 @@ import { platform } from "./platform";
 import type { Folder, Notebook, Settings } from "./lib/types";
 import { AudioPlayerProvider, MiniPlayerDock } from "./components/AudioPlayer";
 import { confirmAction, ConfirmHost } from "./components/ConfirmDialog";
+import SyncFitDialog, { useSyncFitPrompt } from "./components/SyncFitDialog";
+import { openSettingsAt, requestPlanPicker } from "./lib/settingsNav";
 import { RecorderChip } from "./components/LectureRecorder";
 import { bootDone, bootStep } from "./lib/boot";
 import { beginStops, closeAiSetup, ensureSample, getTour, skipTour, startTourAtLaunch, useTour } from "./lib/tour";
@@ -66,6 +68,8 @@ export default function App() {
   const [folders, setFolders] = useState<Folder[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // Sync: a library bigger than the plan gets "Choose what syncs" once.
+  const [fitOpen, closeFit] = useSyncFitPrompt();
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const tour = useTour();
   const tabs = useTabs();
@@ -529,6 +533,17 @@ export default function App() {
           />
         )}
       </div>
+      {fitOpen && !settingsOpen && (
+        <SyncFitDialog
+          onClose={closeFit}
+          onSeePlans={() => {
+            closeFit();
+            requestPlanPicker();
+            openSettingsAt("sync");
+            setSettingsOpen(true);
+          }}
+        />
+      )}
       {/* A recording running in a notebook that isn't on screen. */}
       <RecorderChip activeNotebookId={tabs.active ?? null} onOpen={(id) => openTab(id)} />
       <ConfirmHost />
