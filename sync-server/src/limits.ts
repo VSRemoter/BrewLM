@@ -8,12 +8,22 @@
  *   the day ends; other isolates find out at their next sample.
  *
  * Real use stays far below the daily cap: four devices syncing every 30
- * seconds all day is about 12,000 requests, and a first sync of a large
- * library a few tens of thousands more. The cap is there for scripts: at 600
- * a minute all month, one account would cost about $13 in Cloudflare requests.
+ * seconds all day is about 12,000 requests. A first sync of a large library
+ * takes a few tens of thousands more, so a new account's first week gets
+ * NEW_ACCOUNT_FACTOR times the cap (uploads and lookups too, vault.ts). The
+ * cap is there for scripts: one hitting it every day costs about $0.75 a month
+ * in Cloudflare requests (Workers, Durable Object and R2 reads), against
+ * $2.40 at the old 100,000.
  */
 
-export const DAILY_REQUESTS = 100_000;
+export const DAILY_REQUESTS = 30_000;
+/** How long an account counts as new, and how much more it may do meanwhile. */
+export const NEW_ACCOUNT_DAYS = 7;
+export const NEW_ACCOUNT_FACTOR = 2;
+
+/** The daily caps' multiplier for this account: NEW_ACCOUNT_FACTOR in its first week, else 1. */
+export const capFactor = (user: { created_at: number }, now = Date.now()): number =>
+  now - user.created_at < NEW_ACCOUNT_DAYS * 86_400_000 ? NEW_ACCOUNT_FACTOR : 1;
 export const SAMPLE = 50;
 /** Days of counts kept (the hourly cron deletes older ones). */
 const KEEP_DAYS = 2;
@@ -28,7 +38,15 @@ const dayOf = (now: number) => new Date(now).toISOString().slice(0, 10);
 const over = new Map<string, string>();
 
 /** null when the request may go ahead; otherwise the message for a 429. */
-export async function overLimit(env: Env, userId: string, now = Date.now(), random = Math.random): Promise<string | null> {
+export async function overLimit(
+  env: Env,
+  /** The account, or just its id (no first-week allowance). */
+  user: string | { id: string; created_at: number },
+  now = Date.now(),
+  random = Math.random
+): Promise<string | null> {
+  const userId = typeof user === "string" ? user : user.id;
+  const cap = DAILY_REQUESTS * (typeof user === "string" ? 1 : capFactor(user, now));
   const day = dayOf(now);
   if (over.get(userId) === day) return DAILY_LIMIT;
   if (!(await env.ACCOUNT_RATE.limit({ key: userId })).success) return SLOW_DOWN;
@@ -39,10 +57,10 @@ export async function overLimit(env: Env, userId: string, now = Date.now(), rand
   )
     .bind(userId, day, SAMPLE)
     .first<{ n: number }>();
-  if (!row || row.n <= DAILY_REQUESTS) return null;
+  if (!row || row.n <= cap) return null;
   if (over.size > 10_000) over.clear();
   over.set(userId, day);
-  console.warn(`limits: ${userId} passed ${DAILY_REQUESTS} requests on ${day}`);
+  console.warn(`limits: ${userId} passed ${cap} requests on ${day}`);
   return DAILY_LIMIT;
 }
 

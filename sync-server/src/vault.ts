@@ -64,16 +64,22 @@ const ACCOUNTING_VERSION = 2;
  * whatever the plan, they stop here. The app moves rows over 1 MB to R2.
  */
 export const MAX_RECORD_BYTES = 2 * 1024 ** 3;
-/** Uploads let in per day (UTC): far above a real library's, and a cap on what a flood of them costs. */
-export const MAX_UPLOADS_PER_DAY = 20_000;
+/**
+ * Uploads let in per day (UTC), times the account's cap factor (limits.ts
+ * capFactor: doubled in its first week, for a first sync). Above a real
+ * library's day, and a cap on what a flood costs: about $0.70 a month in R2
+ * writes. Past it, uploads wait for the next day; nothing else stops.
+ */
+export const MAX_UPLOADS_PER_DAY = 5_000;
 /**
  * Files looked up in R2 per vault per day (UTC) by "which of these are
- * missing?". Each lookup is a billed read and one request asks about up to
- * 1,000 files, so without this a script could cost $36 a day. Past it the
+ * missing?", times the account's cap factor. Each lookup is a billed read and
+ * one request asks about up to 1,000 files, so without this a script could
+ * cost $36 a day; at the cap, about $0.55 a month. Past it the
  * vault's own list answers (`checkFiles`): a first upload of a big library can
  * get here, and must not stop.
  */
-export const MAX_LOOKUPS_PER_DAY = 200_000;
+export const MAX_LOOKUPS_PER_DAY = 50_000;
 
 // Type aliases (not interfaces) so they satisfy SqlStorage's row constraint.
 export type Change = {
@@ -224,12 +230,13 @@ export class Vault extends DurableObject<Env> {
     id: string,
     size: number,
     limit: number,
+    factor = 1,
     now = Date.now()
   ): Promise<{ ok: boolean; token: string; busy?: boolean }> {
     await this.settleUploads(vault, now);
     const day = `uploads:${new Date(now).toISOString().slice(0, 10)}`;
     const today = this.sql.exec<{ v: number }>("SELECT v FROM usage WHERE k = ?", day).toArray()[0]?.v ?? 0;
-    if (today >= MAX_UPLOADS_PER_DAY) return { ok: false, token: "", busy: true };
+    if (today >= MAX_UPLOADS_PER_DAY * factor) return { ok: false, token: "", busy: true };
     const counted = this.sql.exec<{ size: number }>("SELECT size FROM blobs WHERE id = ?", id).toArray()[0]?.size ?? -1;
     if (size > counted && this.usage().total + size > limit) return { ok: false, token: "" };
     const token = crypto.randomUUID();
@@ -358,10 +365,10 @@ export class Vault extends DurableObject<Env> {
    * in R2 (`lookup`; taken off today's MAX_LOOKUPS_PER_DAY). When it may not,
    * `counted` is the answer: nearly always the same as R2's.
    */
-  checkFiles(ids: string[], now = Date.now()): { counted: string[]; lookup: boolean } {
+  checkFiles(ids: string[], factor = 1, now = Date.now()): { counted: string[]; lookup: boolean } {
     const counted = ids.filter((id) => this.sql.exec("SELECT 1 FROM blobs WHERE id = ?", id).toArray().length > 0);
     const day = `lookups:${new Date(now).toISOString().slice(0, 10)}`;
-    if (this.counter(day) + ids.length > MAX_LOOKUPS_PER_DAY) return { counted, lookup: false };
+    if (this.counter(day) + ids.length > MAX_LOOKUPS_PER_DAY * factor) return { counted, lookup: false };
     if (ids.length > 0)
       this.ctx.storage.transactionSync(() => {
         // One counter per day; earlier days' go.

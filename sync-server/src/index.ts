@@ -50,7 +50,7 @@ import { aiAdminRoutes, dailySummary, spendWatch } from "./aiGuard";
 import { pollSignIn, signOut, startSignIn, userForSession, verifySignIn, type User } from "./auth";
 import { aiForSale, billingAdminRoutes, billingDone, changePlan, checkout, entitlement, polarWebhook, portal } from "./billing";
 import { fetchFail, pageFetch } from "./fetch";
-import { overLimit, sweepRequestDays } from "./limits";
+import { capFactor, overLimit, sweepRequestDays } from "./limits";
 import { cancelPlan, finishRefunds, refundOption, requestRefund } from "./refunds";
 import { retentionSweep } from "./retention";
 import { sharedBytes, shareRoutes, sweepShares } from "./shares";
@@ -100,18 +100,24 @@ export function isDevToken(req: Request, env: Env): boolean {
 interface Caller {
   canWrite: boolean;
   limitBytes: number;
+  /** The daily caps' multiplier (limits.ts capFactor). */
+  factor: number;
 }
 
 async function vaultCaller(req: Request, env: Env, vault: string): Promise<Caller | Response> {
-  if (isDevToken(req, env)) return { canWrite: true, limitBytes: Number.MAX_SAFE_INTEGER };
+  if (isDevToken(req, env)) return { canWrite: true, limitBytes: Number.MAX_SAFE_INTEGER, factor: 1 };
   const user = await userForSession(env, bearer(req));
   if (!user) return fail(401, "unauthorized");
   if (user.id !== vault) return fail(403, "not your vault");
-  const limited = await overLimit(env, user.id);
+  const limited = await overLimit(env, user);
   if (limited) return fail(429, limited);
   const ent = await entitlement(env, user);
   // Shared links use the same storage as the library.
-  return { canWrite: ent.canSync, limitBytes: Math.max(0, ent.limitBytes - (await sharedBytes(env, user.id))) };
+  return {
+    canWrite: ent.canSync,
+    limitBytes: Math.max(0, ent.limitBytes - (await sharedBytes(env, user.id))),
+    factor: capFactor(user),
+  };
 }
 
 /** The web app's page fetches count against an account with an active trial or plan. */
@@ -119,7 +125,7 @@ async function fetchCaller(req: Request, env: Env): Promise<string | Response> {
   if (isDevToken(req, env)) return "dev";
   const user = await userForSession(env, bearer(req));
   if (!user) return fetchFail(401, "Signed out — sign in again in Settings → Sync.");
-  const limited = await overLimit(env, user.id);
+  const limited = await overLimit(env, user);
   if (limited) return fetchFail(429, limited);
   if (!(await entitlement(env, user)).canSync)
     return fetchFail(402, "Your free trial has ended. Choose a plan to add web pages from this device.");
@@ -158,7 +164,7 @@ async function accountRoutes(req: Request, env: Env, path: string): Promise<Resp
   if (!signedIn.includes(path)) return null;
   const user = await userForSession(env, bearer(req));
   if (!user) return fail(401, "unauthorized");
-  const limited = await overLimit(env, user.id);
+  const limited = await overLimit(env, user);
   if (limited) return fail(429, limited);
   if (path === "/v1/auth/session" && req.method === "DELETE") return signOut(env, bearer(req));
   if (path === "/v1/me" && req.method === "GET") return me(env, user);
@@ -300,7 +306,7 @@ async function route(req: Request, env: Env): Promise<Response> {
     const ids = body.ids;
     if (!Array.isArray(ids) || ids.length > MAX_MISSING || !ids.every((id) => typeof id === "string" && BLOB_RE.test(id)))
       return fail(400, "bad ids");
-    const check = await stub.checkFiles(ids);
+    const check = await stub.checkFiles(ids, caller.factor);
     const counted = new Set(check.counted);
     // Past the day's R2 lookups: the vault's own list answers.
     if (!check.lookup) return json({ missing: ids.filter((id) => !counted.has(id)) });
@@ -331,7 +337,7 @@ async function route(req: Request, env: Env): Promise<Response> {
       const size = Number(req.headers.get("content-length") ?? "-1");
       if (!Number.isSafeInteger(size) || size < 0) return fail(411, "content-length required");
       if (size > MAX_BLOB) return fail(413, "blob too large");
-      const reserved = await stub.reserveBlob(vault, blobId, size, caller.limitBytes);
+      const reserved = await stub.reserveBlob(vault, blobId, size, caller.limitBytes, caller.factor);
       if (reserved.busy) return fail(429, "Too many uploads today. Syncing continues tomorrow.");
       if (!reserved.ok) return fail(413, "storage full");
       let stored: R2Object | null = null;

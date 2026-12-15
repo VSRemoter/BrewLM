@@ -3,6 +3,7 @@ import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { sha256 } from "../src/auth";
 import { verifyWebhook } from "../src/billing";
+import { MAX_LOOKUPS_PER_DAY, MAX_UPLOADS_PER_DAY } from "../src/vault";
 
 const DEV = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const call = (path: string, init?: RequestInit & { session?: string }) =>
@@ -199,7 +200,7 @@ describe("storage limits", () => {
     expect(lost.ok).toBe(true);
     await env.BLOBS.put("quota-stale/landed", "x".repeat(40));
     // Hours later the next upload settles both: the stored one counts, the other is let go.
-    await vault.reserveBlob("quota-stale", "next", 1, 10_000, Date.now() + 3 * 60 * 60 * 1000);
+    await vault.reserveBlob("quota-stale", "next", 1, 10_000, 1, Date.now() + 3 * 60 * 60 * 1000);
     expect(await vault.sizes(["landed", "never"], [])).toEqual({ blobs: { landed: 40 }, keys: {} });
     expect((await vault.usage()).blobs).toBe(41);
   });
@@ -294,7 +295,7 @@ describe("abuse limits", () => {
     const vault = env.VAULT.get(env.VAULT.idFromName("abuse-day"));
     const day = `uploads:${new Date().toISOString().slice(0, 10)}`;
     await runInDurableObject(vault, (_obj, state) => {
-      state.storage.sql.exec("INSERT INTO usage (k, v) VALUES (?, 20000)", day);
+      state.storage.sql.exec("INSERT INTO usage (k, v) VALUES (?, ?)", day, MAX_UPLOADS_PER_DAY);
     });
     expect(await vault.reserveBlob("abuse-day", "f", 1, 1000)).toMatchObject({ ok: false, busy: true });
     const res = await call("/v1/vaults/abuse-day/blobs/f", {
@@ -303,9 +304,11 @@ describe("abuse limits", () => {
       body: "x",
     });
     expect(res.status).toBe(429);
+    // A new account's first week gets twice as many.
+    expect((await vault.reserveBlob("abuse-day", "f", 1, 1000, 2)).ok).toBe(true);
     // Tomorrow it starts again.
     const tomorrow = Date.now() + 24 * 60 * 60 * 1000;
-    expect((await vault.reserveBlob("abuse-day", "f", 1, 1000, tomorrow)).ok).toBe(true);
+    expect((await vault.reserveBlob("abuse-day", "f", 1, 1000, 1, tomorrow)).ok).toBe(true);
     // Records stop at 2 GB even on a plan that allows more.
     await runInDurableObject(vault, (_obj, state) => {
       state.storage.sql.exec("UPDATE usage SET v = ? WHERE k = 'records'", 2 * 1024 ** 3 - 10);
@@ -341,13 +344,18 @@ describe("abuse limits", () => {
 
     // Two lookups left: a request for three is over, one for two still fits.
     await runInDurableObject(vault, (_obj, state) => {
-      state.storage.sql.exec("UPDATE usage SET v = 199998 WHERE k = ?", day);
+      state.storage.sql.exec("UPDATE usage SET v = ? WHERE k = ?", MAX_LOOKUPS_PER_DAY - 2, day);
     });
     expect(await missing("abuse-look", ["listed", "stored", "stored2"])).toEqual(["stored2"]);
-    expect(await lookups("abuse-look")).toEqual([{ k: day, v: 199_998 }]);
+    expect(await lookups("abuse-look")).toEqual([{ k: day, v: MAX_LOOKUPS_PER_DAY - 2 }]);
     expect(await missing("abuse-look", ["listed", "stored"])).toEqual(["listed"]);
-    expect(await lookups("abuse-look")).toEqual([{ k: day, v: 200_000 }]);
+    expect(await lookups("abuse-look")).toEqual([{ k: day, v: MAX_LOOKUPS_PER_DAY }]);
     expect(await missing("abuse-look", ["listed", "stored2"])).toEqual(["stored2"]);
+    // A new account's first week gets twice as many.
+    expect((await vault.checkFiles(["stored2"], 2)).lookup).toBe(true);
+    await runInDurableObject(vault, (_obj, state) => {
+      state.storage.sql.exec("UPDATE usage SET v = ? WHERE k = ?", MAX_LOOKUPS_PER_DAY, day);
+    });
 
     // Uploads carry on, and are seen at once.
     const put = await call("/v1/vaults/abuse-look/blobs/fresh", {
@@ -362,7 +370,7 @@ describe("abuse limits", () => {
     await env.BLOBS.put("abuse-look-2/stored", "x");
     expect(await missing("abuse-look-2", ["stored"])).toEqual([]);
     const tomorrow = Date.now() + 24 * 60 * 60 * 1000;
-    expect((await vault.checkFiles(["stored2"], tomorrow)).lookup).toBe(true);
+    expect((await vault.checkFiles(["stored2"], 1, tomorrow)).lookup).toBe(true);
     expect((await lookups("abuse-look")).map((r) => r.v)).toEqual([1]);
   });
 

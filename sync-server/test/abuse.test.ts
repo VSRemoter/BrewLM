@@ -5,7 +5,7 @@ import { rampAmount, reconcile, type AiAccount } from "../src/ai";
 import { AI_CONFIG, AI_MONTHLY, AI_RAMP_DAYS, AI_TOPUP_CREDIT, AI_TOPUP_PRICE, AI_TOPUPS_PER_MONTH } from "../src/aiConfig";
 import { limits } from "../src/aiGuard";
 import { sha256 } from "../src/auth";
-import { DAILY_LIMIT, DAILY_REQUESTS, overLimit } from "../src/limits";
+import { DAILY_LIMIT, DAILY_REQUESTS, NEW_ACCOUNT_DAYS, NEW_ACCOUNT_FACTOR, overLimit } from "../src/limits";
 import { retentionSweep } from "../src/retention";
 
 const DAY = 86_400_000;
@@ -207,6 +207,21 @@ describe("limits", () => {
     expect(await overLimit(env, "flood-user", Date.now(), () => 0.99)).toBe(DAILY_LIMIT);
     expect(await overLimit(env, "calm-user", Date.now(), () => 0)).toBeNull();
     expect(await overLimit(env, "flood-user", Date.now() + DAY, () => 0.99)).toBeNull();
+  });
+
+  it("lets a new account's first week do more", async () => {
+    const now = Date.now();
+    const day = new Date(now).toISOString().slice(0, 10);
+    await env.DB.prepare("INSERT INTO request_days (user_id, day, n) VALUES ('new-user', ?, ?), ('old-user', ?, ?)")
+      .bind(day, DAILY_REQUESTS, day, DAILY_REQUESTS)
+      .run();
+    const fresh = { id: "new-user", created_at: now - DAY };
+    const old = { id: "old-user", created_at: now - (NEW_ACCOUNT_DAYS + 1) * DAY };
+    expect(await overLimit(env, fresh, now, () => 0)).toBeNull();
+    expect(await overLimit(env, old, now, () => 0)).toBe(DAILY_LIMIT);
+    // The bigger cap still ends.
+    await env.DB.prepare("UPDATE request_days SET n = ? WHERE user_id = 'new-user'").bind(DAILY_REQUESTS * NEW_ACCOUNT_FACTOR).run();
+    expect(await overLimit(env, fresh, now, () => 0)).toBe(DAILY_LIMIT);
   });
 
   it("grows the daily AI alert and ceiling with subscribers' allowances", () => {
