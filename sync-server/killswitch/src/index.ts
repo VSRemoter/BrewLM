@@ -243,9 +243,13 @@ export default {
     }
     if (!sameSecret(req.headers.get("authorization")?.replace(/^Bearer /, "") ?? null, env.KILLSWITCH_TOKEN))
       return json({ error: "not found" }, 404);
-    if (path === "/status" && req.method === "GET") return json({ ...(await usage(env)), blocked: await isBlocked(env) });
-    if (path === "/block" && req.method === "POST") return json({ blocked: true, changed: await block(env) });
-    if (path === "/unblock" && req.method === "POST") return json({ blocked: false, changed: await unblock(env) });
+    try {
+      if (path === "/status" && req.method === "GET") return json({ ...(await usage(env)), blocked: await isBlocked(env) });
+      if (path === "/block" && req.method === "POST") return json({ blocked: true, changed: await block(env) });
+      if (path === "/unblock" && req.method === "POST") return json({ blocked: false, changed: await unblock(env) });
+    } catch (e) {
+      return json({ error: e instanceof Error ? e.message : String(e) }, 500);
+    }
     return json({ error: "not found" }, 404);
   },
   async scheduled(_event: ScheduledController, env: KillEnv, ctx: ExecutionContext): Promise<void> {
