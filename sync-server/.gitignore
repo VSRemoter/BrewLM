@@ -3,3 +3,6 @@ node_modules/
 .dev.vars
 # The live ADMIN_TOKEN (take-downs of reported shared links); move it to a password manager.
 .admin-token
+
+# The kill switch's KILLSWITCH_TOKEN; move it to a password manager.
+killswitch/.killswitch-token

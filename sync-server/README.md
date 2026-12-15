@@ -196,21 +196,71 @@ own; shared links show as unavailable. Signed-in accounts, billing, webhooks,
 BrewLM AI and the hourly clean-ups (which only delete) keep running.
 `npx wrangler secret delete SYNC_PAUSED` resumes.
 
-The sync guard (src/syncGuard.ts) does the same by itself. Every 10 minutes
-it adds up all accounts' requests today: past `SYNC_ALERT_REQUESTS` it emails
-REPORT_EMAIL, past `SYNC_CEILING_REQUESTS` it pauses the same routes until
-midnight UTC. It also emails when new accounts, sign-in emails (in the past
-hour) or uploads to shared links (today) pass their `SYNC_ALERT_*` var. Each
-email goes out once a day. Raise the vars in wrangler.jsonc as BrewLM grows.
+#### What one bug can cost: the cost meter (src/meter.ts)
 
-    GET  /v1/admin/sync          → { paused, today, limits }        (ADMIN_TOKEN)
-    POST /v1/admin/sync/pause    { "paused": true|false, "reason"? }
+Every billable call the server makes goes through a meter that prices it as
+Cloudflare bills it: rows each D1 and vault query reads and writes (as
+reported by Cloudflare), R2 calls by class, vault requests and their running
+time. Requests and cron jobs only ever see the metered bindings, and a
+metered binding used outside a meter refuses (fail closed). A call that would
+pass its budget is stopped before it reaches Cloudflare:
 
-Per-account caps (limits.ts, vault.ts, shares.ts) bound what one account can
-cost; the guard is for many at once. A free trial is given once per inbox
-(Gmail dots and `+tags` don't make a new one) and gets no first-week
-allowance. Sign-in emails are limited per address, per IPv6 /64 and to 500 an
-hour for everyone.
+- one request: `COST_REQUEST_USD` ($0.02);
+- one account's UTC day: `COST_DAY_PAID_USD` ($0.50, doubled in a paid
+  plan's first week), `COST_DAY_TRIAL_USD` ($0.25), `COST_DAY_NONE_USD`
+  ($0.10). Past it the account is paused until midnight UTC. A big first sync
+  costs well under this;
+- everyone viewing one account's shared links: `COST_DAY_SHARE_USD` ($0.25),
+  apart from the owner's own day, so a flood of views can't stop their sync;
+- callers with no account (sign-in, wrong tokens): `COST_DAY_ANON_USD` ($3);
+- the cron jobs: `COST_DAY_CRON_USD` ($5), and `COST_TASK_USD` per run (the
+  two guards always run).
+
+So the most one account can cost in a month is about $18 on a paid plan,
+$3.50 on a trial and $3 without a plan, whatever a bug or a script does. Days
+are kept in `request_days.cost` (billionths of a dollar). `COST_ENFORCE` "0"
+records without refusing. Not metered: Worker CPU time (tiny) and requests
+that never reach the code (the firewall and the kill switch, below).
+
+The sync guard (src/syncGuard.ts) watches everyone together. Every 10 minutes
+it adds up what the meter saw today: past `SYNC_ALERT_COST_USD` ($5) it emails
+REPORT_EMAIL, past `SYNC_CEILING_COST_USD` ($20) it pauses the same routes as
+SYNC_PAUSED until midnight UTC. It does the same for request counts
+(`SYNC_ALERT_REQUESTS`, `SYNC_CEILING_REQUESTS`), stops new sign-ups for the
+day past `SYNC_PAUSE_NEW_ACCOUNTS` new accounts in an hour (existing accounts
+still sign in), and emails when sign-in emails or uploads to shared links
+pass their `SYNC_ALERT_*` var. Each email goes out once a day.
+
+    GET  /v1/admin/sync          → { paused, signupsPaused, today, limits }   (ADMIN_TOKEN)
+    POST /v1/admin/sync/pause    { "paused": true|false, "reason"? }  or  { "signups": true|false }
+
+A free trial is given once per inbox (Gmail dots and `+tags` don't make a new
+one) and gets no first-week allowance. Sign-in emails are limited per
+address, per IPv6 /64, and to 500 an hour for addresses without an account
+(existing accounts can't be locked out).
+
+#### The kill switch (killswitch/)
+
+A separate Worker, `brewlm-killswitch`, that shares no code with this one.
+Every 10 minutes it reads the whole account's usage today from Cloudflare's
+own analytics and prices it at list price (included amounts ignored): past
+`ALERT_USD` ($5) it emails; past `KILL_USD` ($25) it adds a firewall rule
+blocking every request to sync.brewlm.com before the Worker runs, until you
+lift it. A Cloudflare billing notification sent to its `/webhook` blocks at
+once. It catches what the meter can't: a bug in the meter itself, or a flood
+of requests that never reach the code.
+
+    npx wrangler deploy -c killswitch/wrangler.jsonc
+    npx wrangler secret put CF_API_TOKEN -c killswitch/wrangler.jsonc       # see below
+    npx wrangler secret put KILLSWITCH_TOKEN -c killswitch/wrangler.jsonc   # killswitch/.killswitch-token
+    npx wrangler secret put RESEND_API_KEY -c killswitch/wrangler.jsonc
+    npx wrangler secret put REPORT_EMAIL -c killswitch/wrangler.jsonc
+
+`CF_API_TOKEN`: a custom API token with Account → Account Analytics → Read,
+Zone → Zone → Read and Zone → Zone WAF → Edit (zone brewlm.com). Admin:
+`GET /status`, `POST /block`, `POST /unblock` on its workers.dev address with
+`authorization: Bearer $KILLSWITCH_TOKEN`; or delete the `brewlm-killswitch`
+rule under brewlm.com → Security → WAF → Custom rules.
 
 ### Protecting BrewLM AI (src/aiGuard.ts)
 

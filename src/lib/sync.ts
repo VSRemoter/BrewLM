@@ -171,6 +171,8 @@ const TICK_MS = 3000;
 /** How often other devices' changes are fetched when nothing else prompts a cycle. */
 const PULL_MS = import.meta.env.DEV ? 3000 : 30_000;
 const MAX_BACKOFF_MS = 60_000;
+/** After "too many requests" (429) or "paused" (503): the server asked for a rest, so wait longer than for a network error. */
+const BUSY_BACKOFF_MS = 5 * 60_000;
 const PUSH_BATCH = 200;
 /** Records per push together, in characters (the server takes 20M). */
 const PUSH_CHARS = 8_000_000;
@@ -1259,7 +1261,7 @@ async function maybeSweep(cfg: SyncConfig, keys: VaultKeys): Promise<void> {
   const names = (await referencedBlobRefs({ synced: true })).map((r) => r.slice(BLOB_PREFIX.length));
   const recordFiles = (await d.select<{ blob: string }[]>("SELECT blob FROM sync_record_blobs")).map((r) => r.blob);
   const live = [...(await Promise.all(names.map((n) => fileId(keys, n)))), ...recordFiles];
-  let res: { removed: number; freed: number; waiting?: number; retryInMs?: number; usedBytes?: number };
+  let res: { removed: number; freed: number; waiting?: number; retryInMs?: number; usedBytes?: number; more?: boolean };
   try {
     res = await api(cfg, "blobs/sweep", { cursor: Number((await getState("cursor")) || "0"), live });
   } catch (e) {
@@ -1268,11 +1270,20 @@ async function maybeSweep(cfg: SyncConfig, keys: VaultKeys): Promise<void> {
       if (sweepWanted) wakeSoon = true;
       return;
     }
+    // The day's clean-ups are used up: unused files go tomorrow, syncing carries on.
+    if (e instanceof Error && e.message.includes("HTTP 429")) {
+      sweepWanted = false;
+      lastSweepAt = Date.now();
+      sweepAgainAt = 0;
+      await setState("swept_at", String(lastSweepAt));
+      return;
+    }
     throw e;
   }
   sweepWanted = false;
   lastSweepAt = Date.now();
-  sweepAgainAt = res.waiting ? lastSweepAt + (res.retryInMs ?? 0) + 5000 : 0;
+  // `more`: the server deletes a batch at a time; the rest go in the next sweep shortly.
+  sweepAgainAt = res.more ? lastSweepAt + 5000 : res.waiting ? lastSweepAt + (res.retryInMs ?? 0) + 5000 : 0;
   await setState("swept_at", String(lastSweepAt));
   if (res.removed > 0) {
     const freed = res.freed >= 1e6 ? `${(res.freed / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(res.freed / 1e3))} KB`;
@@ -1457,8 +1468,8 @@ function loop(): void {
       delay = TICK_MS;
       setStatus({ error: undefined, lastSyncAt: Date.now() });
     } catch (e) {
-      delay = Math.min(Math.max(delay, PULL_MS) * 2, MAX_BACKOFF_MS);
       const msg = e instanceof Error ? e.message : String(e);
+      delay = /HTTP (429|503)/.test(msg) ? Math.max(delay, BUSY_BACKOFF_MS) : Math.min(Math.max(delay, PULL_MS) * 2, MAX_BACKOFF_MS);
       log(`${msg} — retrying in ${delay / 1000}s`, true);
       setStatus({ error: msg.replace(/^sync server: HTTP \d+ /, "") });
       if (account && /HTTP (402|413)/.test(msg)) accountCheckedAt = 0; // plan or storage changed: re-check

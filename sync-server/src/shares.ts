@@ -57,7 +57,7 @@
  * and what's served comes from Cloudflare's cache when it can. Requests are
  * limited per address and per link (SHARE_RATE, wrangler.jsonc).
  */
-import { ipKey, overLimit } from "./limits";
+import { chargeTo, costBudgets, ipKey, overLimit, shareKey } from "./limits";
 import { isAdmin, userForSession, type User } from "./auth";
 import { entitlement } from "./billing";
 import { sendReportEmail } from "./email";
@@ -155,6 +155,7 @@ const CROWDED = "Too many uploads at once. Wait a few minutes and try again.";
 const UPLOADS_TODAY =
   "This account has uploaded an unusually large number of files to shared links today. Try again after midnight UTC.";
 const GONE = "This shared notebook is no longer available.";
+const VIEWED_OUT = "This shared notebook has had a very large number of visits today. Try again tomorrow.";
 
 async function flooding(env: Env, key: string): Promise<boolean> {
   return !(await env.ACCOUNT_RATE.limit({ key })).success;
@@ -563,6 +564,9 @@ async function publicRoutes(
   const share = await getShare(env, id);
   if (!share) return fail(404, "no such share");
   if (!live(share) || share.version === 0) return fail(share.version === 0 && live(share) ? 404 : 410, GONE);
+  // Everyone viewing one account's links shares one day's budget (limits.ts), apart from the
+  // account's own: a flood of views stops at that, and the owner's syncing carries on.
+  if (!(await chargeTo(env, shareKey(share.owner_id), costBudgets(env).share))) return fail(429, VIEWED_OUT);
   if (!(await ownerActive(env, share.owner_id))) return fail(410, GONE);
 
   if (op === undefined)

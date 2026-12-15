@@ -111,7 +111,12 @@ export async function pageFetch(req: Request, env: Env, userId: string): Promise
     const location = res.status >= 300 && res.status < 400 ? res.headers.get("location") : null;
     if (!location) break;
     if (hop >= MAX_REDIRECTS) return fetchFail(502, "Too many redirects.");
-    const next = new URL(location, url).toString();
+    let next: string;
+    try {
+      next = new URL(location, url).toString();
+    } catch {
+      return fetchFail(502, "That page redirects to an address that isn't valid.");
+    }
     const why = refuseUrl(next, ownHost);
     if (why) return fetchFail(400, `That page redirects somewhere BrewLM can't fetch: ${why}.`);
     url = next;

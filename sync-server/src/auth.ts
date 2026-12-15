@@ -23,6 +23,7 @@
 import { isDisposableEmail } from "./disposable";
 import { sendSignInEmail } from "./email";
 import { ipKey } from "./limits";
+import { signupsPaused } from "./syncGuard";
 
 export const SIGN_IN_TTL_MS = 15 * 60 * 1000;
 export const TRIAL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -107,10 +108,6 @@ export async function startSignIn(req: Request, env: Env): Promise<Response> {
   const body = await req.json<{ email?: unknown }>().catch(() => ({}) as { email?: unknown });
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   if (!EMAIL_RE.test(email)) return json({ error: "That doesn't look like an email address." }, 400);
-  // Throwaway inboxes can't start new accounts (each would be a fresh trial); existing ones still sign in.
-  if (isDisposableEmail(email) && !(await env.DB.prepare("SELECT 1 AS x FROM users WHERE email = ?").bind(email).first()))
-    return json({ error: "Please use a permanent email address. Temporary inboxes can't be used for BrewLM accounts." }, 400);
-
   const now = Date.now();
   const hourAgo = now - 60 * 60 * 1000;
   const rawIp = req.headers.get("cf-connecting-ip") ?? "";
@@ -118,17 +115,27 @@ export async function startSignIn(req: Request, env: Env): Promise<Response> {
   // A burst from one network stops here, before the database.
   if (ip && !(await env.ACCOUNT_RATE.limit({ key: `signin:${ip}` })).success)
     return json({ error: "Too many sign-in emails. Try again in an hour." }, 429);
+  const known = !!(await env.DB.prepare("SELECT 1 AS x FROM users WHERE email = ?").bind(email).first());
+  if (!known) {
+    // Throwaway inboxes can't start new accounts (each would be a fresh trial); existing ones still sign in.
+    if (isDisposableEmail(email))
+      return json({ error: "Please use a permanent email address. Temporary inboxes can't be used for BrewLM accounts." }, 400);
+    // The sync guard stops new sign-ups when far more arrive than usual (syncGuard.ts).
+    if (await signupsPaused(env, now))
+      return json({ error: "BrewLM isn't taking new sign-ups for a little while. Try again tomorrow." }, 503);
+  }
   // Each count reads only the rows it counts (sign_ins_email, sign_ins_ip, sign_ins_created).
   const recent = await env.DB.prepare(
     `SELECT (SELECT count(*) FROM sign_ins WHERE email = ?1 AND created_at > ?3) AS byEmail,
             (SELECT count(*) FROM sign_ins WHERE ip = ?2 AND ip != '' AND created_at > ?3) AS byIp,
-            (SELECT count(*) FROM sign_ins WHERE created_at > ?3) AS byAll`
+            (SELECT count(*) FROM sign_ins WHERE created_at > ?3 AND known = 0) AS byAll`
   )
     .bind(email, ip, hourAgo)
     .first<{ byEmail: number; byIp: number; byAll: number }>();
   if ((recent?.byEmail ?? 0) >= MAX_SIGN_INS_PER_HOUR || (recent?.byIp ?? 0) >= MAX_SIGN_INS_PER_IP_HOUR)
     return json({ error: "Too many sign-in emails. Try again in an hour." }, 429);
-  if ((recent?.byAll ?? 0) >= MAX_SIGN_INS_PER_HOUR_ALL) {
+  // The cap for everyone counts addresses without an account only: existing accounts can't be locked out by a flood of made-up ones.
+  if (!known && (recent?.byAll ?? 0) >= MAX_SIGN_INS_PER_HOUR_ALL) {
     console.warn(`auth: ${recent?.byAll} sign-in emails this hour; refusing more`);
     return json({ error: "BrewLM is getting a lot of sign-ins right now. Try again in a little while." }, 429);
   }
@@ -140,9 +147,9 @@ export async function startSignIn(req: Request, env: Env): Promise<Response> {
   const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 10000).padStart(4, "0");
   const expiresAt = now + SIGN_IN_TTL_MS;
   await env.DB.prepare(
-    "INSERT INTO sign_ins (pending_hash, token_hash, email, code, created_at, expires_at, ip) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    "INSERT INTO sign_ins (pending_hash, token_hash, email, code, created_at, expires_at, ip, known) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
   )
-    .bind(await sha256(pendingId), await sha256(token), email, code, now, expiresAt, ip)
+    .bind(await sha256(pendingId), await sha256(token), email, code, now, expiresAt, ip, known ? 1 : 0)
     .run();
 
   const link = `${env.PUBLIC_URL.replace(/\/$/, "")}/v1/auth/verify?token=${encodeURIComponent(token)}`;

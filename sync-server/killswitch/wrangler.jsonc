@@ -1,0 +1,27 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  // The kill switch (src/index.ts): its own Worker, apart from the sync
+  // server, so no bug there can switch it off. Deploy from sync-server/ with
+  // `npx wrangler deploy -c killswitch/wrangler.jsonc`.
+  "name": "brewlm-killswitch",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  // Its admin routes and the billing-notification webhook live on workers.dev,
+  // so blocking sync.brewlm.com never blocks the switch itself.
+  "workers_dev": true,
+  "kv_namespaces": [{ "binding": "STATE", "id": "002c5826a3084acebf73f68b73010f64" }],
+  // Secrets: CF_API_TOKEN, KILLSWITCH_TOKEN, RESEND_API_KEY, REPORT_EMAIL.
+  "vars": {
+    "ACCOUNT_ID": "1915e777b2c75fdec0897dfbc321c76f",
+    "ZONE_NAME": "brewlm.com",
+    "HOST": "sync.brewlm.com",
+    // The whole account's Cloudflare usage per UTC day at list price (the
+    // plan's included amounts ignored, so the real bill is lower): an email
+    // at the alert; HOST blocked at the kill, until lifted by hand.
+    "ALERT_USD": "5",
+    "KILL_USD": "25",
+    "EMAIL_FROM": "BrewLM <signin@brewlm.com>"
+  },
+  "triggers": { "crons": ["*/10 * * * *"] },
+  "observability": { "enabled": true }
+}

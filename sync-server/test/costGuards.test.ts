@@ -127,7 +127,7 @@ describe("vault", () => {
       inst.commitBlob(a2.token, "a", 40, 2); // a smaller, newer copy
       check();
       expect(inst.usage().blobs).toBe(47);
-      const swept = await inst.sweep("totals", 0, ["a"], Date.now() + 10 * 60_000);
+      const swept = await inst.sweep("totals", 0, ["a"], 1, Date.now() + 10 * 60_000);
       expect(swept.ok && swept.removed).toBe(1);
       check();
       while (!(await inst.wipe("totals")).done);

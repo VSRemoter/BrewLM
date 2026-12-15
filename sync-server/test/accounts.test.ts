@@ -217,8 +217,8 @@ describe("storage limits", () => {
     const { cursor, epoch } = await vault.pull(0, 500);
     const later = Date.now() + 3 * 60 * 1000; // past the grace period by then
     // A list from a device that hasn't seen the latest change doesn't count.
-    expect((await vault.sweep("quota-sweep", cursor - 1, ["used"], later)).ok).toBe(false);
-    const res = await vault.sweep("quota-sweep", cursor, ["used"], Date.now() + 60 * 1000);
+    expect((await vault.sweep("quota-sweep", cursor - 1, ["used"], 1, later)).ok).toBe(false);
+    const res = await vault.sweep("quota-sweep", cursor, ["used"], 1, Date.now() + 60 * 1000);
     // Too new to go yet: the device is told when to ask again.
     expect(res.ok && res.removed).toBe(0);
     expect(res.ok && res.waiting).toBe(2);
@@ -226,7 +226,7 @@ describe("storage limits", () => {
     expect(res.ok && res.retryInMs).toBeLessThanOrEqual(60 * 1000);
     // A file being uploaded is never swept.
     const moving = await vault.reserveBlob("quota-sweep", "unused", 100, 10_000);
-    const swept = await vault.sweep("quota-sweep", cursor, ["used"], later);
+    const swept = await vault.sweep("quota-sweep", cursor, ["used"], 1, later);
     expect(swept.ok && [swept.removed, swept.freed]).toEqual([1, 100]);
     expect(await env.BLOBS.head("quota-sweep/fresh")).toBeNull();
     expect(await env.BLOBS.head("quota-sweep/used")).not.toBeNull();

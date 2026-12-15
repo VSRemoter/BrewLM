@@ -356,7 +356,11 @@ async function knownUser(env: Env, userId: string): Promise<boolean> {
 
 /** POST /v1/webhooks/polar */
 export async function polarWebhook(req: Request, env: Env): Promise<Response> {
+  // Polar's events are a few kilobytes; nothing bigger is read or hashed.
+  const MAX_WEBHOOK = 1024 * 1024;
+  if (Number(req.headers.get("content-length") ?? "0") > MAX_WEBHOOK) return json({ error: "too large" }, 413);
   const body = await req.text();
+  if (body.length > MAX_WEBHOOK) return json({ error: "too large" }, 413);
   if (!(await verifyWebhook(env.POLAR_WEBHOOK_SECRET ?? "", req.headers, body))) return json({ error: "bad signature" }, 403);
   const event = JSON.parse(body) as { type?: string; data?: unknown };
   const fresh = await env.DB.prepare("INSERT OR IGNORE INTO webhook_events (id, received_at) VALUES (?, ?)")

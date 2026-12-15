@@ -53,7 +53,8 @@ import { aiAdminRoutes, dailySummary, spendWatch } from "./aiGuard";
 import { pollSignIn, signOut, startSignIn, userForSession, verifySignIn, type User } from "./auth";
 import { aiForSale, billingAdminRoutes, billingDone, changePlan, checkout, entitlement, polarWebhook, portal } from "./billing";
 import { fetchFail, pageFetch } from "./fetch";
-import { capFactor, overLimit, sweepRequestDays } from "./limits";
+import { ANON, capFactor, chargeTo, costBudgets, costEnforced, CRON, DAILY_LIMIT, overLimit, recordSpend, spentToday, sweepRequestDays, type Tier } from "./limits";
+import { Meter, meteredEnv, OverBudget, PRICE, runMetered } from "./meter";
 import { cancelPlan, finishRefunds, refundOption, requestRefund } from "./refunds";
 import { retentionSweep } from "./retention";
 import { sharedBytes, shareRoutes, sweepShares } from "./shares";
@@ -114,8 +115,8 @@ async function vaultCaller(req: Request, env: Env, vault: string): Promise<Calle
   if (!user) return fail(401, "unauthorized");
   if (user.id !== vault) return fail(403, "not your vault");
   const ent = await entitlement(env, user);
-  // A free trial gets no first-week allowance (limits.ts capFactor).
-  const who = { ...user, trial: ent.plan === "trial" };
+  // A free trial gets no first-week allowance (limits.ts capFactor), and its own day's budget.
+  const who = { ...user, trial: ent.plan === "trial", tier: tierOf(ent) };
   const limited = await overLimit(env, who);
   if (limited) return fail(429, limited);
   // Shared links use the same storage as the library.
@@ -126,13 +127,16 @@ async function vaultCaller(req: Request, env: Env, vault: string): Promise<Calle
   };
 }
 
+/** Which day's budget an account gets (limits.ts costBudgets). */
+const tierOf = (ent: { canSync: boolean; plan: string }): Tier => (!ent.canSync ? "none" : ent.plan === "trial" ? "trial" : "paid");
+
 /** The web app's page fetches count against an account with an active trial or plan. */
 async function fetchCaller(req: Request, env: Env): Promise<string | Response> {
   if (isDevToken(req, env)) return "dev";
   const user = await userForSession(env, bearer(req));
   if (!user) return fetchFail(401, "Signed out — sign in again in Settings → Sync.");
   const ent = await entitlement(env, user);
-  const limited = await overLimit(env, { ...user, trial: ent.plan === "trial" });
+  const limited = await overLimit(env, { ...user, trial: ent.plan === "trial", tier: tierOf(ent) });
   if (limited) return fetchFail(429, limited);
   if (!ent.canSync)
     return fetchFail(402, "Your free trial has ended. Choose a plan to add web pages from this device.");
@@ -214,56 +218,114 @@ function allowedOrigin(req: Request, env: Env): string | null {
   return (env.CORS_ORIGINS ?? "").split(",").some((o) => o.trim() === origin) ? origin : null;
 }
 
+const TOO_COSTLY =
+  "This request would cost the server too much to run, so it was stopped. If this keeps happening, write to contact@brewlm.com.";
+
 export default {
-  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const origin = allowedOrigin(req, env);
-    if (req.method === "OPTIONS") {
-      if (!origin) return new Response(null, { status: 403 });
-      return new Response(null, {
-        status: 204,
-        headers: {
-          "access-control-allow-origin": origin,
-          "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE",
-          "access-control-allow-headers": "authorization, content-type",
-          "access-control-max-age": "86400",
-          vary: "Origin",
-        },
-      });
-    }
-    const res = await route(req, env, ctx);
-    if (!origin) return res;
-    const out = new Response(res.body, res);
-    out.headers.set("access-control-allow-origin", origin);
-    out.headers.set("access-control-expose-headers", "x-final-url, x-brewlm-fetch, x-share-version");
-    out.headers.append("vary", "Origin");
-    return out;
+  /**
+   * Every request runs under its own cost meter (meter.ts) with every
+   * billable binding metered: a request stops at the per-request ceiling, or
+   * at what's left of its account's day once the account is known. What it
+   * cost is added to that account's day after the response.
+   */
+  async fetch(req: Request, rawEnv: Env, ctx: ExecutionContext): Promise<Response> {
+    const env = meteredEnv(rawEnv);
+    const meter = new Meter(costEnforced(rawEnv) ? costBudgets(rawEnv).request : Number.POSITIVE_INFINITY);
+    meter.charge(PRICE.workerRequest);
+    // Work that outlives the response is charged too, before the day's total is written.
+    const pending: Promise<unknown>[] = [];
+    const meteredCtx = {
+      waitUntil: (p: Promise<unknown>) => {
+        pending.push(p);
+        ctx.waitUntil(p);
+      },
+      passThroughOnException: () => ctx.passThroughOnException(),
+      props: ctx.props,
+    } as ExecutionContext;
+    const res = await runMetered(meter, async () => {
+      try {
+        return await handle(req, env, meteredCtx);
+      } catch (e) {
+        if (!(e instanceof OverBudget)) throw e;
+        console.error(`cost: stopped ${req.method} ${new URL(req.url).pathname}: ${e.message}`);
+        return fail(429, meter.account && meter.limit < costBudgets(rawEnv).request ? DAILY_LIMIT : TOO_COSTLY);
+      }
+    });
+    ctx.waitUntil(
+      Promise.allSettled(pending)
+        .then(() => recordSpend(rawEnv.DB, meter.account ?? ANON, meter.close()))
+        .catch((e) => console.error(`cost: recording: ${e instanceof Error ? e.message : String(e)}`))
+    );
+    return res;
   },
   /**
-   * wrangler.jsonc triggers. Hourly: expired and abandoned shared links, AI
-   * allowances and keys, (once a day) the BrewLM AI summary, old request
-   * counts, lapsed accounts' data (retention.ts), and refunded plans still to
-   * end (refunds.ts). Every 10
-   * minutes: BrewLM AI's spend against the daily alert and ceiling.
+   * wrangler.jsonc triggers, each job under its own meter: one run stops at
+   * COST_TASK_USD, and the jobs together at COST_DAY_CRON_USD a day (the two
+   * guards excepted: they must always run). Hourly: expired and abandoned
+   * shared links, AI allowances and keys, (once a day) the BrewLM AI summary,
+   * old request counts, lapsed accounts' data (retention.ts), and refunded
+   * plans still to end (refunds.ts). Every 10 minutes: BrewLM AI's spend and
+   * the sync guard.
    */
-  async scheduled(event, env, ctx) {
+  async scheduled(event, rawEnv, ctx) {
+    const env = meteredEnv(rawEnv);
+    const budgets = costBudgets(rawEnv);
+    const enforce = costEnforced(rawEnv);
     const log = (what: string) => (e: unknown) => console.error(`${what}: ${e instanceof Error ? e.message : String(e)}`);
+    const task = (name: string, fn: () => Promise<unknown>, guard = false) => {
+      const m = new Meter(enforce ? budgets.task : Number.POSITIVE_INFINITY, `cron ${name}`);
+      m.account = CRON;
+      const run = runMetered(m, async () => {
+        if (enforce && !guard) {
+          const spent = await spentToday(env, CRON);
+          if (spent >= budgets.cron) throw new OverBudget("the cron jobs' day");
+          m.limit = Math.min(m.limit, budgets.cron - spent);
+        }
+        return fn();
+      })
+        .catch(log(name))
+        .finally(() => recordSpend(rawEnv.DB, CRON, m.close()).catch(log("cost recording")));
+      ctx.waitUntil(run);
+    };
     if (event.cron === "*/10 * * * *") {
-      ctx.waitUntil(spendWatch(env).catch(log("ai spend watch")).then(() => {}));
-      ctx.waitUntil(syncWatch(env).catch(log("sync guard")).then(() => {}));
+      task("ai spend watch", () => spendWatch(env), true);
+      task("sync guard", () => syncWatch(env), true);
       return;
     }
-    ctx.waitUntil(sweepShares(env).then((r) => r.removed && console.log(`shares: removed ${r.removed}`)));
-    ctx.waitUntil(reconcileAll(env).then((r) => r.checked && console.log(`ai: checked ${r.checked}, failed ${r.failed}`)));
-    ctx.waitUntil(dailySummary(env).catch(log("ai daily summary")).then(() => {}));
-    ctx.waitUntil(finishRefunds(env).catch(log("finish refunds")));
-    ctx.waitUntil(sweepRequestDays(env).catch(log("request counts")));
-    ctx.waitUntil(
-      retentionSweep(env)
-        .then((r) => (r.warned || r.deleted) && console.log(`retention: warned ${r.warned}, deleted ${r.deleted}`))
-        .catch(log("retention"))
+    task("shares", () => sweepShares(env).then((r) => r.removed && console.log(`shares: removed ${r.removed}`)));
+    task("ai", () => reconcileAll(env).then((r) => r.checked && console.log(`ai: checked ${r.checked}, failed ${r.failed}`)));
+    task("ai daily summary", () => dailySummary(env));
+    task("finish refunds", () => finishRefunds(env));
+    task("request counts", () => sweepRequestDays(env));
+    task("retention", () =>
+      retentionSweep(env).then((r) => (r.warned || r.deleted) && console.log(`retention: warned ${r.warned}, deleted ${r.deleted}`))
     );
   },
 } satisfies ExportedHandler<Env>;
+
+async function handle(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const origin = allowedOrigin(req, env);
+  if (req.method === "OPTIONS") {
+    if (!origin) return new Response(null, { status: 403 });
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "access-control-allow-origin": origin,
+        "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE",
+        "access-control-allow-headers": "authorization, content-type",
+        "access-control-max-age": "86400",
+        vary: "Origin",
+      },
+    });
+  }
+  const res = await route(req, env, ctx);
+  if (!origin) return res;
+  const out = new Response(res.body, res);
+  out.headers.set("access-control-allow-origin", origin);
+  out.headers.set("access-control-expose-headers", "x-final-url, x-brewlm-fetch, x-share-version");
+  out.headers.append("vary", "Origin");
+  return out;
+}
 
 /** The emergency stop for Sync and shared links (README): set to anything but "" or "0". */
 export const syncPaused = (env: Env): boolean => !!env.SYNC_PAUSED && env.SYNC_PAUSED !== "0";
@@ -280,6 +342,9 @@ async function route(req: Request, env: Env, ctx?: ExecutionContext): Promise<Re
   // Before anything else, so a paused request costs no Durable Object or storage call (and, with
   // SYNC_PAUSED, no database call; the guard's pause is one read per isolate every 10 seconds).
   if (PAUSABLE.test(url.pathname) && (syncPaused(env) || (await currentSyncPause(env)))) return fail(503, PAUSED);
+  // Sign-in needs no account, so everyone's sign-ins share one day's budget (limits.ts).
+  if (/^\/v1\/auth\/(start|verify|poll)$/.test(url.pathname) && !(await chargeTo(env, ANON, costBudgets(env).anon)))
+    return fail(503, "Signing in is paused for a while. Devices already signed in keep syncing; try again later.");
   const account = await accountRoutes(req, env, url.pathname);
   if (account) return account;
   const shared = await shareRoutes(req, env, url.pathname, ctx);
@@ -314,7 +379,8 @@ async function route(req: Request, env: Env, ctx?: ExecutionContext): Promise<Re
     if (!Number.isSafeInteger(cursor) || (cursor as number) < 0) return fail(400, "bad cursor");
     if (!Array.isArray(live) || live.length > MAX_LIVE || !live.every((id) => typeof id === "string" && BLOB_RE.test(id)))
       return fail(400, "bad live list");
-    const res = await stub.sweep(vault, cursor as number, live as string[]);
+    const res = await stub.sweep(vault, cursor as number, live as string[], caller.factor);
+    if (!res.ok && res.busy) return fail(429, "Too many clean-ups today. Unused files are removed tomorrow.");
     if (!res.ok) return json({ error: "the vault changed; sync and try again" }, 409);
     const { ok: _, ...out } = res;
     return json(out);
@@ -339,6 +405,7 @@ async function route(req: Request, env: Env, ctx?: ExecutionContext): Promise<Re
     const counted = new Set(check.counted);
     // Past the day's R2 lookups: the vault's own list answers.
     if (!check.lookup) return json({ missing: ids.filter((id) => !counted.has(id)) });
+    // Counted files are looked up too: one a sweep deleted from R2 but couldn't uncount must show as missing.
     const heads = await Promise.all(ids.map((id) => env.BLOBS.head(`${vault}/${id}`)));
     // A stored file the vault doesn't count (its upload's bookkeeping was lost) counts now.
     for (const [i, obj] of heads.entries())

@@ -38,6 +38,7 @@
  * wiped vault's last seq is kept as a floor), so no device's cursor is ahead.
  */
 import { DurableObject } from "cloudflare:workers";
+import { currentMeter, Meter, type MeteredResult, meteredR2, OverBudget, PRICE, runMetered, VAULT_METHODS } from "./meter";
 
 export const HLC_RE = /^\d{13}:\d{4}:[0-9a-f-]{36}$/;
 export const MAX_KEY = 256;
@@ -150,6 +151,38 @@ export const MAX_LOOKUPS_PER_DAY = 50_000;
  */
 export const MAX_CHANGES_PER_DAY = 100_000;
 
+/**
+ * Sweeps per vault per day (UTC), times the account's cap factor. Each reads
+ * the vault's whole file list; the app sweeps a few times a day at most.
+ */
+export const MAX_SWEEPS_PER_DAY = 50;
+/** Files one sweep deletes at most; `more` says there are others to go. */
+export const SWEEP_BATCH = 2_000;
+/** A pull's records together, in UTF-8 bytes (Durable Object calls carry at most 32 MB); at least one always comes. */
+export const MAX_PULL_BYTES = 8_000_000;
+/** Rows of each table one wipe call deletes; `done` is false until all are gone. */
+export const WIPE_ROWS = 10_000;
+
+/**
+ * The vault's SQL, metered: each query runs only if the call's budget has
+ * room, and its rows read and written are charged (meter.ts). Outside a
+ * metered call (the constructor, tests calling methods directly) it runs as is.
+ */
+function meteredSql(raw: SqlStorage): SqlStorage {
+  return {
+    exec(query: string, ...bindings: unknown[]) {
+      const m = currentMeter();
+      m?.check();
+      const cursor = raw.exec(query, ...bindings);
+      m?.track(cursor);
+      return cursor;
+    },
+    get databaseSize() {
+      return raw.databaseSize;
+    },
+  } as unknown as SqlStorage;
+}
+
 // Type aliases (not interfaces) so they satisfy SqlStorage's row constraint.
 export type Change = {
   key: string;
@@ -164,10 +197,12 @@ export type StoredChange = Change & {
 
 export class Vault extends DurableObject<Env> {
   private sql: SqlStorage;
+  private blobs: R2Bucket;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.sql = ctx.storage.sql;
+    this.sql = meteredSql(ctx.storage.sql);
+    this.blobs = meteredR2(env.BLOBS, false);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS changes (
       key TEXT PRIMARY KEY,
       seq INTEGER NOT NULL,
@@ -224,6 +259,26 @@ export class Vault extends DurableObject<Env> {
       sealed TEXT NOT NULL,
       expires INTEGER NOT NULL
     )`);
+  }
+
+  /**
+   * The Worker's only way in (meter.ts meteredVaults): run `method` under a
+   * meter with `budget` nano-dollars, and report what it cost, the object's
+   * running time included. A call past its budget stops before the query
+   * that would pass it (a transaction it was in rolls back).
+   */
+  async metered(method: string, args: unknown[], budget: number): Promise<MeteredResult> {
+    if (!VAULT_METHODS.has(method)) return { error: "no such method", cost: 0 };
+    const m = new Meter(budget, "vault call");
+    const started = Date.now();
+    const cost = () => Math.ceil(m.close() + Math.max(0, Date.now() - started) * PRICE.doMs);
+    try {
+      const fn = (this as unknown as Record<string, (...a: unknown[]) => unknown>)[method];
+      const value = await runMetered(m, () => fn.apply(this, args));
+      return { value, cost: cost() };
+    } catch (e) {
+      return { error: e instanceof Error ? e.message : String(e), over: e instanceof OverBudget, cost: cost() };
+    }
   }
 
   private purgeLinks(): void {
@@ -383,7 +438,7 @@ export class Vault extends DurableObject<Env> {
       )
       .toArray();
     for (const u of stale) {
-      const obj = await this.env.BLOBS.head(`${vault}/${u.id}`);
+      const obj = await this.blobs.head(`${vault}/${u.id}`);
       this.ctx.storage.transactionSync(() => {
         if (obj) this.countBlob(u.id, obj.size, obj.uploaded.getTime(), now);
         this.sql.exec("DELETE FROM uploads WHERE token = ?", u.token);
@@ -402,10 +457,19 @@ export class Vault extends DurableObject<Env> {
     vault: string,
     cursor: number,
     live: string[],
+    factor = 1,
     now = Date.now()
   ): Promise<
-    { ok: false } | { ok: true; removed: number; freed: number; waiting: number; retryInMs: number; usedBytes: number }
+    | { ok: false; busy?: boolean }
+    | { ok: true; removed: number; freed: number; waiting: number; retryInMs: number; usedBytes: number; more: boolean }
   > {
+    // Each sweep reads the whole file list: a few a day is all the app needs.
+    const day = `sweeps:${new Date(now).toISOString().slice(0, 10)}`;
+    if (this.counter(day) >= MAX_SWEEPS_PER_DAY * factor) return { ok: false, busy: true };
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM usage WHERE k LIKE 'sweeps:%' AND k != ?", day);
+      this.sql.exec("INSERT INTO usage (k, v) VALUES (?, 1) ON CONFLICT (k) DO UPDATE SET v = v + 1", day);
+    });
     if (cursor !== this.cursor()) return { ok: false };
     const keep = new Set(live);
     const moving = new Set(this.sql.exec<{ id: string }>("SELECT id FROM uploads").toArray().map((u) => u.id));
@@ -413,14 +477,18 @@ export class Vault extends DurableObject<Env> {
       .exec<{ id: string; size: number; created_at: number }>("SELECT id, size, created_at FROM blobs")
       .toArray()
       .filter((b) => !keep.has(b.id) && !moving.has(b.id));
-    const old = unused.filter((b) => b.created_at < now - SWEEP_GRACE_MS);
+    const allOld = unused.filter((b) => b.created_at < now - SWEEP_GRACE_MS);
+    const old = allOld.slice(0, SWEEP_BATCH);
     const young = unused.filter((b) => b.created_at >= now - SWEEP_GRACE_MS);
-    const retryInMs = young.length ? Math.max(0, Math.min(...young.map((b) => b.created_at)) + SWEEP_GRACE_MS - now) : 0;
+    // A loop, not Math.min(...list): spreading a long list overflows the stack.
+    let youngest = Infinity;
+    for (const b of young) if (b.created_at < youngest) youngest = b.created_at;
+    const retryInMs = young.length ? Math.max(0, youngest + SWEEP_GRACE_MS - now) : 0;
     let removed = 0;
     let freed = 0;
     if (old.length > 0) {
       for (let i = 0; i < old.length; i += 1000)
-        await this.env.BLOBS.delete(old.slice(i, i + 1000).map((b) => `${vault}/${b.id}`));
+        await this.blobs.delete(old.slice(i, i + 1000).map((b) => `${vault}/${b.id}`));
       this.ctx.storage.transactionSync(() => {
         for (const b of old) {
           // Rewritten while R2 was deleting it: devices re-check after the epoch bump.
@@ -433,18 +501,18 @@ export class Vault extends DurableObject<Env> {
         this.sql.exec("UPDATE usage SET v = v + 1 WHERE k = 'epoch'");
       });
     }
-    return { ok: true, removed, freed, waiting: young.length, retryInMs, usedBytes: this.usage().total };
+    return { ok: true, removed, freed, waiting: young.length, retryInMs, usedBytes: this.usage().total, more: allOld.length > old.length };
   }
 
   /** Counted sizes of the given files and records (absent ones are left out). */
   sizes(blobIds: string[], keys: string[]): { blobs: Record<string, number>; keys: Record<string, number> } {
     const blobs: Record<string, number> = {};
     const out: Record<string, number> = {};
-    for (const id of blobIds) {
+    for (const id of new Set(blobIds)) {
       const row = this.sql.exec<{ size: number }>("SELECT size FROM blobs WHERE id = ?", id).toArray()[0];
       if (row) blobs[id] = row.size;
     }
-    for (const k of keys) {
+    for (const k of new Set(keys)) {
       const row = this.sql.exec<{ len: number }>(`SELECT ${RECORD_BYTES} AS len FROM changes WHERE key = ?`, k).toArray()[0];
       if (row) out[k] = row.len;
     }
@@ -487,21 +555,29 @@ export class Vault extends DurableObject<Env> {
    * page at a time; call again until `done`. Returns what's left counted.
    */
   async wipe(vault: string): Promise<{ done: boolean; usedBytes: number }> {
-    const page = await this.env.BLOBS.list({ prefix: `${vault}/`, limit: 1000 });
-    if (page.objects.length) await this.env.BLOBS.delete(page.objects.map((o) => o.key));
+    const page = await this.blobs.list({ prefix: `${vault}/`, limit: 1000 });
+    if (page.objects.length) await this.blobs.delete(page.objects.map((o) => o.key));
     if (page.truncated) return { done: false, usedBytes: this.usage().total };
+    // WIPE_ROWS of each table per call, so each call's cost has a ceiling. The
+    // per-row triggers are off meanwhile (each would add two writes a row);
+    // the totals are set once everything is gone.
+    let left = false;
     this.ctx.storage.transactionSync(() => {
-      const floor = this.cursor();
-      this.sql.exec("DELETE FROM changes");
-      this.sql.exec("DELETE FROM blobs");
-      this.sql.exec("DELETE FROM uploads");
+      // The floor first: no device's cursor may end up ahead of the vault.
+      this.sql.exec("INSERT OR REPLACE INTO usage (k, v) VALUES ('seq_floor', ?)", this.cursor());
+      this.sql.exec("DROP TRIGGER IF EXISTS blobs_del");
+      this.sql.exec("DROP TRIGGER IF EXISTS uploads_del");
+      for (const t of ["changes", "blobs", "uploads"])
+        this.sql.exec(`DELETE FROM ${t} WHERE rowid IN (SELECT rowid FROM ${t} LIMIT ${WIPE_ROWS})`);
+      for (const t of FILE_TRIGGERS) this.sql.exec(t);
+      left = ["changes", "blobs", "uploads"].some((t) => this.sql.exec(`SELECT 1 FROM ${t} LIMIT 1`).toArray().length > 0);
+      if (left) return;
       this.sql.exec("DELETE FROM links");
-      this.sql.exec("INSERT OR REPLACE INTO usage (k, v) VALUES ('records', 0)");
-      this.sql.exec("INSERT OR REPLACE INTO usage (k, v) VALUES ('seq_floor', ?)", floor);
+      for (const k of ["records", ...FILE_TOTALS]) this.sql.exec("INSERT OR REPLACE INTO usage (k, v) VALUES (?, 0)", k);
       this.sql.exec("UPDATE usage SET v = v + 1 WHERE k = 'epoch'");
       this.sql.exec("INSERT INTO usage (k, v) VALUES ('generation', 1) ON CONFLICT (k) DO UPDATE SET v = v + 1");
     });
-    return { done: true, usedBytes: this.usage().total };
+    return { done: !left, usedBytes: this.usage().total };
   }
 
   /**
@@ -586,15 +662,24 @@ export class Vault extends DurableObject<Env> {
     since: number,
     limit: number
   ): { changes: StoredChange[]; cursor: number; more: boolean; epoch: number; generation: number; usedBytes: number } {
-    const rows = this.sql
-      .exec<StoredChange>(
-        "SELECT key, seq, hlc, device, payload FROM changes WHERE seq > ? ORDER BY seq LIMIT ?",
-        since,
-        limit + 1
-      )
-      .toArray();
-    const more = rows.length > limit;
-    const changes = more ? rows.slice(0, limit) : rows;
+    // Read row by row, up to `limit` and MAX_PULL_BYTES (always at least one
+    // row): a call carries 32 MB at most, and rows can be 1.5 MB each.
+    const cursor = this.sql.exec<StoredChange>(
+      "SELECT key, seq, hlc, device, payload FROM changes WHERE seq > ? ORDER BY seq LIMIT ?",
+      since,
+      limit + 1
+    );
+    const changes: StoredChange[] = [];
+    let bytes = 0;
+    let more = false;
+    for (const row of cursor) {
+      bytes += utf8Length(row.payload) + utf8Length(row.key);
+      if (changes.length >= limit || (changes.length > 0 && bytes > MAX_PULL_BYTES)) {
+        more = true;
+        break;
+      }
+      changes.push(row);
+    }
     return {
       changes,
       cursor: changes.length ? changes[changes.length - 1].seq : since,
