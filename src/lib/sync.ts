@@ -104,7 +104,7 @@ export interface AccountInfo {
   cancelAtPeriodEnd: boolean;
   /** Paid plans: how it's billed (null when the server can't tell). */
   interval?: "month" | "year" | null;
-  /** Whether BrewLM AI and the Pro and Max plans are offered to this account (the server's for-sale switch). */
+  /** Whether BrewLM AI and the AI Tall and AI Latte plans are offered to this account (the server's for-sale switch). */
   aiForSale?: boolean;
   /**
    * Paid plans: what "Get a refund" does now. full: refunds everything at once
@@ -864,6 +864,17 @@ export function fitsInSync(bytes: number): boolean | null {
   return a.usedBytes + bytes <= a.limitBytes - syncReserve(a.limitBytes);
 }
 
+/**
+ * Files waiting to go up that may go now. A recording waiting for room
+ * (`noRoom`) stays queued, so it goes once there's space, but it alone is no
+ * reason to sync: counting it made every 3-second tick a full sync cycle, a
+ * request flood that tripped the account's daily cap.
+ */
+function uploadsDue(): boolean {
+  for (const n of media.toUpload) if (!media.noRoom.has(n)) return true;
+  return false;
+}
+
 function markNoRoom(name: string, bytes: number): void {
   if (media.noRoom.has(name)) return;
   media.noRoom.add(name);
@@ -966,6 +977,9 @@ async function uploadMedia(cfg: SyncConfig, keys: VaultKeys): Promise<void> {
         // No room for a recording: it alone stays here, the rest carries on.
         if (isStorageFull(e) && RECORDING_EXT.test(name)) {
           markNoRoom(name, bytes.length);
+          // This device's idea of the free space was out of date: refresh it, or
+          // the next cycle would send the whole recording again.
+          void refreshAccount().catch(() => {});
           continue;
         }
         // No room: this file and the rest wait (with the records pointing at them).
@@ -1022,6 +1036,7 @@ export async function storageNeeded(
 export const syncTesting = {
   media,
   uploadMedia,
+  uploadsDue,
   push,
   pull,
   newClock: (device: string) => new Clock(device),
@@ -1233,7 +1248,7 @@ async function maybeSweep(cfg: SyncConfig, keys: VaultKeys): Promise<void> {
   // go up — except what waits for free space, or a full vault could never
   // free any (their files are on this device, so they're counted live anyway).
   const waitingForSpace = full.at > 0;
-  if ((await getState("record_blobs")) !== cfg.vault || unreadable.size > 0 || (media.toUpload.size > 0 && !waitingForSpace))
+  if ((await getState("record_blobs")) !== cfg.vault || unreadable.size > 0 || (uploadsDue() && !waitingForSpace))
     return;
   const pending = await (await getDb()).select<{ k: string }[]>(
     `SELECT tbl || ':' || row_id AS k FROM sync_outbox o WHERE ${NOT_HELD}`
@@ -1388,7 +1403,7 @@ async function somethingToSend(): Promise<boolean> {
   if (downloadsLeft) return true;
   if (status.account?.canSync === false) return false;
   const fullNow = await storageFullNow();
-  if (media.toUpload.size > 0 && !fullNow) return true;
+  if (uploadsDue() && !fullNow) return true;
   // Newest first: rows that can't go (too large, waiting for space) pile up at the old end.
   const rows = await (await getDb()).select<{ k: string }[]>(
     `SELECT tbl || ':' || row_id AS k FROM sync_outbox o WHERE ${NOT_HELD} ORDER BY changed_at DESC LIMIT 100`
@@ -1643,7 +1658,7 @@ export async function changePlan(plan: PaidPlan, interval: "month" | "year"): Pr
   return when;
 }
 
-/** Buy a BrewLM AI top-up (Pro and Max): opens Polar's checkout in the browser. */
+/** Buy a BrewLM AI top-up (AI Tall and AI Latte): opens Polar's checkout in the browser. */
 export async function buyAiTopup(): Promise<void> {
   if (!account) throw new Error("Sign in first.");
   const { url } = await accountApi<{ url: string }>("/v1/billing/checkout", "POST", { plan: "topup" }, account.session);

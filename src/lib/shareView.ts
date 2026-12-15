@@ -29,6 +29,11 @@ async function get(path: string): Promise<Response> {
   const res = await platform.fetch(`${await server()}${path}`, { method: "GET", connectTimeout: 15000 });
   if (res.status === 410) throw new Error(GONE);
   if (res.status === 404) throw new Error("This link doesn't lead to a shared notebook. Check that it was copied in full.");
+  if (res.status === 429) {
+    // Too many requests from here, or to this link: the server says which, in words.
+    const detail = await res.json().then((j: { error?: string }) => j.error, () => undefined);
+    throw new Error(detail || "The sync server is busy. Wait a minute and try again.");
+  }
   if (!res.ok) throw new Error(`The sync server said HTTP ${res.status}.`);
   return res;
 }

@@ -14,7 +14,13 @@
   "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "brewlm-sync-blobs" }],
   // Requests per signed-in account per minute (src/index.ts): stops one
   // account flooding the server. Far above what the app sends.
-  "ratelimits": [{ "name": "ACCOUNT_RATE", "namespace_id": "1001", "simple": { "limit": 600, "period": 60 } }],
+  // SHARE_RATE: requests to one shared link per minute, from everyone together
+  // (src/shares.ts), so many addresses can't hammer one link. A 300-person
+  // lecture opening a link with 20 files at once still fits.
+  "ratelimits": [
+    { "name": "ACCOUNT_RATE", "namespace_id": "1001", "simple": { "limit": 600, "period": 60 } },
+    { "name": "SHARE_RATE", "namespace_id": "1002", "simple": { "limit": 6000, "period": 60 } }
+  ],
   // Accounts, sessions and subscriptions. Run migrations with
   // `npx wrangler d1 migrations apply brewlm-sync --local` (or --remote).
   "d1_databases": [
@@ -62,10 +68,10 @@
     // Synced data of accounts without a plan is deleted this many days after
     // the plan or trial ended, with warning emails 30 and 7 days before
     // (src/retention.ts). "0" turns deletion off.
-    "LAPSED_DELETE_DAYS": "180",
+    "LAPSED_DELETE_DAYS": "60",
     // Cloudflare Turnstile on the sign-in confirm page (empty = off). The secret
     // is TURNSTILE_SECRET.
-    "TURNSTILE_SITE_KEY": ""
+    "TURNSTILE_SITE_KEY": "0x4AAAAAAGwbqty8m7YbOtVX"
   },
   // Hourly: delete expired and abandoned shared links (src/shares.ts sweepShares);
   // grant, revoke and roll over BrewLM AI allowances (src/ai.ts reconcileAll);

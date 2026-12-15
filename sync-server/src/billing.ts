@@ -1,12 +1,13 @@
 /**
  * Plans, the free trial and Polar billing.
  *
- * - Trial: 14 days from sign-up, no card. Plans: Sync (10 GB), Sync Plus
- *   (100 GB), and Pro (10 GB) and Max (100 GB) with BrewLM AI included
- *   (ai.ts), each billed monthly or yearly through Polar, the merchant of
- *   record. Pro and Max may carry a Polar trial (card required, set on the
- *   product). The AI top-up is a one-time product. Polar products are named by
- *   env vars (POLAR_PRODUCT_*).
+ * - Trial: 14 days from sign-up, no card, Sync only (2 GB). Plans: Sync
+ *   (10 GB), Sync Latte (50 GB), and AI Tall (10 GB) and AI Latte (50 GB) with
+ *   BrewLM AI included (ai.ts), each billed monthly or yearly (ten months'
+ *   price) through Polar, the merchant of record. In code and Polar's env vars
+ *   they're sync, plus, pro and max. The AI plans have no trial. The AI top-up
+ *   is a one-time product. Polar products are named by env vars
+ *   (POLAR_PRODUCT_*).
  * - Checkout and the billing portal are Polar-hosted pages the app opens in
  *   the browser; Polar's webhooks keep `subscriptions` current.
  * - An account has one subscription: checkout refuses a second, and
@@ -15,7 +16,7 @@
  * - Without an active plan or trial, sync is read-only: devices can still
  *   download their library but not upload.
  * - Refund abuse: top-ups open AI_TOPUP_WAIT_DAYS after the first paid AI
- *   plan, AI_TOPUPS_PER_MONTH at most; accounts BrewLM AI is turned off for
+ *   plan, AI_TOPUPS_PER_MONTH at most in one AI month; accounts BrewLM AI is turned off for
  *   (aiGuard.ts blocks) can't buy Pro, Max or top-ups. Paid plan orders are
  *   kept (plan_orders) so GET /v1/admin/billing/refund-quote?email= can say
  *   what to refund: the payment minus the larger of the time used and the AI
@@ -34,16 +35,16 @@ import { polar, PolarError } from "./polar";
 const DAY = 86_400_000;
 const longDate = (ms: number) => new Date(ms).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
 
-/** Pro and Max are Sync and Sync Plus with BrewLM AI included (ai.ts). */
+/** pro (AI Tall) and max (AI Latte) are sync (Sync) and plus (Sync Latte) with BrewLM AI included (ai.ts). */
 export type Plan = "trial" | "sync" | "plus" | "pro" | "max" | "none";
 
 const GB = 1024 ** 3;
 export const LIMITS: Record<Plan, number> = {
-  trial: 10 * GB,
+  trial: 2 * GB,
   sync: 10 * GB,
-  plus: 100 * GB,
+  plus: 50 * GB,
   pro: 10 * GB,
-  max: 100 * GB,
+  max: 50 * GB,
   none: 10 * GB,
 };
 /** Polar keeps retrying a failed renewal for a while; don't cut sync off meanwhile. */
@@ -161,21 +162,20 @@ const isAiPlan = (p: string) => p === "pro" || p === "max";
 /** Why this account can't buy a top-up now (a response to send), or null when it can. */
 async function topupRefused(env: Env, user: User, now = Date.now()): Promise<Response | null> {
   const ai = await monthlyAllowance(env, user.id, now);
-  if (ai.monthly <= 0) return json({ error: "AI top-ups are for the Pro and Max plans." }, 402);
+  if (ai.monthly <= 0) return json({ error: "AI top-ups are for the AI Tall and AI Latte plans." }, 402);
   if (await isBlocked(env, user.id)) return json({ error: BLOCKED_MESSAGE }, 403);
   const opens = ai.paidSince === null ? null : ai.paidSince + AI_TOPUP_WAIT_DAYS * DAY;
   if (ai.trial || opens === null)
     return json({ error: `Top-ups open ${AI_TOPUP_WAIT_DAYS} days after your plan's first payment.` }, 403);
   if (opens > now) return json({ error: `Top-ups open on ${longDate(opens)}, ${AI_TOPUP_WAIT_DAYS} days after your plan started.` }, 403);
-  const d = new Date(now);
-  const monthStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+  // Counted per AI month, which starts on the account's billing day (ai.ts).
+  const row = await reconcile(env, user.id, now);
+  if (!row) return json({ error: "AI top-ups are for the AI Tall and AI Latte plans." }, 402);
   const bought = await env.DB.prepare("SELECT count(*) AS n FROM ai_topups WHERE user_id = ? AND created_at >= ?")
-    .bind(user.id, monthStart)
+    .bind(user.id, row.cycle_start)
     .first<{ n: number }>();
-  if ((bought?.n ?? 0) >= AI_TOPUPS_PER_MONTH) {
-    const next = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
-    return json({ error: `You've added ${AI_TOPUPS_PER_MONTH} top-ups this month, the most for one month. More open on ${longDate(next)}.` }, 429);
-  }
+  if ((bought?.n ?? 0) >= AI_TOPUPS_PER_MONTH)
+    return json({ error: `You've added ${AI_TOPUPS_PER_MONTH} top-ups this month, the most for one month. More open on ${longDate(row.cycle_end)}.` }, 429);
   return null;
 }
 

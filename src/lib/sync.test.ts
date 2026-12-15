@@ -7,6 +7,8 @@ const sizes = new Map<string, number>();
 const uploaded: string[] = [];
 /** The server's own per-file limit (100 MB, like sync-server's MAX_BLOB). */
 let serverLimit = 100 * MB;
+/** The server's answer to uploads when the plan is full. */
+let serverFull = false;
 
 vi.mock("../platform", () => ({
   platform: {
@@ -20,6 +22,7 @@ vi.mock("../platform", () => ({
       if (init.method === "PUT") {
         const size = (init.body as Uint8Array).length;
         if (size > serverLimit) return new Response(JSON.stringify({ error: "blob too large" }), { status: 413 });
+        if (serverFull) return new Response(JSON.stringify({ error: "storage full" }), { status: 413 });
         uploaded.push(url.slice(url.lastIndexOf("/") + 1));
         return new Response(null, { status: 204 });
       }
@@ -40,13 +43,15 @@ import { filesTooLargeToSync, getSyncStatus, syncTesting } from "./sync";
 import { deriveKeys, newVaultKey } from "./vaultCrypto";
 
 const cfg = { url: "https://sync.test", token: "t", vault: "v" };
-const { media, uploadMedia } = syncTesting;
+const { media, uploadMedia, uploadsDue } = syncTesting;
 
 beforeEach(() => {
   sizes.clear();
   uploaded.length = 0;
   serverLimit = 100 * MB;
+  serverFull = false;
   media.toUpload.clear();
+  media.noRoom.clear();
   media.onServer.clear();
   media.tooLarge.clear();
   vi.mocked(mediaBytes).mockClear();
@@ -88,5 +93,24 @@ describe("uploadMedia", () => {
     expect(uploaded).toHaveLength(1);
     expect(filesTooLargeToSync().has("big.jpg")).toBe(true);
     expect(filesTooLargeToSync().has("small.jpg")).toBe(false);
+  });
+
+  it("keeps a recording that doesn't fit queued, without making it a reason to sync", async () => {
+    const keys = await deriveKeys(newVaultKey());
+    serverFull = true;
+    sizes.set("lecture.m4a", 50 * MB);
+    media.toUpload.add("lecture.m4a");
+    expect(uploadsDue()).toBe(true);
+
+    await expect(uploadMedia(cfg, keys)).resolves.toBeUndefined();
+
+    // Still queued, so it goes up once there's room, but nothing is due now:
+    // the sync loop goes back to its 30-second pace instead of every tick.
+    expect(media.toUpload.has("lecture.m4a")).toBe(true);
+    expect(media.noRoom.has("lecture.m4a")).toBe(true);
+    expect(uploadsDue()).toBe(false);
+    // Any other file still is.
+    media.toUpload.add("photo.jpg");
+    expect(uploadsDue()).toBe(true);
   });
 });

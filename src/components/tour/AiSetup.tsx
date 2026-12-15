@@ -437,7 +437,7 @@ export default function AiSetup({
           desc={
             access === "ok"
               ? "Included with your plan. Nothing else to set up."
-              : "Included with the Pro and Max plans. Sign in, choose a plan, and it works."
+              : "Included with the AI Tall and AI Latte plans. Sign in, choose a plan, and it works."
           }
           onClick={() => {
             if (access === "ok") return void use("brewlm");

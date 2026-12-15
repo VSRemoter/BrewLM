@@ -135,7 +135,7 @@ export interface Artifact {
 }
 
 /**
- * "brewlm" = BrewLM AI, included with the Pro and Max plans (brewlmAi.ts).
+ * "brewlm" = BrewLM AI, included with the AI Tall and AI Latte plans (brewlmAi.ts).
  * "local" = any OpenAI-compatible server the user runs (Ollama, LM Studio, llama.cpp…).
  */
 export type Provider = "brewlm" | "openrouter" | "openai" | "anthropic" | "local";

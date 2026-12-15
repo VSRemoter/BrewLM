@@ -1,7 +1,7 @@
 import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { cycleOf, reconcile, restOfMonth, type AiAccount } from "../src/ai";
+import { reconcile, restOfCycle, type AiAccount } from "../src/ai";
 import { AI_CONFIG, AI_MONTHLY, AI_TOPUP_CREDIT, AI_TRIAL } from "../src/aiConfig";
 import { sha256, type User } from "../src/auth";
 import { changePlan as changePlanRoute, checkout as checkoutRoute } from "../src/billing";
@@ -128,10 +128,11 @@ describe("subscription webhooks and the AI allowance", () => {
   it("grants the allowance as the subscription starts, and revokes the key as it ends", async () => {
     const a = await account("hook-pro@example.com");
     await subscription(a.id, "prod-pro-m", "trialing");
-    expect((await row(a.id))?.cap).toBeCloseTo(AI_TRIAL, 4);
+    const trial = (await row(a.id))!;
+    expect(trial.cap).toBeCloseTo(AI_TRIAL, 4);
 
     await subscription(a.id, "prod-pro-m", "active");
-    expect((await row(a.id))?.cap).toBeCloseTo(AI_TRIAL + (AI_MONTHLY.pro - AI_TRIAL) * restOfMonth(Date.now()), 2);
+    expect((await row(a.id))?.cap).toBeCloseTo(AI_TRIAL + (AI_MONTHLY.pro - AI_TRIAL) * restOfCycle(trial, Date.now()), 2);
 
     await call("/v1/ai/openrouter/embeddings", { method: "POST", session: a.session, body: JSON.stringify({ model: AI_CONFIG.roles.embedding.model, input: "x" }) });
     const hash = (await row(a.id))!.key_hash!;
@@ -322,12 +323,12 @@ describe("AI top-ups", () => {
     await call("/v1/ai/openrouter/embeddings", { method: "POST", session: a.session, body: JSON.stringify({ model: AI_CONFIG.roles.embedding.model, input: "x" }) });
     await topupOrder("order.paid", a.id, "order-t2");
     const r = (await row(a.id))!;
-    await setUsage(r.key_hash!, r.cap + 4); // 1 of the 5 unspent
+    await setUsage(r.key_hash!, r.cap + AI_TOPUP_CREDIT - 1); // $1 of the top-up left unspent
     await topupOrder("order.refunded", a.id, "order-t2", 700);
-    expect((await row(a.id))!.topup).toBeCloseTo(4, 4);
+    expect((await row(a.id))!.topup).toBeCloseTo(AI_TOPUP_CREDIT - 1, 4);
   });
 
-  it("carries unused top-up credit into next month", async () => {
+  it("carries unused top-up credit into the next cycle", async () => {
     const a = await account("topup-carry@example.com");
     await subscription(a.id, "prod-pro-m");
     await call("/v1/ai/openrouter/embeddings", { method: "POST", session: a.session, body: JSON.stringify({ model: AI_CONFIG.roles.embedding.model, input: "x" }) });
@@ -335,10 +336,9 @@ describe("AI top-ups", () => {
     const r = (await row(a.id))!;
     await setUsage(r.key_hash!, r.cap + 1); // the allowance and 1 of the top-up spent
 
-    const d = new Date();
-    const next = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) + 3_600_000;
+    const next = r.cycle_end + 3_600_000;
     const rolled = (await reconcile(env, a.id, next))!;
-    expect(rolled.cycle).toBe(cycleOf(next));
+    expect(rolled.cycle_start).toBe(r.cycle_end);
     expect(rolled.cap).toBe(AI_MONTHLY.pro);
     expect(rolled.topup).toBeCloseTo(AI_TOPUP_CREDIT - 1, 4);
   });

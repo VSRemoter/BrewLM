@@ -2,7 +2,20 @@ import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { sha256 } from "../src/auth";
-import { LAPSED_GRACE_MS, MAX_REPORTS_PER_DAY, MAX_SHARES, sweepShares } from "../src/shares";
+import {
+  EXACT_VIEWS,
+  LAPSED_GRACE_MS,
+  MAX_NEW_SHARES_PER_DAY,
+  MAX_REPORT_EMAILS_PER_SHARE,
+  MAX_REPORTS_KEPT_PER_SHARE,
+  MAX_REPORTS_PER_DAY,
+  MAX_SHARE_FILES,
+  MAX_SHARE_UPLOADS_PER_DAY,
+  MAX_SHARES,
+  STALE_SHARE_UPLOAD_MS,
+  sharedBytes,
+  sweepShares,
+} from "../src/shares";
 
 const call = (path: string, init?: RequestInit & { session?: string }) =>
   exports.default.fetch(`https://sync.test${path}`, {
@@ -146,6 +159,9 @@ describe("shared links", () => {
     expect(await env.BLOBS.head(`_shares/${id}/b/old`)).toBeNull();
     expect(await env.BLOBS.head(`_shares/${id}/b/kept`)).not.toBeNull();
     expect(await env.BLOBS.head(`_shares/${id}/b/fresh`)).not.toBeNull();
+    // The running totals follow: two files left.
+    const row = await env.DB.prepare("SELECT blob_bytes, blob_count FROM shares WHERE id = ?").bind(id).first();
+    expect(row).toEqual({ blob_bytes: "kept file".length + "just uploaded".length, blob_count: 2 });
   });
 
   it("counts shares against the owner's storage and caps how many", async () => {
@@ -158,9 +174,7 @@ describe("shared links", () => {
 
     // Full storage: a share file is refused.
     await env.DB.prepare("UPDATE subscriptions SET plan = 'sync' WHERE user_id = ?").bind(vault).run();
-    await env.DB.prepare("INSERT INTO share_blobs (share_id, id, size, created_at) VALUES (?, 'huge', ?, 0)")
-      .bind(id, 10 * 1024 ** 3)
-      .run();
+    await env.DB.prepare("UPDATE shares SET blob_bytes = blob_bytes + ? WHERE id = ?").bind(10 * 1024 ** 3, id).run();
     expect((await put(`/v1/shares/${id}/blobs/g`, session, "more")).status).toBe(413);
 
     for (let i = 1; i < MAX_SHARES; i++)
@@ -168,6 +182,164 @@ describe("shared links", () => {
         .bind(i.toString(16).padStart(32, "f"), vault)
         .run();
     expect((await call("/v1/shares", { method: "POST", session })).status).toBe(429);
+  });
+});
+
+describe("cost limits", () => {
+  const totals = (id: string) =>
+    env.DB.prepare("SELECT blob_bytes AS bytes, blob_count AS count FROM shares WHERE id = ?").bind(id).first<{ bytes: number; count: number }>();
+
+  it("keeps a link's file totals as files are added, replaced and the link stops", async () => {
+    const { session } = await account("totals@example.com", "sync");
+    const id = await newShare(session);
+    await put(`/v1/shares/${id}/blobs/a`, session, "aaaa");
+    await put(`/v1/shares/${id}/blobs/b`, session, "bb");
+    await put(`/v1/shares/${id}/blobs/a`, session, "a"); // replaced: one file, new size
+    expect(await totals(id)).toEqual({ bytes: 3, count: 2 });
+    await put(`/v1/shares/${id}/manifest?expect=0`, session, "snap");
+    const head = (await (await call(`/v1/shares/${id}`)).json()) as { bytes: number };
+    expect(head.bytes).toBe(3 + "snap".length);
+    expect((await call(`/v1/shares/${id}`, { method: "DELETE", session })).status).toBe(204);
+    expect(await totals(id)).toEqual({ bytes: 0, count: 0 });
+    // A file arriving for a stopped link is refused, not left in storage.
+    expect((await put(`/v1/shares/${id}/blobs/late`, session, "late")).status).toBe(404);
+    expect(await env.BLOBS.head(`_shares/${id}/b/late`)).toBeNull();
+  });
+
+  it("caps the files in one link, even empty ones", async () => {
+    const { session } = await account("files@example.com", "sync");
+    const id = await newShare(session);
+    await put(`/v1/shares/${id}/blobs/a`, session, "");
+    await env.DB.prepare("UPDATE shares SET blob_count = ? WHERE id = ?").bind(MAX_SHARE_FILES, id).run();
+    expect((await put(`/v1/shares/${id}/blobs/b`, session, "")).status).toBe(413);
+    // Replacing a file it already holds is still fine.
+    expect((await put(`/v1/shares/${id}/blobs/a`, session, "x")).status).toBe(200);
+  });
+
+  it("holds an upload's space while it arrives, so uploads at once can't share free space", async () => {
+    const { session, vault } = await account("race@example.com", "sync");
+    const id = await newShare(session);
+    const full = 10 * 1024 ** 3;
+    // Another link fills the plan to 15 bytes short.
+    await env.DB.prepare("INSERT INTO shares (id, owner_id, created_at, updated_at, blob_bytes) VALUES (?, ?, 0, 0, ?)")
+      .bind("ee".repeat(16), vault, full - 15)
+      .run();
+    // A body of known length that arrives only when the test says so.
+    const { readable, writable } = new FixedLengthStream(10);
+    const feed = writable.getWriter();
+    const slow = call(`/v1/shares/${id}/blobs/a`, { method: "PUT", session, body: readable });
+    const held = () => env.DB.prepare("SELECT count(*) AS n FROM share_uploads WHERE share_id = ?").bind(id).first<{ n: number }>();
+    for (let i = 0; i < 200 && (await held())!.n === 0; i++) await new Promise((r) => setTimeout(r, 5));
+    // Let in: its 10 bytes count before they arrive, so a second upload doesn't fit.
+    expect(await sharedBytes(env, vault)).toBe(full - 15 + 10);
+    expect((await put(`/v1/shares/${id}/blobs/b`, session, "0123456789")).status).toBe(413);
+    await feed.write(bytes("0123456789"));
+    await feed.close();
+    expect((await slow).status).toBe(200);
+    expect(await totals(id)).toEqual({ bytes: 10, count: 1 });
+    expect(await sharedBytes(env, vault)).toBe(full - 5);
+    expect((await held())!.n).toBe(0);
+  });
+
+  it("settles uploads a crash left behind: counts a newer copy of a file, deletes the rest", async () => {
+    const { session, vault } = await account("settle@example.com", "sync");
+    const id = await newShare(session);
+    await put(`/v1/shares/${id}/blobs/kept`, session, "old");
+    // Cut off after storing, before recording: a newer copy of a file the link
+    // holds, a file it never recorded, and a snapshot that never became current.
+    await env.BLOBS.put(`_shares/${id}/b/kept`, "newer copy");
+    await env.BLOBS.put(`_shares/${id}/b/lost`, "never recorded");
+    await env.BLOBS.put(`_shares/${id}/manifest/9-x`, "snapshot");
+    const started = Date.now() - STALE_SHARE_UPLOAD_MS - 1000;
+    for (const [key, blob] of [
+      [`_shares/${id}/b/kept`, "kept"],
+      [`_shares/${id}/b/lost`, "lost"],
+      [`_shares/${id}/manifest/9-x`, null],
+    ])
+      await env.DB.prepare("INSERT INTO share_uploads (token, share_id, owner_id, key, blob, size, started) VALUES (?, ?, ?, ?, ?, 100, ?)")
+        .bind(crypto.randomUUID(), id, vault, key, blob, started)
+        .run();
+    // Held, they count.
+    expect(await sharedBytes(env, vault)).toBe(3 + 300);
+    await sweepShares(env);
+    expect(await env.BLOBS.head(`_shares/${id}/b/lost`)).toBeNull();
+    expect(await env.BLOBS.head(`_shares/${id}/manifest/9-x`)).toBeNull();
+    expect(await env.BLOBS.head(`_shares/${id}/b/kept`)).not.toBeNull();
+    expect(await totals(id)).toEqual({ bytes: "newer copy".length, count: 1 });
+    expect(await sharedBytes(env, vault)).toBe("newer copy".length);
+  });
+
+  it("never lets an older copy of a file replace the counted one", async () => {
+    const { session, vault } = await account("older@example.com", "sync");
+    const id = await newShare(session);
+    await put(`/v1/shares/${id}/blobs/f`, session, "counted copy");
+    // The counted copy is the one R2 stored last; an older one turns up afterwards.
+    await env.DB.prepare("UPDATE share_blobs SET uploaded_at = ? WHERE share_id = ?").bind(Date.now() + 60_000, id).run();
+    await env.DB.prepare("INSERT INTO share_uploads (token, share_id, owner_id, key, blob, size, started) VALUES (?, ?, ?, ?, 'f', 1, ?)")
+      .bind(crypto.randomUUID(), id, vault, `_shares/${id}/b/f`, Date.now() - STALE_SHARE_UPLOAD_MS - 1000)
+      .run();
+    await env.BLOBS.put(`_shares/${id}/b/f`, "");
+    await sweepShares(env);
+    expect(await totals(id)).toEqual({ bytes: "counted copy".length, count: 1 });
+  });
+
+  it("never sweeps a file that's being uploaded", async () => {
+    const { session, vault } = await account("sweep-busy@example.com", "sync");
+    const id = await newShare(session);
+    await put(`/v1/shares/${id}/blobs/a`, session, "aaa");
+    await env.DB.prepare("UPDATE share_blobs SET created_at = 0 WHERE share_id = ?").bind(id).run();
+    await env.DB.prepare("INSERT INTO share_uploads (token, share_id, owner_id, key, blob, size, started) VALUES (?, ?, ?, ?, 'a', 3, ?)")
+      .bind(crypto.randomUUID(), id, vault, `_shares/${id}/b/a`, Date.now())
+      .run();
+    const res = await call(`/v1/shares/${id}/sweep`, { method: "POST", session, body: JSON.stringify({ live: [] }) });
+    expect(await res.json()).toEqual({ removed: 0 });
+    expect(await env.BLOBS.head(`_shares/${id}/b/a`)).not.toBeNull();
+  });
+
+  it("caps uploads to links per day", async () => {
+    const { session, vault } = await account("uploads@example.com", "sync");
+    const id = await newShare(session);
+    const day = new Date().toISOString().slice(0, 10);
+    await env.DB.prepare("INSERT INTO share_upload_days (user_id, day, n) VALUES (?, ?, ?)").bind(vault, day, MAX_SHARE_UPLOADS_PER_DAY).run();
+    expect((await put(`/v1/shares/${id}/blobs/a`, session, "a")).status).toBe(429);
+    expect((await put(`/v1/shares/${id}/manifest?expect=0`, session, "snap")).status).toBe(429);
+    expect((await call(`/v1/shares/${id}/sweep`, { method: "POST", session, body: JSON.stringify({ live: [] }) })).status).toBe(429);
+  });
+
+  it("caps new links per day, stopped ones included", async () => {
+    const { session, vault } = await account("churn@example.com", "sync");
+    const now = Date.now();
+    for (let i = 0; i < MAX_NEW_SHARES_PER_DAY; i++)
+      await env.DB.prepare("INSERT INTO shares (id, owner_id, created_at, updated_at, stopped_at) VALUES (?, ?, ?, ?, ?)")
+        .bind(`${i.toString(16).padStart(30, "0")}ee`, vault, now, now, now)
+        .run();
+    expect((await call("/v1/shares", { method: "POST", session })).status).toBe(429);
+  });
+
+  it("counts views exactly while few, then by sample", async () => {
+    const { session } = await account("views@example.com", "sync");
+    const id = await newShare(session);
+    await put(`/v1/shares/${id}/manifest?expect=0`, session, "snap");
+    for (let i = 0; i < 3; i++) expect(await (await call(`/v1/shares/${id}/manifest`)).text()).toBe("snap");
+    const views = async () => (await env.DB.prepare("SELECT views FROM shares WHERE id = ?").bind(id).first<{ views: number }>())!.views;
+    expect(await views()).toBe(3);
+    await env.DB.prepare("UPDATE shares SET views = ? WHERE id = ?").bind(EXACT_VIEWS, id).run();
+    for (let i = 0; i < 40; i++) await (await call(`/v1/shares/${id}/manifest`)).arrayBuffer();
+    // Sampled: whole steps of the sample size, never one by one.
+    expect((await views()) - EXACT_VIEWS).toSatisfy((n: number) => n % 20 === 0);
+  });
+
+  it("serves only files the link holds", async () => {
+    const { session } = await account("files2@example.com", "sync");
+    const id = await newShare(session);
+    await put(`/v1/shares/${id}/blobs/f`, session, "first");
+    await put(`/v1/shares/${id}/manifest?expect=0`, session, "snap");
+    expect(await (await call(`/v1/shares/${id}/blobs/f`)).text()).toBe("first");
+    // Replaced under the same name: the new bytes, not a cached copy of the old.
+    await new Promise((r) => setTimeout(r, 5));
+    await put(`/v1/shares/${id}/blobs/f`, session, "second");
+    expect(await (await call(`/v1/shares/${id}/blobs/f`)).text()).toBe("second");
+    expect((await call(`/v1/shares/${id}/blobs/nope`)).status).toBe(404);
   });
 });
 
@@ -190,6 +362,14 @@ describe("reports, take-downs and the lifecycle", () => {
     expect((await reportIt(id, "from elsewhere", "198.51.100.1")).status).toBe(200);
     const n = await env.DB.prepare("SELECT count(*) AS n FROM share_reports WHERE share_id = ?").bind(id).first<{ n: number }>();
     expect(n?.n).toBe(MAX_REPORTS_PER_DAY + 1);
+  });
+
+  it("keeps only so many reports of one link a day", async () => {
+    const { id } = await published("swarmed@example.com");
+    for (let i = 0; i < MAX_REPORTS_KEPT_PER_SHARE + 5; i++) expect((await reportIt(id, `spam ${i}`, `192.0.2.${i}`)).status).toBe(200);
+    const n = await env.DB.prepare("SELECT count(*) AS n FROM share_reports WHERE share_id = ?").bind(id).first<{ n: number }>();
+    expect(n?.n).toBe(MAX_REPORTS_KEPT_PER_SHARE);
+    expect(MAX_REPORT_EMAILS_PER_SHARE).toBeLessThan(MAX_REPORTS_KEPT_PER_SHARE);
   });
 
   it("lets only the admin take a link down and bring it back", async () => {

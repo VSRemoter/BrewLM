@@ -331,9 +331,9 @@ function SignInCard() {
 const PLAN_LABEL: Record<AccountInfo["plan"], string> = {
   trial: "Free trial",
   sync: "Sync",
-  plus: "Sync Plus",
-  pro: "Pro",
-  max: "Max",
+  plus: "Sync Latte",
+  pro: "AI Tall",
+  max: "AI Latte",
   none: "No plan",
 };
 
@@ -359,10 +359,10 @@ function planLine(a: AccountInfo): string {
 
 /** Plans as sold (Polar's checkout shows the final price, with any tax), cheapest first. */
 const PLANS: { id: PaidPlan; name: string; storage: string; ai: boolean; month: string; year: string }[] = [
-  { id: "sync", name: "Sync", storage: "10 GB", ai: false, month: "$5 / month", year: "$40 / year ($3.33 / month)" },
-  { id: "plus", name: "Sync Plus", storage: "100 GB", ai: false, month: "$9 / month", year: "$80 / year ($6.67 / month)" },
-  { id: "pro", name: "Pro", storage: "10 GB", ai: true, month: "$12 / month", year: "$99 / year ($8.25 / month)" },
-  { id: "max", name: "Max", storage: "100 GB", ai: true, month: "$25 / month", year: "$199 / year ($16.58 / month)" },
+  { id: "sync", name: "Sync", storage: "10 GB", ai: false, month: "$4 / month", year: "$40 / year ($3.33 / month)" },
+  { id: "plus", name: "Sync Latte", storage: "50 GB", ai: false, month: "$8 / month", year: "$80 / year ($6.67 / month)" },
+  { id: "pro", name: "AI Tall", storage: "10 GB", ai: true, month: "$8 / month", year: "$80 / year ($6.67 / month)" },
+  { id: "max", name: "AI Latte", storage: "50 GB", ai: true, month: "$13 / month", year: "$130 / year ($10.83 / month)" },
 ];
 const RANK: Record<PaidPlan, number> = { sync: 1, plus: 2, pro: 3, max: 4 };
 
@@ -372,7 +372,7 @@ function PlanModal({ account, onClose }: { account: AccountInfo; onClose: () => 
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
-  // Pro and Max are listed once the server's for-sale switch offers them to this account.
+  // AI Tall and AI Latte are listed once the server's for-sale switch offers them to this account.
   const aiOffered = account.aiForSale === true || account.plan === "pro" || account.plan === "max";
   const plans = PLANS.filter((p) => !p.ai || aiOffered);
   const choose = async (plan: PaidPlan) => {
@@ -418,7 +418,7 @@ function PlanModal({ account, onClose }: { account: AccountInfo; onClose: () => 
               onClick={() => setBilling(i)}
               className={`rounded-full px-3 py-1 ${interval === i ? "bg-hover font-medium text-ink" : "text-ink-3"}`}
             >
-              {i === "year" ? "Yearly — save over 25%" : "Monthly"}
+              {i === "year" ? "Yearly — 2 months free" : "Monthly"}
             </button>
           ))}
         </div>
@@ -448,7 +448,8 @@ function PlanModal({ account, onClose }: { account: AccountInfo; onClose: () => 
         {aiOffered && (
           <p className="text-[11.5px] leading-relaxed text-ink-3">
             BrewLM AI means AI that works without an API key: chat, Studio, audio overviews, research and
-            transcription, with a monthly allowance (Max's is 2.5× Pro's) and top-ups if you need more.
+            transcription, with a monthly allowance that refills on your billing day (AI Latte's is 1.75× AI Tall's) and
+            top-ups if you need more.
           </p>
         )}
         {done && <p className="text-[12.5px] font-medium text-ink">{done}</p>}

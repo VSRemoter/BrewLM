@@ -6,6 +6,7 @@ import { AI_CONFIG, AI_MONTHLY, AI_RAMP_DAYS, AI_TOPUP_CREDIT, AI_TOPUP_PRICE, A
 import { limits } from "../src/aiGuard";
 import { sha256 } from "../src/auth";
 import { DAILY_LIMIT, DAILY_REQUESTS, NEW_ACCOUNT_DAYS, NEW_ACCOUNT_FACTOR, overLimit } from "../src/limits";
+import worker from "../src/index";
 import { retentionSweep } from "../src/retention";
 
 const DAY = 86_400_000;
@@ -132,7 +133,7 @@ describe("the slow start", () => {
 });
 
 describe("top-ups and blocked accounts", () => {
-  it("opens top-ups 30 days after the first payment, at most two a month", async () => {
+  it("opens top-ups a week after the first payment, at most two an AI month", async () => {
     const a = await account("topup-wait@example.com");
     await subscribe(a.id, "pro");
     await reconcile(env, a.id);
@@ -247,6 +248,19 @@ describe("data kept without a plan", () => {
 
     const empty = await account("lapsed-empty@example.com");
     await env.DB.prepare("UPDATE users SET trial_ends_at = ? WHERE id = ?").bind(now - 200 * DAY, empty.id).run();
+    // Counted as nothing, yet holding files: empty ones, or ones the bookkeeping lost.
+    const ghost = await account("lapsed-ghost@example.com");
+    await env.DB.prepare("UPDATE users SET trial_ends_at = ? WHERE id = ?").bind(now - 200 * DAY, ghost.id).run();
+    const ghostVault = env.VAULT.get(env.VAULT.idFromName(ghost.id));
+    await env.BLOBS.put(`${ghost.id}/empty`, "");
+    const e = (await env.BLOBS.head(`${ghost.id}/empty`))!;
+    await ghostVault.adoptBlob("empty", e.size, e.uploaded.getTime());
+    await env.BLOBS.put(`${ghost.id}/lost`, "uncounted bytes");
+    const shareId = "ab".repeat(16);
+    await env.DB.prepare("INSERT INTO shares (id, owner_id, version, manifest_key, created_at, updated_at) VALUES (?, ?, 1, '', ?, ?)")
+      .bind(shareId, ghost.id, now, now)
+      .run();
+    await env.BLOBS.put(`_shares/${shareId}/b/lost`, "uncounted share file");
     const kept = await account("lapsed-paying@example.com");
     await env.DB.prepare("UPDATE users SET trial_ends_at = ? WHERE id = ?").bind(now - 200 * DAY, kept.id).run();
     await subscribe(kept.id, "sync");
@@ -258,6 +272,13 @@ describe("data kept without a plan", () => {
     expect(first.warned_first_at).toBe(now);
     expect(first.delete_at).toBe(now + 30 * DAY); // lapsed long ago: never less than 30 days' notice
     expect((await ret(empty.id))!.deleted_at).toBe(now); // nothing stored: nothing to do
+    // Nothing counted, but its uncounted files go anyway, without an email.
+    expect((await ret(ghost.id))!).toMatchObject({ deleted_at: now, warned_first_at: null });
+    expect(await env.BLOBS.head(`${ghost.id}/empty`)).toBeNull();
+    expect(await env.BLOBS.head(`${ghost.id}/lost`)).toBeNull();
+    expect(await env.BLOBS.head(`_shares/${shareId}/b/lost`)).toBeNull();
+    // The empty account never synced: its vault isn't wiped (no new generation).
+    expect((await env.VAULT.get(env.VAULT.idFromName(empty.id)).pull(0, 1)).generation).toBe(0);
     expect(await ret(kept.id)).toBeNull();
 
     // Nothing happens until the last warning is due.
@@ -279,5 +300,30 @@ describe("data kept without a plan", () => {
     // Sequence numbers keep going up, so no device's cursor is ahead of the vault.
     const pushed = await vault.push("00000000-0000-0000-0000-000000000000", [{ key: "k2", hlc: HLC(2), payload: "p2" }]);
     expect(pushed.cursor).toBeGreaterThan(before.cursor);
+  });
+});
+
+describe("the emergency stop", () => {
+  it("answers sync, shared-link and page-fetch requests with 503 before touching storage, and nothing else", async () => {
+    const paused = { ...env, SYNC_PAUSED: "1" } as Env;
+    const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const ask = (path: string, init?: RequestInit, e = paused) => worker.fetch(new Request(`https://sync.test${path}`, init), e, ctx);
+    for (const [path, init] of [
+      ["/v1/vaults/v1/pull?since=0", undefined],
+      ["/v1/vaults/v1/push", { method: "POST", body: "{}" }],
+      ["/v1/vaults/v1/blobs/f", { method: "PUT", body: "x" }],
+      ["/v1/shares", { method: "POST" }],
+      [`/v1/shares/${"ab".repeat(16)}`, undefined],
+      [`/v1/shares/${"ab".repeat(16)}/blobs/f`, undefined],
+      ["/v1/fetch", { method: "POST", body: "{}" }],
+    ] as const) {
+      const res = await ask(path, init);
+      expect(res.status, path).toBe(503);
+      expect(((await res.json()) as { error: string }).error).toMatch(/paused/);
+    }
+    // Accounts and admin take-downs carry on; "0" means not paused.
+    expect((await ask("/v1/me")).status).toBe(401);
+    expect((await ask(`/v1/admin/shares/${"ab".repeat(16)}`, { method: "POST" })).status).toBe(401);
+    expect((await ask("/v1/vaults/v1/pull?since=0", undefined, { ...env, SYNC_PAUSED: "0" } as Env)).status).toBe(401);
   });
 });

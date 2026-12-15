@@ -80,6 +80,16 @@ export const MAX_UPLOADS_PER_DAY = 5_000;
  * get here, and must not stop.
  */
 export const MAX_LOOKUPS_PER_DAY = 50_000;
+/**
+ * Records accepted per vault per day (UTC), times the account's cap factor.
+ * Each one costs about two billed row writes (the row and its seq index),
+ * whatever its size, and a push can carry MAX_PUSH: without this, overwriting
+ * the same records over and over cost about $30 a day per account ($60 in its
+ * first week) at the request cap alone. At this cap, about $0.20 a day. Real
+ * days stay far below; a first sync of a big library spreads over a few days.
+ * Past it, pushes wait for the next day (the busy answer); nothing else stops.
+ */
+export const MAX_CHANGES_PER_DAY = 100_000;
 
 // Type aliases (not interfaces) so they satisfy SqlStorage's row constraint.
 export type Change = {
@@ -421,10 +431,17 @@ export class Vault extends DurableObject<Env> {
   push(
     device: string,
     changes: Change[],
-    limit = Number.MAX_SAFE_INTEGER
-  ): { accepted: number; stale: string[]; cursor: number; usedBytes: number; full?: boolean } {
+    limit = Number.MAX_SAFE_INTEGER,
+    factor = 1,
+    now = Date.now()
+  ): { accepted: number; stale: string[]; cursor: number; usedBytes: number; full?: boolean; busy?: boolean } {
     const stale: string[] = [];
     let accepted = 0;
+    // Checked before anything is written, so a refused push costs no writes; a
+    // push let in at the edge can pass the cap by at most MAX_PUSH.
+    const day = `changes:${new Date(now).toISOString().slice(0, 10)}`;
+    if (changes.length > 0 && this.counter(day) >= MAX_CHANGES_PER_DAY * factor)
+      return { accepted: 0, stale: [], cursor: this.cursor(), usedBytes: this.usage().total, busy: true };
     try {
       this.ctx.storage.transactionSync(() => {
         let seq = this.cursor();
@@ -456,6 +473,15 @@ export class Vault extends DurableObject<Env> {
           if (used.total + delta > limit || used.records + delta > MAX_RECORD_BYTES) throw new StorageFull();
         }
         this.sql.exec("UPDATE usage SET v = v + ? WHERE k = 'records'", delta);
+        if (accepted > 0) {
+          // One counter per day; earlier days' go.
+          this.sql.exec("DELETE FROM usage WHERE k LIKE 'changes:%' AND k != ?", day);
+          this.sql.exec(
+            "INSERT INTO usage (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = v + excluded.v",
+            day,
+            accepted
+          );
+        }
       });
     } catch (e) {
       if (e instanceof StorageFull)

@@ -132,7 +132,7 @@ export default function ShareDialog({
   };
 
   const account = sync.account;
-  // Any plan that includes Sync (Sync, Sync Plus, Pro, Max); not the trial.
+  // Any plan that includes Sync (Sync, Sync Latte, AI Tall, AI Latte); not the trial.
   const paid = !!account && account.canSync && account.plan !== "trial" && account.plan !== "none";
 
   const status = (id: string) => (

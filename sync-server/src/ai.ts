@@ -1,5 +1,5 @@
 /**
- * BrewLM AI: Pro and Max subscribers get a monthly AI allowance, spent through
+ * BrewLM AI: AI Tall and AI Latte (pro, max) subscribers get a monthly AI allowance, spent through
  * an OpenRouter key this server creates for them (openrouter.ts).
  *
  *   GET  /v1/ai/config   → which model does each job (aiConfig.ts); public
@@ -8,25 +8,28 @@
  *   GET  /v1/ai/usage    → { plan, trial, usedFraction, resetsAt, left: { chats, audioOverviews, … }, topupAdds }
  *
  * Rules (ai_accounts in D1, one row per account):
- * - A cycle is a calendar month (UTC). The allowance is the plan's monthly
- *   amount; the first month is prorated from when the plan started (at least
- *   the trial amount), and a mid-month plan change adds or removes the
- *   difference for the rest of the month — never below what's already spent.
+ * - A cycle is a month that starts on the account's own billing day (the
+ *   anchor, its Polar renewal date), so a plan bought on the 28th gets a full
+ *   month's allowance until the 28th of the next month, not a few days' worth.
+ *   A yearly plan's allowance renews monthly on the same day. A mid-cycle plan
+ *   change adds or removes the difference for the rest of the cycle — never
+ *   below what's already spent. Coming back after the plan ended (a new
+ *   payment) starts a fresh cycle on the new billing day.
  * - Spending is tracked per account, not per key: a key revoked mid-month
  *   (plan lapsed, refund) carries what it spent, so a new key only gets what's
  *   left. Each key's OpenRouter limit = cap + top-ups − carried.
  * - Top-ups (Polar one-time orders, billing.ts) add to the cycle's allowance.
  *   The plan's allowance is spent first; unused top-up credit carries into
  *   the next month for as long as the plan lasts.
- * - A key lives for one cycle: the first request of a new month deletes it and
+ * - A key lives for one cycle: the first request of a new cycle deletes it and
  *   the next AI request creates a fresh one.
- *   Keys also expire on OpenRouter two days into the next month, as a backstop.
+ *   Keys also expire on OpenRouter two days after their cycle, as a backstop.
  * - The slow start (AI_RAMP_* in aiConfig.ts): for the first week of an
  *   account's first paid plan, the plan's part of the allowance is held to a
  *   share of it (ramp_until); the rest unlocks after. Trials don't count.
- * - Each finished month's spend is kept (ai_spend) for refund quotes.
+ * - Each finished cycle's spend is kept (ai_spend) for refund quotes.
  * - The hourly cron (reconcileAll) grants new subscribers their allowance,
- *   revokes keys of lapsed plans, ends slow starts, and rolls months over.
+ *   revokes keys of lapsed plans, ends slow starts, and rolls cycles over.
  *
  * The key never leaves this server (OpenRouter's terms forbid reselling API
  * access): the app's requests come through the proxy, which allows only the
@@ -42,7 +45,7 @@ import { createKey, deleteKey, getKey, openKey, OpenRouterError, openRouterConfi
 const DAY = 86_400_000;
 /** A renewal's webhook can lag the period end a little; AI stays on meanwhile. */
 const PERIOD_GRACE_MS = DAY;
-/** Keys expire on OpenRouter this long into the month after their cycle. */
+/** Keys expire on OpenRouter this long after their cycle ends. */
 const KEY_EXPIRY_SLACK_MS = 2 * DAY;
 const AI_STATUSES = ["active", "trialing"];
 const CRON_BATCH = 50;
@@ -50,7 +53,12 @@ const RAMP_MS = AI_RAMP_DAYS * DAY;
 
 export interface AiAccount {
   user_id: string;
+  /** The cycle's start as an ISO date and time (UTC, to the minute): ai_spend's and ai_marks' key for it. */
   cycle: string;
+  cycle_start: number;
+  cycle_end: number;
+  /** The billing day cycles are counted from (null on rows from before cycles followed it). */
+  anchor: number | null;
   monthly: number;
   cap: number;
   topup: number;
@@ -64,24 +72,35 @@ export interface AiAccount {
   updated_at: number;
 }
 
-/* --------------------------------- months --------------------------------- */
+/* --------------------------------- cycles --------------------------------- */
 
-export function cycleOf(now: number): string {
-  const d = new Date(now);
-  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+/** `ms` moved by `n` months, keeping its day and time; a day the month lacks becomes its last (Jan 31 → Feb 28). */
+export function addMonthsClamped(ms: number, n: number): number {
+  const d = new Date(ms);
+  const y = d.getUTCFullYear();
+  const m = d.getUTCMonth() + n;
+  const last = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  return Date.UTC(y, m, Math.min(d.getUTCDate(), last), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds());
 }
 
-function monthStart(now: number, add = 0): number {
-  const d = new Date(now);
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + add, 1);
+/** The monthly cycle counted from `anchor` (before or after it) that holds `now`. */
+export function cycleAround(anchor: number, now: number): { start: number; end: number; label: string } {
+  const a = new Date(anchor);
+  const n = new Date(now);
+  let k = (n.getUTCFullYear() - a.getUTCFullYear()) * 12 + (n.getUTCMonth() - a.getUTCMonth());
+  while (addMonthsClamped(anchor, k) > now) k--;
+  while (addMonthsClamped(anchor, k + 1) <= now) k++;
+  const start = addMonthsClamped(anchor, k);
+  return { start, end: addMonthsClamped(anchor, k + 1), label: new Date(start).toISOString().slice(0, 16) };
 }
 
-/** Share of the current month still ahead, 0–1. */
-export function restOfMonth(now: number): number {
-  const start = monthStart(now);
-  const end = monthStart(now, 1);
-  return Math.min(1, Math.max(0, (end - now) / (end - start)));
+/** Share of the row's cycle still ahead, 0–1. */
+export function restOfCycle(row: Pick<AiAccount, "cycle_start" | "cycle_end">, now: number): number {
+  const length = row.cycle_end - row.cycle_start;
+  return length > 0 ? Math.min(1, Math.max(0, (row.cycle_end - now) / length)) : 0;
 }
+
+const cycleFields = (c: { start: number; end: number; label: string }) => ({ cycle: c.label, cycle_start: c.start, cycle_end: c.end });
 
 /* ------------------------------- allowance -------------------------------- */
 
@@ -93,7 +112,7 @@ export async function monthlyAllowance(
   env: Env,
   userId: string,
   now = Date.now()
-): Promise<{ monthly: number; plan: string | null; trial: boolean; paidSince: number | null }> {
+): Promise<{ monthly: number; plan: string | null; trial: boolean; paidSince: number | null; periodEnd: number | null }> {
   const sub = await env.DB.prepare(
     `SELECT s.plan, s.status, s.current_period_end, u.ai_paid_since
      FROM users u LEFT JOIN subscriptions s ON s.user_id = u.id WHERE u.id = ?`
@@ -101,11 +120,11 @@ export async function monthlyAllowance(
     .bind(userId)
     .first<{ plan: string | null; status: string | null; current_period_end: number | null; ai_paid_since: number | null }>();
   const paidSince = sub?.ai_paid_since ?? null;
-  const none = { monthly: 0, plan: null, trial: false, paidSince };
+  const none = { monthly: 0, plan: null, trial: false, paidSince, periodEnd: null };
   if (!sub?.plan || !sub.status || !(sub.plan in AI_MONTHLY) || !AI_STATUSES.includes(sub.status)) return none;
   if (sub.current_period_end !== null && sub.current_period_end + PERIOD_GRACE_MS < now) return none;
   const trial = sub.status === "trialing";
-  return { monthly: trial ? AI_TRIAL : AI_MONTHLY[sub.plan], plan: sub.plan, trial, paidSince };
+  return { monthly: trial ? AI_TRIAL : AI_MONTHLY[sub.plan], plan: sub.plan, trial, paidSince, periodEnd: sub.current_period_end };
 }
 
 /** Notes the account's first paid AI plan (once). */
@@ -143,26 +162,28 @@ const keyLimit = (row: Limits) => usd(Math.max(0, planPart(row) + row.topup - ro
 
 /**
  * Brings the account's row (and its key's limit) in line with its plan and
- * the current month. Returns the row, or null when the account has no AI and
+ * its current cycle. Returns the row, or null when the account has no AI and
  * nothing left to track.
  */
 export async function reconcile(env: Env, userId: string, now = Date.now()): Promise<AiAccount | null> {
-  const cycle = cycleOf(now);
   for (let attempt = 0; attempt < 4; attempt++) {
-    const { monthly, trial, paidSince } = await monthlyAllowance(env, userId, now);
+    const { monthly, trial, paidSince, periodEnd } = await monthlyAllowance(env, userId, now);
     const row = await load(env, userId);
     // The account's first paid plan starts slow; a slow start ends by itself.
     const firstPaid = monthly > 0 && !trial && paidSince === null;
     const ramp = (current: number | null) => (firstPaid ? now + RAMP_MS : current !== null && current > now ? current : null);
+    // Cycles follow the subscription's renewal date (Polar's current_period_end).
+    const billingDay = periodEnd ?? now;
 
     if (!row) {
       if (monthly <= 0) return null;
-      // First grant: the rest of this month, but never less than the trial amount.
-      const cap = usd(Math.max(monthly * restOfMonth(now), Math.min(monthly, AI_TRIAL)));
+      // First grant: a whole cycle from the billing day (the slow start holds back most of it at first).
+      const c = cycleAround(billingDay, now);
       const ins = await env.DB.prepare(
-        "INSERT OR IGNORE INTO ai_accounts (user_id, cycle, monthly, cap, ramp_until, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
+        `INSERT OR IGNORE INTO ai_accounts (user_id, cycle, cycle_start, cycle_end, anchor, monthly, cap, ramp_until, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-        .bind(userId, cycle, monthly, cap, ramp(null), now)
+        .bind(userId, c.label, c.start, c.end, billingDay, monthly, usd(monthly), ramp(null), now)
         .run();
       if (ins.meta.changes === 1) {
         if (firstPaid) await markPaid(env, userId, now);
@@ -171,17 +192,19 @@ export async function reconcile(env: Env, userId: string, now = Date.now()): Pro
       continue; // someone else created it first
     }
 
-    if (row.cycle !== cycle) {
-      // A new month: the old key retires with its month, and spending starts
+    // Back after the plan ended: a new payment, so a fresh cycle from the new billing day.
+    const restarted = row.monthly <= 0 && monthly > 0;
+    if (now >= row.cycle_end || restarted) {
+      // A new cycle: the old key retires with its cycle, and spending starts
       // over. Unused top-up credit (spent after the allowance) carries over.
       let spent = row.carried;
       if (row.key_hash) {
         spent += (await getKey(env, row.key_hash))?.usage ?? 0;
         await deleteKey(env, row.key_hash);
       }
-      // The finished month, for refund quotes (the plan's allowance is spent before top-ups).
-      await env.DB.prepare("INSERT OR REPLACE INTO ai_spend (user_id, cycle, plan_spent, spent) VALUES (?, ?, ?, ?)")
-        .bind(userId, row.cycle, usd(Math.min(spent, row.cap)), usd(spent))
+      // The finished cycle, for refund quotes (the plan's allowance is spent before top-ups).
+      await env.DB.prepare("INSERT OR REPLACE INTO ai_spend (user_id, cycle, plan_spent, spent, ends_at) VALUES (?, ?, ?, ?, ?)")
+        .bind(userId, row.cycle, usd(Math.min(spent, row.cap)), usd(spent), Math.min(now, row.cycle_end))
         .run();
       if (monthly <= 0) {
         const del = await env.DB.prepare("DELETE FROM ai_accounts WHERE user_id = ? AND rev = ?").bind(userId, row.rev).run();
@@ -189,8 +212,11 @@ export async function reconcile(env: Env, userId: string, now = Date.now()): Pro
         continue;
       }
       const topup = usd(Math.max(0, row.topup - Math.max(0, spent - row.cap)));
+      // Rows from before cycles followed the billing day pick it up now.
+      const anchor = restarted || row.anchor === null ? billingDay : row.anchor;
       const fresh = {
-        cycle,
+        ...cycleFields(cycleAround(anchor, now)),
+        anchor,
         monthly,
         cap: monthly,
         topup,
@@ -217,7 +243,7 @@ export async function reconcile(env: Env, userId: string, now = Date.now()): Pro
       return load(env, userId);
     }
 
-    // The plan changed this month: add or remove the difference for the rest of it.
+    // The plan changed this cycle: add or remove the difference for the rest of it.
     const lowering = monthly < row.monthly;
     let carried = row.carried;
     let spent = carried;
@@ -238,7 +264,7 @@ export async function reconcile(env: Env, userId: string, now = Date.now()): Pro
         spent += (await getKey(env, row.key_hash))?.usage ?? 0;
       }
     }
-    let cap = row.cap + (monthly - row.monthly) * restOfMonth(now);
+    let cap = row.cap + (monthly - row.monthly) * restOfCycle(row, now);
     if (lowering) cap = Math.max(cap, Math.min(row.cap, spent));
     const next = { monthly, cap: usd(cap), carried: usd(carried), ...key, ramp_until: rampUntil };
     if (!(await save(env, row, next, now))) continue;
@@ -257,18 +283,16 @@ async function spentThisCycle(env: Env, row: AiAccount): Promise<number> {
 }
 
 /**
- * Dollars of the plan's own allowance (not top-ups) spent from the month that
- * holds `since` until now, for refund quotes. Whole months: a payment made
- * mid-month counts that month's spending from its start.
+ * Dollars of the plan's own allowance (not top-ups) spent in the cycles that
+ * ran at or after `since`, for refund quotes. Whole cycles: a payment made
+ * mid-cycle counts that cycle's spending from its start.
  */
-export async function planSpentSince(env: Env, userId: string, since: number, now = Date.now()): Promise<number> {
-  const past = await env.DB.prepare(
-    "SELECT coalesce(sum(plan_spent), 0) AS s FROM ai_spend WHERE user_id = ? AND cycle >= ? AND cycle < ?"
-  )
-    .bind(userId, cycleOf(since), cycleOf(now))
+export async function planSpentSince(env: Env, userId: string, since: number, _now = Date.now()): Promise<number> {
+  const past = await env.DB.prepare("SELECT coalesce(sum(plan_spent), 0) AS s FROM ai_spend WHERE user_id = ? AND ends_at > ?")
+    .bind(userId, since)
     .first<{ s: number }>();
   const row = await load(env, userId);
-  const current = row && row.cycle === cycleOf(now) ? Math.min(await spentThisCycle(env, row), row.cap) : 0;
+  const current = row && row.cycle_end > since ? Math.min(await spentThisCycle(env, row), row.cap) : 0;
   return usd((past?.s ?? 0) + current);
 }
 
@@ -373,7 +397,7 @@ const json = (body: unknown, status = 200, cache = "no-store") =>
   });
 const fail = (status: number, error: string) => json({ error }, status);
 
-const NO_AI = "BrewLM AI comes with the Pro and Max plans. Choose one in Settings → Sync, or add your own API key.";
+const NO_AI = "BrewLM AI comes with the AI Tall and AI Latte plans. Choose one in Settings → Sync, or add your own API key.";
 const UNAVAILABLE = "BrewLM AI isn't available right now. Try again in a minute, or use your own API key.";
 
 /**
@@ -390,7 +414,7 @@ async function accountKey(env: Env, userId: string, now = Date.now()): Promise<{
     const created = await createKey(env, {
       name: `brewlm:${userId}`,
       limit: keyLimit(row),
-      expiresAt: new Date(monthStart(now, 1) + KEY_EXPIRY_SLACK_MS),
+      expiresAt: new Date(row.cycle_end + KEY_EXPIRY_SLACK_MS),
     });
     const sealed = await sealKey(env, created.key);
     const res = await env.DB.prepare(
@@ -496,18 +520,17 @@ const orFail = (status: number, message: string) =>
     headers: { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" },
   });
 
-const resetDate = (now: number) =>
-  new Date(monthStart(now, 1)).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" });
+const resetDate = (at: number) => new Date(at).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" });
 
-const LIMIT_REACHED = (now: number) =>
-  `You've used this month's BrewLM AI. It refills on ${resetDate(now)}, or add a top-up in Settings → Sync to keep going now.`;
+const LIMIT_REACHED = (refillsAt: number) =>
+  `You've used this month's BrewLM AI. It refills on ${resetDate(refillsAt)}, or add a top-up in Settings → Sync to keep going now.`;
 
 const RAMP_REACHED = (until: number) =>
   `New plans start with part of the month's BrewLM AI in their first week. The rest unlocks on ${new Date(until).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" })}.`;
 
 /** "You've used it" for this account: the slow start's or the month's. */
 const reached = (row: AiAccount, now: number) =>
-  row.ramp_until !== null && row.ramp_until > now ? RAMP_REACHED(row.ramp_until) : LIMIT_REACHED(now);
+  row.ramp_until !== null && row.ramp_until > now ? RAMP_REACHED(row.ramp_until) : LIMIT_REACHED(row.cycle_end);
 
 /**
  * An error from OpenRouter, retold for the app. Its own messages can name the
@@ -644,10 +667,10 @@ async function proxy(req: Request, env: Env, user: User, endpoint: string, now =
 async function usage(env: Env, user: User, now = Date.now()): Promise<Response> {
   const row = await reconcile(env, user.id, now);
   const { plan, trial } = await monthlyAllowance(env, user.id, now);
-  const resetsAt = monthStart(now, 1);
   // Paused for everyone (or off for this account): the app says so instead of a meter alone.
   const paused = !!(await currentPause(env, now)) || (await isBlocked(env, user.id));
-  if (!row || row.monthly <= 0) return json({ plan: null, trial: false, usedFraction: 0, resetsAt, left: null, paused });
+  if (!row || row.monthly <= 0) return json({ plan: null, trial: false, usedFraction: 0, resetsAt: row?.cycle_end ?? null, left: null, paused });
+  const resetsAt = row.cycle_end;
   const allowance = planPart(row) + row.topup;
   const spent = await spentThisCycle(env, row);
   const remaining = Math.max(0, allowance - spent);
@@ -698,9 +721,9 @@ export async function aiRoutes(req: Request, env: Env, path: string): Promise<Re
 /* ---------------------------------- cron ---------------------------------- */
 
 /**
- * Hourly: new subscribers get their allowance (so the first month is prorated
- * from when they subscribed, not first use), lapsed plans lose their keys,
- * and last month's rows roll over. Each batch is capped; the rest wait an hour.
+ * Hourly: new subscribers get their allowance (counted from their billing
+ * day, not first use), lapsed plans lose their keys, and finished cycles roll
+ * over. Each batch is capped; the rest wait an hour.
  */
 export async function reconcileAll(env: Env, now = Date.now()): Promise<{ checked: number; failed: number }> {
   if (!openRouterConfigured(env)) return { checked: 0, failed: 0 };
@@ -714,8 +737,8 @@ export async function reconcileAll(env: Env, now = Date.now()): Promise<{ checke
        WHERE a.user_id IS NULL AND s.plan IN (${inPlans}) AND s.status IN (${inStatuses})
          AND (s.current_period_end IS NULL OR s.current_period_end + ? >= ?) LIMIT ${CRON_BATCH}`
     ).bind(...plans, ...AI_STATUSES, PERIOD_GRACE_MS, now),
-    // Last month's rows.
-    env.DB.prepare(`SELECT user_id FROM ai_accounts WHERE cycle != ? LIMIT ${CRON_BATCH}`).bind(cycleOf(now)),
+    // Finished cycles.
+    env.DB.prepare(`SELECT user_id FROM ai_accounts WHERE cycle_end <= ? LIMIT ${CRON_BATCH}`).bind(now),
     // Slow starts that are over: the rest of the allowance unlocks.
     env.DB.prepare(`SELECT user_id FROM ai_accounts WHERE ramp_until IS NOT NULL AND ramp_until <= ? LIMIT ${CRON_BATCH}`).bind(now),
     // Still holding an allowance, but the plan is gone.

@@ -21,7 +21,7 @@ POST   /v1/billing/refund              → { result: "refunded"|"asked" }
 POST   /v1/webhooks/polar              Standard Webhooks-signed subscription, order and dispute events
 
 GET    /v1/ai/config                   public: which model does each job (src/aiConfig.ts)
-POST   /v1/ai/openrouter/<endpoint>    Pro/Max: chat/completions, audio/speech, embeddings or images,
+POST   /v1/ai/openrouter/<endpoint>    AI plans: chat/completions, audio/speech, embeddings or images,
                                        forwarded to OpenRouter on the account's capped key (which
                                        never leaves the server); config models only
 GET    /v1/ai/usage                    → { usedFraction, resetsAt, left: { chats, audioOverviews, … }, topupAdds, paused }
@@ -62,9 +62,11 @@ server stores it but can't open it. A device link is the vault key sealed with a
 secret that only the QR code carries, stored under an id derived from it.
 
 Accounts: email sign-in links (the app polls while you confirm in the
-browser; opening the link alone never signs in), a 14-day trial without a
-card, then Sync (10 GB) or Sync Plus (100 GB) through Polar, or Pro (10 GB) and
-Max (100 GB) with BrewLM AI included. An account has one subscription:
+browser; opening the link alone never signs in), a 14-day Sync trial (2 GB)
+without a card, then Sync (10 GB) or Sync Latte (50 GB) through Polar, or AI
+Tall (10 GB) and AI Latte (50 GB) with BrewLM AI included (no trial). In code
+and env vars they're `sync`, `plus`, `pro` and `max`. Yearly costs ten months.
+An account has one subscription:
 `/v1/billing/change` switches it, upgrading now (Polar charges the prorated
 difference first) and downgrading at renewal. Without a plan or
 trial a vault is read-only (402 on uploads); uploads past the limit get 413.
@@ -79,12 +81,14 @@ and sweep returns `usedBytes`, so the app's storage figure is always current.
 gets 200,000 lookups a day (`MAX_LOOKUPS_PER_DAY`, src/vault.ts). Past that the
 vault's own list of stored files answers, so a long first upload never stops.
 
-BrewLM AI (src/ai.ts): each Pro/Max account gets a monthly allowance in
+BrewLM AI (src/ai.ts): each AI Tall/AI Latte account gets a monthly allowance in
 dollars of OpenRouter credit (src/aiConfig.ts), spent through an OpenRouter
 key this server creates with that limit (src/openrouter.ts) and stores
-encrypted. Months are calendar months (UTC): the first is prorated, a plan
-change adds or removes the difference, a lapsed plan's key is deleted, and
-every key is replaced at the start of a month. Spending is tracked per
+encrypted. Each account's month starts on its own billing day (its Polar
+renewal date; yearly plans renew AI monthly on that day), so the first month
+is a whole one. A plan change adds or removes the difference for the rest of
+the month, a lapsed plan's key is deleted, and every key is replaced when its
+month ends. Spending is tracked per
 account, so a new key only gets what's left. Top-ups (a one-time Polar
 product) add credit that carries over while the plan lasts. The hourly cron
 grants, revokes and rolls over; webhooks do it right away.
@@ -158,10 +162,9 @@ the scopes `checkouts:write`, `customer_sessions:write`,
 the refund button). Never set
 `SYNC_DEV_TOKEN` in production (the server ignores it there anyway).
 
-Polar settings for BrewLM AI: give Pro and Max a trial on the product (it
-asks for a card), turn on **Prevent trial abuse**, and turn off plan changes
+Polar settings for BrewLM AI: no trial on the AI Tall and AI Latte products, and turn off plan changes
 in the customer portal (the app changes plans through `/v1/billing/change`,
-which charges upgrades before they apply). A refunded Pro or Max payment
+which charges upgrades before they apply). A refunded AI Tall or AI Latte payment
 takes back that share of the month's remaining AI allowance (`order.refunded`);
 to stop AI in later months too, revoke the subscription (Polar does when it
 refunds to head off a chargeback).
@@ -181,6 +184,17 @@ refunds to head off a chargeback).
   emailed at each change of status with the deadline and the account's
   history for evidence. Unblock it with the block route (`"blocked":false`);
   that sticks, even if the same dispute changes again.
+
+### Stopping Sync and shared links in an emergency
+
+R2 and Durable Objects have no spending cap of their own. If storage or
+request costs ever run away, `npx wrangler secret put SYNC_PAUSED` (value 1)
+stops them within seconds, without a deploy: every vault, shared-link and
+page-fetch request answers 503 ("paused") before it reaches D1, a Durable
+Object or R2. Devices keep their libraries and retry on their own; shared
+links show as unavailable. Accounts, billing, webhooks, BrewLM AI and the
+hourly clean-ups (which only delete) keep running.
+`npx wrangler secret delete SYNC_PAUSED` resumes.
 
 ### Protecting BrewLM AI (src/aiGuard.ts)
 

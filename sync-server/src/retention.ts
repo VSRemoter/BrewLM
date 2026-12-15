@@ -17,6 +17,7 @@ import type { User } from "./auth";
 import { entitlement } from "./billing";
 import { sendUserEmail } from "./email";
 import { destroyOwnerShares, sharedBytes } from "./shares";
+import type { Vault } from "./vault";
 
 const DAY = 86_400_000;
 const WARN_FIRST_DAYS = 30;
@@ -28,7 +29,7 @@ const WIPE_PAGES = 5;
 const PAYING = ["active", "trialing", "past_due"];
 
 export function deleteAfterDays(env: Env): number {
-  const n = Number(env.LAPSED_DELETE_DAYS ?? "180");
+  const n = Number(env.LAPSED_DELETE_DAYS ?? "60");
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
@@ -111,6 +112,23 @@ export async function retentionSweep(env: Env, now = Date.now()): Promise<{ chec
   return out;
 }
 
+/**
+ * For an account with nothing counted: delete whatever its vault and shared
+ * links still hold in storage. No email: nothing it holds counts as the
+ * user's library. The vault is wiped (a new generation) only if storage has
+ * something under it, so an account that never synced is left as it is.
+ * True when nothing is left.
+ */
+async function clearUncounted(env: Env, vault: DurableObjectStub<Vault>, userId: string): Promise<boolean> {
+  const stray = await env.BLOBS.list({ prefix: `${userId}/`, limit: 1 });
+  if (stray.objects.length > 0) {
+    let done = false;
+    for (let page = 0; page < WIPE_PAGES && !done; page++) done = (await vault.wipe(userId)).done;
+    if (!done) return false;
+  }
+  return destroyOwnerShares(env, userId);
+}
+
 async function handle(env: Env, c: Candidate, days: number, now: number): Promise<"warned" | "deleted" | null> {
   // The plan rules decide (a renewal still in its grace days counts as a plan).
   if ((await entitlement(env, c)).canSync) {
@@ -133,7 +151,13 @@ async function handle(env: Env, c: Candidate, days: number, now: number): Promis
 
   if (!r.warned_first_at) {
     if (used === 0) {
-      // Nothing stored: nothing to warn about or delete (without a plan, nothing can be added).
+      // Nothing counted: nothing to warn about (without a plan, nothing can be
+      // added). Files can still sit in storage uncounted, though (empty ones,
+      // or ones whose bookkeeping a crash or race lost), so clear those first.
+      if (!(await clearUncounted(env, vault, c.id))) {
+        await save(env, c.id, { next_at: now }); // more to delete: carry on next hour
+        return null;
+      }
       await save(env, c.id, { deleted_at: now });
       return null;
     }

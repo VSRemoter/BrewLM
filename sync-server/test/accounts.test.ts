@@ -3,7 +3,7 @@ import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { sha256 } from "../src/auth";
 import { verifyWebhook } from "../src/billing";
-import { MAX_LOOKUPS_PER_DAY, MAX_UPLOADS_PER_DAY } from "../src/vault";
+import { MAX_CHANGES_PER_DAY, MAX_LOOKUPS_PER_DAY, MAX_UPLOADS_PER_DAY } from "../src/vault";
 
 const DEV = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const call = (path: string, init?: RequestInit & { session?: string }) =>
@@ -93,10 +93,10 @@ describe("email sign-in", () => {
 });
 
 describe("plans and vault access", () => {
-  it("starts on a 14-day trial with 10 GB", async () => {
+  it("starts on a 14-day trial with 2 GB", async () => {
     const { session } = await signIn("trial@example.com");
     const me = (await (await call("/v1/me", { session })).json()) as Record<string, unknown>;
-    expect(me).toMatchObject({ plan: "trial", canSync: true, limitBytes: 10 * 1024 ** 3, usedBytes: 0 });
+    expect(me).toMatchObject({ plan: "trial", canSync: true, limitBytes: 2 * 1024 ** 3, usedBytes: 0 });
     const days = ((me.trialEndsAt as number) - Date.now()) / 86_400_000;
     expect(days).toBeGreaterThan(13.9);
     expect(days).toBeLessThanOrEqual(14);
@@ -317,6 +317,40 @@ describe("abuse limits", () => {
     expect(big.full).toBe(true);
   });
 
+  it("caps records accepted per day, so overwriting the same records can't run up writes", async () => {
+    const vault = env.VAULT.get(env.VAULT.idFromName("abuse-changes"));
+    const day = `changes:${new Date().toISOString().slice(0, 10)}`;
+    const batch = (ms: number) => Array.from({ length: 3 }, (_, i) => ({ key: `k${i}`, hlc: hlc(ms), payload: "x" }));
+    // Overwrites count too: same keys, newer versions.
+    expect((await vault.push(DEV, batch(1))).accepted).toBe(3);
+    expect((await vault.push(DEV, batch(2))).accepted).toBe(3);
+    const count = () =>
+      runInDurableObject(vault, (_obj, state) =>
+        state.storage.sql.exec<{ v: number }>("SELECT v FROM usage WHERE k = ?", day).toArray()[0]?.v ?? 0
+      );
+    expect(await count()).toBe(6);
+    // Stale changes write nothing, so they don't count.
+    expect((await vault.push(DEV, batch(1))).accepted).toBe(0);
+    expect(await count()).toBe(6);
+    await runInDurableObject(vault, (_obj, state) => {
+      state.storage.sql.exec("UPDATE usage SET v = ? WHERE k = ?", MAX_CHANGES_PER_DAY, day);
+    });
+    const refused = await vault.push(DEV, batch(3));
+    expect(refused).toMatchObject({ accepted: 0, busy: true });
+    // Nothing was written: the older version is still there.
+    expect((await vault.pull(0, 10)).changes[0].hlc).toBe(hlc(2));
+    const res = await call("/v1/vaults/abuse-changes/push", {
+      method: "POST",
+      headers: { authorization: "Bearer test-token" },
+      body: JSON.stringify({ device: DEV, changes: batch(3) }),
+    });
+    expect(res.status).toBe(429);
+    // A new account's first week gets twice as many, and tomorrow it starts again.
+    expect((await vault.push(DEV, batch(3), undefined, 2)).accepted).toBe(3);
+    const tomorrow = Date.now() + 24 * 60 * 60 * 1000;
+    expect((await vault.push(DEV, batch(4), undefined, 1, tomorrow)).accepted).toBe(3);
+  });
+
   it("caps R2 lookups per day, answering from the vault's own list past it", async () => {
     const stub = (name: string) => env.VAULT.get(env.VAULT.idFromName(name));
     const missing = async (name: string, ids: string[]) => {
@@ -443,7 +477,7 @@ describe("billing", () => {
     expect((await send(event(vault, "active", "prod-plus-y", "2026-10-10T00:00:00Z"), { "webhook-id": "x" })).status).toBe(403);
     expect((await send(event(vault, "active", "prod-plus-y", "2026-10-10T00:00:00Z"))).status).toBe(200);
     let me = (await (await call("/v1/me", { session })).json()) as Record<string, unknown>;
-    expect(me).toMatchObject({ plan: "plus", canSync: true, limitBytes: 100 * 1024 ** 3 });
+    expect(me).toMatchObject({ plan: "plus", canSync: true, limitBytes: 50 * 1024 ** 3 });
 
     // An older event arriving late doesn't undo a newer one.
     await send(event(vault, "canceled", "prod-plus-y", "2026-10-09T00:00:00Z"));

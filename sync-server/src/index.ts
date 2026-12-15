@@ -18,6 +18,7 @@
  *   /v1/shares…                      shared notebook links (shares.ts)
  *   /v1/ai/…                         BrewLM AI: model config, the proxy to OpenRouter, usage (ai.ts)
  *   /v1/admin/ai…                    BrewLM AI pause switch and account blocks (aiGuard.ts; ADMIN_TOKEN)
+ *   (SYNC_PAUSED, a secret, answers every vault, /v1/shares and /v1/fetch route with 503: the emergency stop)
  *   GET    /v1/admin/billing/refund-quote?email=   what to refund for the latest plan payment (billing.ts; ADMIN_TOKEN)
  *
  * A vault (one user's library, a Durable Object + R2 prefix):
@@ -202,7 +203,7 @@ function allowedOrigin(req: Request, env: Env): string | null {
 }
 
 export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const origin = allowedOrigin(req, env);
     if (req.method === "OPTIONS") {
       if (!origin) return new Response(null, { status: 403 });
@@ -217,7 +218,7 @@ export default {
         },
       });
     }
-    const res = await route(req, env);
+    const res = await route(req, env, ctx);
     if (!origin) return res;
     const out = new Response(res.body, res);
     out.headers.set("access-control-allow-origin", origin);
@@ -251,11 +252,19 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
-async function route(req: Request, env: Env): Promise<Response> {
+/** The emergency stop for Sync and shared links (README): set to anything but "" or "0". */
+export const syncPaused = (env: Env): boolean => !!env.SYNC_PAUSED && env.SYNC_PAUSED !== "0";
+const PAUSED = "BrewLM Sync is paused for a short while. Everything on your devices is safe, and syncing picks up on its own.";
+/** What SYNC_PAUSED stops: everything that reads or writes vaults, shared links or fetched pages (admin take-downs aside). */
+const PAUSABLE = /^\/v1\/(vaults\/|shares(\/|$)|fetch$)/;
+
+async function route(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(req.url);
+  // Before anything else, so a paused request costs no database, Durable Object or storage call.
+  if (syncPaused(env) && PAUSABLE.test(url.pathname)) return fail(503, PAUSED);
   const account = await accountRoutes(req, env, url.pathname);
   if (account) return account;
-  const shared = await shareRoutes(req, env, url.pathname);
+  const shared = await shareRoutes(req, env, url.pathname, ctx);
   if (shared) return shared;
   const aiAdmin = await aiAdminRoutes(req, env, url.pathname);
   if (aiAdmin) return aiAdmin;
@@ -411,6 +420,7 @@ async function route(req: Request, env: Env): Promise<Response> {
   }
   if (typeof body.device !== "string" || !UUID_RE.test(body.device)) return fail(400, "bad device");
   if (!validChanges(body.changes)) return fail(400, "bad changes");
-  const res = await stub.push(body.device, body.changes, caller.limitBytes);
+  const res = await stub.push(body.device, body.changes, caller.limitBytes, caller.factor);
+  if (res.busy) return fail(429, "Too many changes today. Syncing continues tomorrow.");
   return res.full ? fail(413, "storage full") : json(res);
 }

@@ -35,9 +35,20 @@
  * and stopped links' records after STOPPED_KEPT_MS.
  *
  * Storage: a share's bytes count against its owner's plan, together with the
- * vault (index.ts lowers the vault's limit by them). Each manifest version is
+ * vault (index.ts lowers the vault's limit by them). An upload holds its size
+ * from the moment it's let in (`reserve`, one statement that checks every
+ * limit, so uploads running at once can't share the same free space) until
+ * it's recorded; the hourly sweep settles ones a crash left behind. Two
+ * uploads of one file: the copy R2 kept is the one counted (`uploaded_at`). Each manifest version is
  * its own R2 object, so a reader never sees half of an update: the new one is
  * stored first, then the version (and object name) moves, then the old one goes.
+ *
+ * Cost: anyone can open a link, so a public request must cost about the same
+ * however big the link is. A link's file count and bytes are running totals
+ * on its row (never added up file by file), files are capped per link, owners'
+ * uploads and new links per day, views are counted exactly only while few,
+ * and what's served comes from Cloudflare's cache when it can. Requests are
+ * limited per address and per link (SHARE_RATE, wrangler.jsonc).
  */
 import { overLimit } from "./limits";
 import { isAdmin, userForSession, type User } from "./auth";
@@ -59,6 +70,29 @@ export const SHARE_SWEEP_GRACE_MS = 2 * 60 * 1000;
 /** A link's owner without a plan for this long: the link pauses until they subscribe again. */
 export const LAPSED_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
 export const MAX_REPORTS_PER_DAY = 5;
+/** Reports kept per link per day, and for all links: past them a report is thanked but not stored. */
+export const MAX_REPORTS_KEPT_PER_SHARE = 20;
+export const MAX_REPORTS_KEPT_PER_DAY = 2000;
+/** Report emails to the admin, per link and for all links, per day (the reports are kept either way). */
+export const MAX_REPORT_EMAILS_PER_SHARE = 3;
+export const MAX_REPORT_EMAILS_PER_DAY = 50;
+/**
+ * Files in one shared notebook. An empty file takes no storage, so the
+ * storage limit alone wouldn't stop a link holding millions of them.
+ */
+export const MAX_SHARE_FILES = 10_000;
+/** Uploads (files, new versions, sweeps) to an account's links per UTC day, as vault.ts caps the vault's. */
+export const MAX_SHARE_UPLOADS_PER_DAY = 20_000;
+/** Links an account can make in 24 hours (stopping one keeps its record for a year). */
+export const MAX_NEW_SHARES_PER_DAY = 50;
+/** Views counted one by one up to this; past it, one view in VIEW_SAMPLE adds VIEW_SAMPLE (a database write each). */
+export const EXACT_VIEWS = 100;
+const VIEW_SAMPLE = 20;
+/** How long Cloudflare's cache keeps a served file or snapshot (each version has its own name). */
+const CACHE_SECONDS = 7 * 24 * 60 * 60;
+/** D1 takes up to 100 values per statement. */
+const IN_BATCH = 90;
+const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_REASON = 2000;
 /** A link created but never published is dropped after this. */
 const ABANDONED_MS = 24 * 60 * 60 * 1000;
@@ -67,6 +101,10 @@ const REPORTS_KEPT_MS = 180 * 24 * 60 * 60 * 1000;
 const STOPPED_KEPT_MS = 365 * 24 * 60 * 60 * 1000;
 /** Links deleted per sweep run: each costs a few storage calls. */
 const SWEEP_BATCH = 25;
+/** An upload still unrecorded after this is settled by the hourly sweep (vault.ts STALE_UPLOAD_MS). */
+export const STALE_SHARE_UPLOAD_MS = 2 * 60 * 60 * 1000;
+/** Abandoned uploads settled per sweep run: each costs a storage lookup. */
+const SETTLE_BATCH = 50;
 
 const PREFIX = (id: string) => `_shares/${id}/`;
 /** Each upload gets its own object, so two devices publishing at once can't overwrite each other's. */
@@ -86,6 +124,9 @@ interface ShareRow {
   disabled_at: number | null;
   /** Stopped by its owner or expired: files gone, record kept. */
   stopped_at: number | null;
+  /** Running totals of the link's files (share_blobs). */
+  blob_bytes: number;
+  blob_count: number;
 }
 
 function json(body: unknown, status = 200, extra: Record<string, string> = {}): Response {
@@ -96,49 +137,145 @@ function json(body: unknown, status = 200, extra: Record<string, string> = {}): 
 }
 const fail = (status: number, error: string) => json({ error }, status);
 const SLOW_DOWN = "Too many requests. Wait a minute and try again.";
+const BUSY_LINK = "This shared notebook is very busy right now. Wait a minute and try again.";
+const UPLOADS_TODAY =
+  "This account has uploaded an unusually large number of files to shared links today. Try again after midnight UTC.";
 const GONE = "This shared notebook is no longer available.";
 
 async function flooding(env: Env, key: string): Promise<boolean> {
   return !(await env.ACCOUNT_RATE.limit({ key })).success;
 }
 
-/** Bytes all of an owner's shares hold. */
+/**
+ * Bytes all of an owner's shares hold: one row per link in use (a stopped
+ * link holds none). Every vault request asks, so it must stay this cheap.
+ */
 export async function sharedBytes(env: Env, ownerId: string): Promise<number> {
   const row = await env.DB.prepare(
-    `SELECT coalesce((SELECT sum(manifest_bytes) FROM shares WHERE owner_id = ?1), 0)
-          + coalesce((SELECT sum(b.size) FROM share_blobs b JOIN shares s ON s.id = b.share_id WHERE s.owner_id = ?1), 0) AS n`
+    `SELECT (SELECT coalesce(sum(manifest_bytes + blob_bytes), 0) FROM shares WHERE owner_id = ?1 AND stopped_at IS NULL)
+       + (SELECT coalesce(sum(size), 0) FROM share_uploads WHERE owner_id = ?1) AS n`
   )
     .bind(ownerId)
     .first<{ n: number }>();
   return row?.n ?? 0;
 }
 
-async function shareBytes(env: Env, id: string): Promise<number> {
-  const row = await env.DB.prepare(
-    "SELECT manifest_bytes + coalesce((SELECT sum(size) FROM share_blobs WHERE share_id = ?1), 0) AS n FROM shares WHERE id = ?1"
-  )
-    .bind(id)
-    .first<{ n: number }>();
-  return row?.n ?? 0;
-}
+const shareBytes = (s: ShareRow) => s.manifest_bytes + s.blob_bytes;
 
 const getShare = (env: Env, id: string) => env.DB.prepare("SELECT * FROM shares WHERE id = ?").bind(id).first<ShareRow>();
 
 const live = (s: ShareRow, now = Date.now()) =>
   s.stopped_at === null && s.disabled_at === null && (s.expires_at === null || s.expires_at > now);
 
-/** Room for `size` more bytes under the owner's plan, counting the vault too? */
-async function fits(env: Env, user: User, limitBytes: number, shareId: string, size: number): Promise<boolean> {
-  if ((await shareBytes(env, shareId)) + size > MAX_SHARE_BYTES) return false;
+/**
+ * Let an upload of `size` bytes to `key` in, if it fits: under the owner's
+ * plan (the vault, every link and every upload in flight together), within
+ * the link's bytes and, for a new file, its file count. One statement, so
+ * uploads running at once are let in one after another, each seeing the
+ * others. A file no bigger than its counted copy is always let in (a retry).
+ * Returns the token for `release` or the recording batch, or null if it
+ * doesn't fit.
+ *
+ * The vault's total is read just before, so an upload to the vault at the same
+ * moment can still overlap one to a link: by one file each at most.
+ */
+async function reserve(
+  env: Env,
+  user: User,
+  limitBytes: number,
+  share: ShareRow,
+  key: string,
+  blob: string | null,
+  size: number
+): Promise<string | null> {
   const vault = await env.VAULT.get(env.VAULT.idFromName(user.id)).usage();
-  return vault.total + (await sharedBytes(env, user.id)) + size <= limitBytes;
+  const token = crypto.randomUUID();
+  const res = await env.DB.prepare(
+    `INSERT INTO share_uploads (token, share_id, owner_id, key, blob, size, started)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+     WHERE EXISTS (SELECT 1 FROM shares WHERE id = ?2 AND stopped_at IS NULL)
+       AND (?6 <= coalesce((SELECT size FROM share_blobs WHERE share_id = ?2 AND id = ?5), -1) OR (
+         (SELECT manifest_bytes + blob_bytes FROM shares WHERE id = ?2)
+           + (SELECT coalesce(sum(size), 0) FROM share_uploads WHERE share_id = ?2) + ?6 <= ?8
+         AND ?9 + (SELECT coalesce(sum(manifest_bytes + blob_bytes), 0) FROM shares WHERE owner_id = ?3 AND stopped_at IS NULL)
+           + (SELECT coalesce(sum(size), 0) FROM share_uploads WHERE owner_id = ?3) + ?6 <= ?10))
+       AND (?5 IS NULL OR EXISTS (SELECT 1 FROM share_blobs WHERE share_id = ?2 AND id = ?5)
+         OR (SELECT blob_count FROM shares WHERE id = ?2)
+           + (SELECT count(*) FROM share_uploads WHERE share_id = ?2 AND blob IS NOT NULL) < ?11)`
+  )
+    .bind(token, share.id, user.id, key, blob, size, Date.now(), MAX_SHARE_BYTES, vault.total, limitBytes, MAX_SHARE_FILES)
+    .run();
+  return res.meta.changes === 1 ? token : null;
+}
+
+/** An upload that won't be recorded gives its space back. */
+const release = (env: Env, token: string) => env.DB.prepare("DELETE FROM share_uploads WHERE token = ?").bind(token).run();
+
+/**
+ * Record R2's copy of a link's file: take the counted copy out of the link's
+ * totals, count this one unless a copy R2 stored later already is, and add
+ * back whatever is counted now. Only while the link is in use and, with
+ * `token`, while that upload is still let in. Statement 2 changes a row only
+ * if this copy is now the counted one.
+ */
+function recordFile(env: Env, id: string, blob: string, size: number, uploadedAt: number, token: string | null): D1PreparedStatement[] {
+  const row = "share_id = ?1 AND id = ?2";
+  const held = token ? " AND EXISTS (SELECT 1 FROM share_uploads WHERE token = ?3)" : "";
+  const open = `WHERE id = ?1 AND stopped_at IS NULL${held}`;
+  const totals = (sign: "+" | "-") =>
+    env.DB.prepare(
+      `UPDATE shares SET blob_bytes = blob_bytes ${sign} coalesce((SELECT size FROM share_blobs WHERE ${row}), 0),
+         blob_count = blob_count ${sign} (SELECT count(*) FROM share_blobs WHERE ${row}) ${open}`
+    ).bind(id, blob, ...(token ? [token] : []));
+  const n = token ? 4 : 3;
+  return [
+    totals("-"),
+    env.DB.prepare(
+      `INSERT INTO share_blobs (share_id, id, size, created_at, uploaded_at)
+       SELECT ?1, ?2, ?${n}, ?${n + 1}, ?${n + 2} WHERE EXISTS (SELECT 1 FROM shares ${open})
+       ON CONFLICT (share_id, id) DO UPDATE SET size = excluded.size, created_at = excluded.created_at,
+         uploaded_at = excluded.uploaded_at
+       WHERE excluded.uploaded_at >= share_blobs.uploaded_at`
+    ).bind(id, blob, ...(token ? [token] : []), size, Date.now(), uploadedAt),
+    totals("+"),
+  ];
+}
+
+/**
+ * Hourly: uploads let in hours ago and never recorded (cut off between
+ * storing and recording). What one stored is counted if it's a newer copy of
+ * a file the link holds, and deleted otherwise: storage never keeps a file
+ * that no link counts.
+ */
+async function settleUploads(env: Env, now: number): Promise<void> {
+  const { results } = await env.DB.prepare(`SELECT * FROM share_uploads WHERE started < ? LIMIT ${SETTLE_BATCH}`)
+    .bind(now - STALE_SHARE_UPLOAD_MS)
+    .all<{ token: string; share_id: string; key: string; blob: string | null }>();
+  for (const u of results) {
+    const obj = await env.BLOBS.head(u.key);
+    if (obj) {
+      const share = await getShare(env, u.share_id);
+      if (!share || share.stopped_at !== null) await env.BLOBS.delete(u.key);
+      else if (u.blob === null) {
+        if (share.manifest_key !== u.key) await env.BLOBS.delete(u.key);
+      } else if (await env.DB.prepare("SELECT 1 FROM share_blobs WHERE share_id = ? AND id = ?").bind(u.share_id, u.blob).first())
+        await env.DB.batch(recordFile(env, u.share_id, u.blob, obj.size, obj.uploaded.getTime(), null));
+      else await env.BLOBS.delete(u.key);
+    }
+    await release(env, u.token);
+  }
 }
 
 /**
  * Remove a share's files. With `keepRecord` (a link that was published) its
  * row stays, marked stopped, so the link answers 410; otherwise it goes too.
+ *
+ * Marked stopped first: an upload still in flight then finds the link stopped
+ * when it records its file, and removes the file itself. Otherwise it could
+ * land after the listing below and stay in storage, counted against no one.
  */
 async function destroy(env: Env, id: string, keepRecord: boolean): Promise<void> {
+  await env.DB.prepare("UPDATE shares SET stopped_at = coalesce(stopped_at, ?) WHERE id = ?").bind(Date.now(), id).run();
   let cursor: string | undefined;
   do {
     const page = await env.BLOBS.list({ prefix: PREFIX(id), cursor });
@@ -147,10 +284,10 @@ async function destroy(env: Env, id: string, keepRecord: boolean): Promise<void>
   } while (cursor);
   await env.DB.batch([
     env.DB.prepare("DELETE FROM share_blobs WHERE share_id = ?").bind(id),
+    // Uploads still in flight find their reservation gone and delete what they stored.
+    env.DB.prepare("DELETE FROM share_uploads WHERE share_id = ?").bind(id),
     keepRecord
-      ? env.DB.prepare(
-          "UPDATE shares SET stopped_at = coalesce(stopped_at, ?), manifest_key = '', manifest_bytes = 0 WHERE id = ?"
-        ).bind(Date.now(), id)
+      ? env.DB.prepare("UPDATE shares SET manifest_key = '', manifest_bytes = 0, blob_bytes = 0, blob_count = 0 WHERE id = ?").bind(id)
       : env.DB.prepare("DELETE FROM shares WHERE id = ?").bind(id),
   ]);
 }
@@ -180,6 +317,59 @@ async function store(env: Env, req: Request, key: string, size: number): Promise
   }
 }
 
+/**
+ * Count one upload against the account's daily cap; false once it's passed.
+ * (A write per upload, which each upload makes anyway.)
+ */
+async function uploadAllowed(env: Env, userId: string, now = Date.now()): Promise<boolean> {
+  const row = await env.DB.prepare(
+    `INSERT INTO share_upload_days (user_id, day, n) VALUES (?, ?, 1)
+     ON CONFLICT (user_id, day) DO UPDATE SET n = n + 1 RETURNING n`
+  )
+    .bind(userId, new Date(now).toISOString().slice(0, 10))
+    .first<{ n: number }>();
+  return (row?.n ?? 0) <= MAX_SHARE_UPLOADS_PER_DAY;
+}
+
+/**
+ * Serve an R2 object, from Cloudflare's cache when it's there. `name` must
+ * change whenever the bytes could (a manifest's key is new for each version; a
+ * file's carries when it was stored). The link's state is checked before this,
+ * so a stopped link's cached copies are never served.
+ */
+async function serve(
+  req: Request,
+  env: Env,
+  ctx: ExecutionContext | undefined,
+  key: string,
+  name: string,
+  headers: Record<string, string>
+): Promise<Response | null> {
+  const cache = typeof caches === "undefined" ? undefined : caches.default;
+  const cacheKey = new Request(`${new URL(req.url).origin}/__share-cache/${encodeURIComponent(name)}`);
+  const hit = await cache?.match(cacheKey).catch(() => undefined);
+  if (hit?.body) {
+    const size = hit.headers.get("content-length");
+    return new Response(hit.body, { headers: { ...headers, ...(size ? { "content-length": size } : {}) } });
+  }
+  const obj = await env.BLOBS.get(key);
+  if (!obj) return null;
+  const size = String(obj.size);
+  if (!cache || !ctx) return new Response(obj.body, { headers: { ...headers, "content-length": size } });
+  const [mine, cached] = obj.body.tee();
+  ctx.waitUntil(
+    cache
+      .put(
+        cacheKey,
+        new Response(cached.pipeThrough(new FixedLengthStream(obj.size)), {
+          headers: { "content-length": size, "cache-control": `public, max-age=${CACHE_SECONDS}` },
+        })
+      )
+      .catch((e) => console.warn("shares: cache put failed", e))
+  );
+  return new Response(mine.pipeThrough(new FixedLengthStream(obj.size)), { headers: { ...headers, "content-length": size } });
+}
+
 function contentLength(req: Request): number | Response {
   const size = Number(req.headers.get("content-length") ?? "-1");
   if (!Number.isSafeInteger(size) || size < 0) return fail(411, "content-length required");
@@ -187,7 +377,7 @@ function contentLength(req: Request): number | Response {
   return size;
 }
 
-export async function shareRoutes(req: Request, env: Env, path: string): Promise<Response | null> {
+export async function shareRoutes(req: Request, env: Env, path: string, ctx?: ExecutionContext): Promise<Response | null> {
   if (path === "/v1/shares") return ownerRoutes(req, env, null, null);
   const admin = /^\/v1\/admin\/shares\/([0-9a-f]{32})$/.exec(path);
   if (admin) return adminRoute(req, env, admin[1]);
@@ -198,7 +388,7 @@ export async function shareRoutes(req: Request, env: Env, path: string): Promise
   if (blob !== undefined && !BLOB_RE.test(blob)) return fail(400, "bad blob id");
   if (op === "report") return req.method === "POST" ? report(req, env, id) : fail(405, "method not allowed");
   const publicRead = req.method === "GET" && (op === undefined || op === "manifest" || blob !== undefined);
-  return publicRead ? publicRoutes(req, env, id, op, blob) : ownerRoutes(req, env, id, op ?? null, blob);
+  return publicRead ? publicRoutes(req, env, ctx, id, op, blob) : ownerRoutes(req, env, id, op ?? null, blob);
 }
 
 /** Does the owner still have a plan, or lost it under LAPSED_GRACE_MS ago? */
@@ -226,9 +416,20 @@ async function report(req: Request, env: Env, id: string): Promise<Response> {
     .bind(ip, now - 24 * 60 * 60 * 1000)
     .first<{ n: number }>();
   if ((recent?.n ?? 0) >= MAX_REPORTS_PER_DAY) return fail(429, "Too many reports from here today. Try again tomorrow.");
+  // Many addresses reporting at once (one link, or all of them) could fill the
+  // database and the admin's inbox: past a day's share, a report is only thanked.
+  const dayAgo = now - DAY_MS;
+  const [forShare, forAll] = await Promise.all([
+    env.DB.prepare("SELECT count(*) AS n FROM share_reports WHERE share_id = ? AND created_at > ?").bind(id, dayAgo).first<{ n: number }>(),
+    env.DB.prepare("SELECT count(*) AS n FROM share_reports WHERE created_at > ?").bind(dayAgo).first<{ n: number }>(),
+  ]);
+  const shareToday = forShare?.n ?? 0;
+  const allToday = forAll?.n ?? 0;
+  if (shareToday >= MAX_REPORTS_KEPT_PER_SHARE || allToday >= MAX_REPORTS_KEPT_PER_DAY) return json({ ok: true });
   await env.DB.prepare("INSERT INTO share_reports (share_id, reason, ip, created_at) VALUES (?, ?, ?, ?)")
     .bind(id, reason, ip, now)
     .run();
+  if (shareToday >= MAX_REPORT_EMAILS_PER_SHARE || allToday >= MAX_REPORT_EMAILS_PER_DAY) return json({ ok: true });
   const count = await env.DB.prepare("SELECT count(*) AS n FROM share_reports WHERE share_id = ?").bind(id).first<{ n: number }>();
   try {
     await sendReportEmail(env, id, reason, count?.n ?? 1);
@@ -262,16 +463,27 @@ export async function sweepShares(env: Env, now = Date.now()): Promise<{ removed
     .bind(now, now - ABANDONED_MS)
     .all<{ id: string; version: number }>();
   for (const r of results) await destroy(env, r.id, r.version > 0);
+  await settleUploads(env, now);
   await env.DB.batch([
     env.DB.prepare("DELETE FROM share_reports WHERE created_at < ?").bind(now - REPORTS_KEPT_MS),
     env.DB.prepare("DELETE FROM shares WHERE stopped_at IS NOT NULL AND stopped_at < ?").bind(now - STOPPED_KEPT_MS),
+    env.DB.prepare("DELETE FROM share_upload_days WHERE day < ?").bind(new Date(now - 2 * DAY_MS).toISOString().slice(0, 10)),
   ]);
   return { removed: results.length };
 }
 
-async function publicRoutes(req: Request, env: Env, id: string, op: string | undefined, blob: string | undefined) {
+async function publicRoutes(
+  req: Request,
+  env: Env,
+  ctx: ExecutionContext | undefined,
+  id: string,
+  op: string | undefined,
+  blob: string | undefined
+) {
   const ip = req.headers.get("cf-connecting-ip") ?? "unknown";
   if (await flooding(env, `share-ip:${ip}`)) return fail(429, SLOW_DOWN);
+  // Many addresses at one link: the per-address limit alone wouldn't stop them.
+  if (!(await env.SHARE_RATE.limit({ key: `share:${id}` })).success) return fail(429, BUSY_LINK);
   const share = await getShare(env, id);
   if (!share) return fail(404, "no such share");
   if (!live(share) || share.version === 0) return fail(share.version === 0 && live(share) ? 404 : 410, GONE);
@@ -280,25 +492,33 @@ async function publicRoutes(req: Request, env: Env, id: string, op: string | und
   if (op === undefined)
     return json({
       version: share.version,
-      bytes: await shareBytes(env, id),
+      bytes: shareBytes(share),
       updatedAt: share.updated_at,
       expiresAt: share.expires_at,
     });
 
-  const key = blob !== undefined ? blobKey(id, blob) : share.manifest_key;
-  const obj = await env.BLOBS.get(key);
-  if (!obj) return fail(404, blob !== undefined ? "no such file" : "no such version");
-  if (blob === undefined) await env.DB.prepare("UPDATE shares SET views = views + 1 WHERE id = ?").bind(id).run();
-  return new Response(obj.body, {
-    headers: {
-      "content-type": "application/octet-stream",
-      "content-length": String(obj.size),
-      "x-content-type-options": "nosniff",
-      // Files never change under one id; the manifest does with each update.
-      "cache-control": blob !== undefined ? "private, max-age=86400" : "no-store",
-      "x-share-version": String(share.version),
-    },
-  });
+  const headers = {
+    "content-type": "application/octet-stream",
+    "x-content-type-options": "nosniff",
+    // Files never change under one id; the manifest does with each update.
+    "cache-control": blob !== undefined ? "private, max-age=86400" : "no-store",
+    "x-share-version": String(share.version),
+  };
+  if (blob !== undefined) {
+    // Only files the link holds reach storage (or the cache).
+    const file = await env.DB.prepare("SELECT created_at FROM share_blobs WHERE share_id = ? AND id = ?")
+      .bind(id, blob)
+      .first<{ created_at: number }>();
+    const res = file && (await serve(req, env, ctx, blobKey(id, blob), `${blobKey(id, blob)}@${file.created_at}`, headers));
+    return res || fail(404, "no such file");
+  }
+  const res = await serve(req, env, ctx, share.manifest_key, share.manifest_key, headers);
+  if (!res) return fail(404, "no such version");
+  // A view is the snapshot fetched. Counted exactly while few; past that, sampled.
+  if (share.views < EXACT_VIEWS) await env.DB.prepare("UPDATE shares SET views = views + 1 WHERE id = ?").bind(id).run();
+  else if (Math.random() * VIEW_SAMPLE < 1)
+    await env.DB.prepare("UPDATE shares SET views = views + ? WHERE id = ?").bind(VIEW_SAMPLE, id).run();
+  return res;
 }
 
 async function ownerRoutes(req: Request, env: Env, id: string | null, op: string | null, blob?: string) {
@@ -314,18 +534,16 @@ async function ownerRoutes(req: Request, env: Env, id: string | null, op: string
       )
         .bind(user.id)
         .all<ShareRow>();
-      const shares = await Promise.all(
-        results.map(async (s) => ({
+      const shares = results.map((s) => ({
           id: s.id,
           version: s.version,
-          bytes: await shareBytes(env, s.id),
+          bytes: shareBytes(s),
           views: s.views,
           createdAt: s.created_at,
           updatedAt: s.updated_at,
           expiresAt: s.expires_at,
           disabled: s.disabled_at !== null,
-        }))
-      );
+        }));
       return json({ shares });
     }
     if (req.method !== "POST") return fail(405, "method not allowed");
@@ -335,9 +553,15 @@ async function ownerRoutes(req: Request, env: Env, id: string | null, op: string
       .bind(user.id)
       .first<{ n: number }>();
     if ((count?.n ?? 0) >= MAX_SHARES) return fail(429, `You can have up to ${MAX_SHARES} shared links. Stop sharing one to make another.`);
+    const now = Date.now();
+    // Making and stopping links in a loop would pile up a year of stopped records.
+    const made = await env.DB.prepare("SELECT count(*) AS n FROM shares WHERE owner_id = ? AND created_at > ?")
+      .bind(user.id, now - DAY_MS)
+      .first<{ n: number }>();
+    if ((made?.n ?? 0) >= MAX_NEW_SHARES_PER_DAY)
+      return fail(429, `You can make up to ${MAX_NEW_SHARES_PER_DAY} new shared links a day. Try again tomorrow.`);
     const bytes = crypto.getRandomValues(new Uint8Array(16));
     const newId = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-    const now = Date.now();
     await env.DB.prepare("INSERT INTO shares (id, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?)")
       .bind(newId, user.id, now, now)
       .run();
@@ -397,15 +621,33 @@ async function ownerRoutes(req: Request, env: Env, id: string | null, op: string
     const keep = body.live;
     if (!Array.isArray(keep) || keep.length > 200_000 || !keep.every((x) => typeof x === "string" && BLOB_RE.test(x)))
       return fail(400, "bad live list");
+    // It reads every file row of the link, so it counts as an upload.
+    if (!(await uploadAllowed(env, user.id))) return fail(429, UPLOADS_TODAY);
     const keepSet = new Set(keep as string[]);
-    const { results } = await env.DB.prepare("SELECT id FROM share_blobs WHERE share_id = ? AND created_at < ?")
-      .bind(id, Date.now() - SHARE_SWEEP_GRACE_MS)
+    const cutoff = Date.now() - SHARE_SWEEP_GRACE_MS;
+    // Files being uploaded right now stay, like young ones.
+    const { results } = await env.DB.prepare(
+      `SELECT id FROM share_blobs WHERE share_id = ?1 AND created_at < ?2
+         AND id NOT IN (SELECT blob FROM share_uploads WHERE share_id = ?1 AND blob IS NOT NULL)`
+    )
+      .bind(id, cutoff)
       .all<{ id: string }>();
     const gone = results.map((r) => r.id).filter((x) => !keepSet.has(x));
-    for (let i = 0; i < gone.length; i += 500) {
-      const part = gone.slice(i, i + 500);
+    for (let i = 0; i < gone.length; i += IN_BATCH) {
+      const part = gone.slice(i, i + IN_BATCH);
       await env.BLOBS.delete(part.map((b) => blobKey(id, b)));
-      await env.DB.batch(part.map((b) => env.DB.prepare("DELETE FROM share_blobs WHERE share_id = ? AND id = ?").bind(id, b)));
+      // Only rows still as old as when they were picked: a file uploaded again
+      // meanwhile keeps its row (and stays counted), so storage never holds a
+      // file no row counts.
+      const these = `share_id = ?1 AND created_at < ?2 AND id IN (${part.map((_, j) => `?${j + 3}`).join(",")})`;
+      // The totals drop by exactly the rows deleted, in the same transaction.
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE shares SET blob_bytes = blob_bytes - coalesce((SELECT sum(size) FROM share_blobs WHERE ${these}), 0),
+             blob_count = blob_count - (SELECT count(*) FROM share_blobs WHERE ${these}) WHERE id = ?1`
+        ).bind(id, cutoff, ...part),
+        env.DB.prepare(`DELETE FROM share_blobs WHERE ${these}`).bind(id, cutoff, ...part),
+      ]);
     }
     return json({ removed: gone.length });
   }
@@ -419,15 +661,45 @@ async function ownerRoutes(req: Request, env: Env, id: string | null, op: string
     const prior = await env.DB.prepare("SELECT size FROM share_blobs WHERE share_id = ? AND id = ?")
       .bind(id, blob)
       .first<{ size: number }>();
-    if (!(await fits(env, user, ent.limitBytes, id, size - (prior?.size ?? 0)))) return fail(413, "storage full");
-    const stored = await store(env, req, blobKey(id, blob), size);
-    if (!stored) return fail(502, "upload didn't complete");
-    await env.DB.prepare(
-      "INSERT INTO share_blobs (share_id, id, size, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (share_id, id) DO UPDATE SET size = excluded.size, created_at = excluded.created_at"
-    )
-      .bind(id, blob, stored.size, Date.now())
-      .run();
-    return json({ ok: true });
+    if (!prior && share.blob_count >= MAX_SHARE_FILES)
+      return fail(413, `A shared notebook can hold up to ${MAX_SHARE_FILES.toLocaleString("en-US")} files.`);
+    const key = blobKey(id, blob);
+    const token = await reserve(env, user, ent.limitBytes, share, key, blob, size);
+    if (!token) return fail(413, "storage full");
+    if (!(await uploadAllowed(env, user.id))) {
+      await release(env, token);
+      return fail(429, UPLOADS_TODAY);
+    }
+    const stored = await store(env, req, key, size);
+    if (!stored) {
+      await release(env, token);
+      return fail(502, "upload didn't complete");
+    }
+    // One transaction: record the file and give back the reservation.
+    const results = await env.DB.batch([
+      ...recordFile(env, id, blob, stored.size, stored.uploaded.getTime(), token),
+      env.DB.prepare("DELETE FROM share_uploads WHERE token = ?").bind(token),
+    ]);
+    const recorded = results[1].meta.changes === 1;
+    const held = results[3].meta.changes === 1;
+    if (held && recorded) return json({ ok: true });
+    const now = await getShare(env, id);
+    if (!now || now.stopped_at !== null) {
+      // Stopped while the file came in: it mustn't stay behind.
+      await env.BLOBS.delete(key);
+      return fail(404, "no such share");
+    }
+    // Let in, not recorded, link in use: a copy R2 stored later is the counted one.
+    if (held) return json({ ok: true });
+    // Outlived its reservation (the sweep settled it as abandoned). Counted
+    // after all if the sweep found this copy; otherwise it mustn't stay.
+    const counted = await env.DB.prepare("SELECT uploaded_at FROM share_blobs WHERE share_id = ? AND id = ?")
+      .bind(id, blob)
+      .first<{ uploaded_at: number }>();
+    if (counted?.uploaded_at === stored.uploaded.getTime()) return json({ ok: true });
+    const current = await env.BLOBS.head(key);
+    if (current && current.etag === stored.etag && current.uploaded.getTime() === stored.uploaded.getTime()) await env.BLOBS.delete(key);
+    return fail(502, "upload didn't complete");
   }
 
   // op === "manifest"
@@ -435,19 +707,31 @@ async function ownerRoutes(req: Request, env: Env, id: string | null, op: string
   if (!Number.isSafeInteger(expect) || expect < 0) return fail(400, "bad expect");
   if (expect !== share.version) return json({ error: "the link changed", version: share.version }, 409);
   // The old version stays until the new one is in place, so both count meanwhile.
-  if (!(await fits(env, user, ent.limitBytes, id, size))) return fail(413, "storage full");
   const next = expect + 1;
   const key = newManifestKey(id, next);
+  const token = await reserve(env, user, ent.limitBytes, share, key, null, size);
+  if (!token) return fail(413, "storage full");
+  if (!(await uploadAllowed(env, user.id))) {
+    await release(env, token);
+    return fail(429, UPLOADS_TODAY);
+  }
   const stored = await store(env, req, key, size);
-  if (!stored) return fail(502, "upload didn't complete");
-  const moved = await env.DB.prepare(
-    "UPDATE shares SET version = ?, manifest_key = ?, manifest_bytes = ?, updated_at = ? WHERE id = ? AND version = ?"
-  )
-    .bind(next, key, stored.size, Date.now(), id, expect)
-    .run();
+  if (!stored) {
+    await release(env, token);
+    return fail(502, "upload didn't complete");
+  }
+  const [moved, held] = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE shares SET version = ?, manifest_key = ?, manifest_bytes = ?, updated_at = ?
+       WHERE id = ? AND version = ? AND stopped_at IS NULL AND EXISTS (SELECT 1 FROM share_uploads WHERE token = ?)`
+    ).bind(next, key, stored.size, Date.now(), id, expect, token),
+    env.DB.prepare("DELETE FROM share_uploads WHERE token = ?").bind(token),
+  ]);
   if (moved.meta.changes !== 1) {
-    // Another device published first; its version stays.
+    // Another device published first (its version stays), or this upload
+    // outlived its reservation. Each version has its own object: delete it.
     await env.BLOBS.delete(key);
+    if (held.meta.changes !== 1) return fail(502, "upload didn't complete");
     const now = await getShare(env, id);
     return json({ error: "the link changed", version: now?.version ?? 0 }, 409);
   }

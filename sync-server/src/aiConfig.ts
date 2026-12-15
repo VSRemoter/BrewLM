@@ -122,14 +122,14 @@ export const AI_ESTIMATES = {
   images: 0.01, // Recraft V4.1 Flash, $0.007
 } as const;
 
-/** Monthly AI allowance per plan, in dollars of OpenRouter credit. */
-export const AI_MONTHLY: Record<string, number> = { pro: 4, max: 10 };
+/** Monthly AI allowance per plan, in dollars of OpenRouter credit (pro = AI Tall, max = AI Latte). */
+export const AI_MONTHLY: Record<string, number> = { pro: 4, max: 7 };
 /** During a plan's (card-backed) Polar trial, whatever the plan. */
 export const AI_TRIAL = 0.5;
-/** What one AI top-up (POLAR_PRODUCT_AI_TOPUP, sold for $7) adds. Unused top-ups carry over while the plan lasts. */
-export const AI_TOPUP_CREDIT = 5;
+/** What one AI top-up (POLAR_PRODUCT_AI_TOPUP, sold for $5) adds. Unused top-ups carry over while the plan lasts. */
+export const AI_TOPUP_CREDIT = 3;
 /** What the top-up sells for, in US dollars. Refund quotes value AI used at this rate (AI_TOPUP_PRICE / AI_TOPUP_CREDIT). */
-export const AI_TOPUP_PRICE = 7;
+export const AI_TOPUP_PRICE = 5;
 
 /**
  * The slow start: for its first AI_RAMP_DAYS, an account's first paid plan
@@ -139,6 +139,6 @@ export const AI_TOPUP_PRICE = 7;
  */
 export const AI_RAMP_SHARE = 0.25;
 export const AI_RAMP_DAYS = 7;
-/** Top-ups open this many days after the first paid plan started, at most AI_TOPUPS_PER_MONTH a month (UTC). */
-export const AI_TOPUP_WAIT_DAYS = 30;
+/** Top-ups open this many days after the first paid plan started, at most AI_TOPUPS_PER_MONTH in one AI month (ai.ts cycles). */
+export const AI_TOPUP_WAIT_DAYS = 7;
 export const AI_TOPUPS_PER_MONTH = 2;

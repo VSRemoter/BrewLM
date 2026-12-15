@@ -40,7 +40,7 @@ export function useAiAccess(): { status: SyncStatus; access: Access } {
   return { status, access };
 }
 
-/** Whether to show BrewLM AI and the Pro and Max plans (the server's for-sale switch), kept current. */
+/** Whether to show BrewLM AI and the AI Tall and AI Latte plans (the server's for-sale switch), kept current. */
 export function useAiOffered(): boolean {
   const { status } = useAiAccess();
   const [forSale, setForSale] = useState(aiConfigNow().forSale === true);
@@ -132,11 +132,11 @@ export function BrewLmAiStatusRow() {
 
   let desc: string;
   if (access === "off") desc = "This build has no BrewLM account server, so BrewLM AI isn't available. Pick another provider.";
-  else if (access === "signed-out") desc = "Sign in under Settings → Sync to use it. It's included with the Pro and Max plans.";
+  else if (access === "signed-out") desc = "Sign in under Settings → Sync to use it. It's included with the AI Tall and AI Latte plans.";
   else if (access === "no-plan")
-    desc = `Included with the Pro and Max plans; you're on ${status.account?.plan === "trial" ? "the free trial" : "a plan without it"}. Choose Pro or Max in Settings → Sync, or pick another provider with your own key.`;
+    desc = `Included with the AI Tall and AI Latte plans; you're on ${status.account?.plan === "trial" ? "the free trial" : "a plan without it"}. Choose AI Tall or AI Latte in Settings → Sync, or pick another provider with your own key.`;
   else if (usage?.paused) desc = "BrewLM AI is paused for a little while. Try again later, or use your own API key meanwhile.";
-  else if (!usage?.left) desc = `Included with your ${status.account?.plan === "max" ? "Max" : "Pro"} plan. No API key needed.`;
+  else if (!usage?.left) desc = `Included with your ${status.account?.plan === "max" ? "AI Latte" : "AI Tall"} plan. No API key needed.`;
   else {
     const left = 100 - Math.round(Math.min(1, Math.max(0, usage.usedFraction)) * 100);
     desc = usage.unlocksAt
@@ -169,7 +169,7 @@ export function BrewLmAiStatusRow() {
             </button>
           ) : access === "no-plan" ? (
             <>
-              <div className="text-[12px] font-medium text-warn">Needs Pro or Max</div>
+              <div className="text-[12px] font-medium text-warn">Needs AI Tall or AI Latte</div>
               <button
                 onClick={() => {
                   requestPlanPicker();
@@ -198,7 +198,7 @@ const RING_DANGER = 0.95;
 
 /**
  * The chat composer's usage ring: how much of this month's BrewLM AI a paying
- * Pro or Max subscriber has used, at a glance. Clicking it shows what's left,
+ * AI Tall or AI Latte subscriber has used, at a glance. Clicking it shows what's left,
  * when it refills, and a top-up. Hidden for everyone else (signed out, no plan,
  * the free trial) and while BrewLM AI is paused. `busy` is whether an answer
  * is being written: the numbers are refetched when it ends.
@@ -240,7 +240,7 @@ export function BrewLmUsageRing({ busy, onOpenSettings }: { busy: boolean; onOpe
   const left = 100 - used;
   const tone = fraction >= RING_DANGER ? "text-danger" : fraction >= RING_WARN ? "text-warn" : "text-accent";
   const bar = fraction >= RING_DANGER ? "bg-danger" : fraction >= RING_WARN ? "bg-warn" : "bg-accent";
-  const plan = status.account?.plan === "max" ? "Max" : "Pro";
+  const plan = status.account?.plan === "max" ? "AI Latte" : "AI Tall";
   const ramp = !!usage.unlocksAt;
   // The ring: r = 4.5 in a 12px box. A clearly visible full track with the share
   // used filled in from 12 o'clock, so it reads as a gauge, not a loading spinner.
@@ -295,7 +295,7 @@ export function BrewLmUsageRing({ busy, onOpenSettings }: { busy: boolean; onOpe
                 onOpenSettings();
               }}
               className="shrink-0 text-[10.5px] text-ink-3 underline-offset-2 transition-colors hover:text-ink-2 hover:underline"
-              title={`BrewLM AI ${plan}: usage and top-ups in Settings`}
+              title={`${plan}: BrewLM AI usage and top-ups in Settings`}
             >
               Usage details
             </button>
@@ -369,7 +369,7 @@ export function BrewLmTierRow({ settings, patch }: { settings: Settings; patch: 
 
 /**
  * Shown in place of an error when BrewLM AI refused a request: the month's
- * allowance is used up (top up, move to Max, or use your own key), or the
+ * allowance is used up (top up, move to AI Latte, or use your own key), or the
  * account has no plan with AI. `null` for any other error.
  */
 export function AiBlockedNotice({ message, onOpenSettings }: { message: string; onOpenSettings: () => void }) {
@@ -389,16 +389,16 @@ export function AiBlockedNotice({ message, onOpenSettings }: { message: string; 
   };
   const upgrade = async () => {
     const ok = await confirmAction({
-      title: "Move to Max?",
-      message: `Max has a bigger monthly BrewLM AI allowance and 100 GB of storage. It starts now: your card is charged the difference for the rest of this ${interval === "month" ? "month" : "year"}.`,
-      confirmLabel: "Move to Max",
+      title: "Move to AI Latte?",
+      message: `AI Latte has a bigger monthly BrewLM AI allowance and 50 GB of storage. It starts now: your card is charged the difference for the rest of this ${interval === "month" ? "month" : "year"}.`,
+      confirmLabel: "Move to AI Latte",
     });
     if (!ok) return;
     setBusy(true);
     setNote(null);
     try {
       await changePlan("max", interval);
-      setNote("You're on Max now. Your bigger allowance is ready in a few seconds — try again.");
+      setNote("You're on AI Latte now. Your bigger allowance is ready in a few seconds — try again.");
     } catch (e) {
       setNote(e instanceof Error ? e.message : String(e));
     } finally {
@@ -414,7 +414,7 @@ export function AiBlockedNotice({ message, onOpenSettings }: { message: string; 
           ? "You've used this month's BrewLM AI"
           : block === "ramp"
             ? "You've used this week's BrewLM AI"
-            : "BrewLM AI comes with Pro and Max"}
+            : "BrewLM AI comes with AI Tall and AI Latte"}
       </div>
       <div className="mt-0.5 text-ink-2">
         {block === "ramp"
@@ -423,9 +423,9 @@ export function AiBlockedNotice({ message, onOpenSettings }: { message: string; 
             }. Until then, you can use your own API key.`
           : block === "limit"
           ? `It refills ${usage ? resetsOn(usage.resetsAt) : "at the start of next month"}. To keep going now, add a top-up${
-              plan === "pro" ? ", move to Max for a bigger allowance," : ""
+              plan === "pro" ? ", move to AI Latte for a bigger allowance," : ""
             } or use your own API key.`
-          : "Choose Pro or Max in Settings → Sync for AI without an API key, or pick another provider with your own key."}
+          : "Choose AI Tall or AI Latte in Settings → Sync for AI without an API key, or pick another provider with your own key."}
       </div>
       <div className="mt-2 flex flex-wrap gap-1.5">
         {block === "limit" ? (
@@ -433,7 +433,7 @@ export function AiBlockedNotice({ message, onOpenSettings }: { message: string; 
             <TopupButton onError={setNote} />
             {plan === "pro" && (
               <button onClick={() => void upgrade()} disabled={busy} className={button}>
-                {busy ? "Switching…" : "Move to Max"}
+                {busy ? "Switching…" : "Move to AI Latte"}
               </button>
             )}
           </>

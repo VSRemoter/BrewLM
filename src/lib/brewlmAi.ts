@@ -1,5 +1,5 @@
 /**
- * BrewLM AI: AI included with the Pro and Max plans, no API key needed.
+ * BrewLM AI: AI included with the AI Tall and AI Latte plans (pro, max), no API key needed.
  *
  * Requests use OpenRouter's own format, but go to the sync server's proxy
  * (sync-server/src/ai.ts) with this device's BrewLM session instead of a key.
@@ -255,7 +255,8 @@ export interface AiCounts {
 export function aiBlock(message: string): "limit" | "ramp" | "plan" | null {
   if (/used this month's BrewLM AI/i.test(message)) return "limit";
   if (/rest unlocks on/i.test(message)) return "ramp";
-  if (/BrewLM AI comes with the Pro and Max plans/i.test(message)) return "plan";
+  // The plans were Pro and Max before December 2026; older servers still say so.
+  if (/BrewLM AI comes with the (Pro and Max|AI Tall and AI Latte) plans/i.test(message)) return "plan";
   return null;
 }
 
