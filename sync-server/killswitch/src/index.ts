@@ -22,6 +22,7 @@
  *   GET  /status    → { day, usd, parts, blocked }
  *   POST /block     block HOST now
  *   POST /unblock   lift the block
+ *   POST /test      send a test email (to check alerts arrive)
  *
  * Secrets: CF_API_TOKEN (Account Analytics: Read, and Zone WAF: Edit and
  * Zone: Read on the zone), KILLSWITCH_TOKEN, RESEND_API_KEY, REPORT_EMAIL.
@@ -177,7 +178,7 @@ async function mail(env: KillEnv, subject: string, text: string): Promise<void> 
     headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
     body: JSON.stringify({ from: env.EMAIL_FROM, to: env.REPORT_EMAIL, subject, text }),
   });
-  if (!res.ok) console.error(`kill switch email: Resend HTTP ${res.status}`);
+  if (!res.ok) throw new Error(`email: Resend HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
 }
 
 const money = (x: number) => `$${x.toFixed(2)}`;
@@ -247,6 +248,15 @@ export default {
       if (path === "/status" && req.method === "GET") return json({ ...(await usage(env)), blocked: await isBlocked(env) });
       if (path === "/block" && req.method === "POST") return json({ blocked: true, changed: await block(env) });
       if (path === "/unblock" && req.method === "POST") return json({ blocked: false, changed: await unblock(env) });
+      if (path === "/test" && req.method === "POST") {
+        const u = await usage(env);
+        await mail(
+          env,
+          "BrewLM kill switch: test email",
+          `This is a test from the BrewLM kill switch. Alerts reach you.\n\nCloudflare usage today (UTC): about ${money(u.usd)} at list price.\n${breakdown(u)}\n\nIt emails at ${money(Number(env.ALERT_USD) || 10)} a day and blocks ${env.HOST} at ${money(Number(env.KILL_USD) || 40)}.`
+        );
+        return json({ sent: !!(env.RESEND_API_KEY && env.REPORT_EMAIL) });
+      }
     } catch (e) {
       return json({ error: e instanceof Error ? e.message : String(e) }, 500);
     }
