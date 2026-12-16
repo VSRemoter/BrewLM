@@ -3,7 +3,7 @@
  *
  * - desktop.ts — the Tauri app: SQLite through plugin-sql, media files and
  *   sync writes in Rust, native dialogs, CORS-free HTTP.
- * - web.ts — a browser (the phone app): SQLite compiled to WebAssembly in a
+ * - web.ts — a browser (app.brewlm.com): SQLite compiled to WebAssembly in a
  *   worker, stored in the origin-private file system; media in Cache Storage
  *   served by a service worker; downloads and file inputs instead of dialogs.
  *

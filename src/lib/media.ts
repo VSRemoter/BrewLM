@@ -825,8 +825,7 @@ const attempted = new Set<string>();
 
 /**
  * Before retrieval: give unreadable sources their text. Covers media added
- * before this existed, media added while no suitable key was configured, and
- * YouTube links queued from the phone. Mutates the passed Source objects so
+ * before this existed, and media added while no suitable key was configured. Mutates the passed Source objects so
  * the caller's current prompt already sees the new text.
  */
 export async function ensureMediaText(sources: Source[], settings?: Settings): Promise<void> {

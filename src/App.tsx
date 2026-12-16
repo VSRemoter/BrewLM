@@ -1,8 +1,7 @@
-import { Settings as SettingsIcon, Share2, Smartphone } from "lucide-react";
+import { Settings as SettingsIcon, Share2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Home from "./components/Home";
 import NotebookView from "./components/NotebookView";
-import PairPhonePanel from "./components/PairPhonePanel";
 import ShareDialog from "./components/ShareDialog";
 import OpenLinkDialog from "./components/OpenLinkDialog";
 import QuickSwitcher from "./components/QuickSwitcher";
@@ -12,7 +11,6 @@ import { useBusyNotebooks } from "./lib/busy";
 import { closeTab, cycleTab, getTabs, openTab, pruneTabs, showTab, useTabs } from "./lib/tabs";
 import { NARROW, useMediaQuery } from "./lib/usePhone";
 import SettingsPage from "./components/settings/SettingsPage";
-import { startJobRunner } from "./lib/jobRunner";
 import { migrateMedia } from "./lib/mediaMigration";
 import { compactStoredEmbeddings } from "./lib/rag";
 import { getSyncStatus, onRemoteChanges, startSync } from "./lib/sync";
@@ -77,7 +75,6 @@ export default function App() {
   /** Phones and upright tablets: no tab strip, one notebook loaded at a time. */
   const narrow = useMediaQuery(NARROW);
   const [switcherOpen, setSwitcherOpen] = useState(false);
-  const [pairOpen, setPairOpen] = useState(false);
   /** Notebook whose Share dialog is open (tab strip button). */
   const [sharingId, setSharingId] = useState<string | null>(null);
   /** Opening someone's shared link: pasted (no `initial`) or from the web app's address. */
@@ -172,7 +169,6 @@ export default function App() {
       try {
         bootStep("Opening your library");
         await getDb();
-        startJobRunner(); // drains phone-queued chat/generate jobs
         bootStep("Loading settings");
         const s = await loadSettings();
         // Trash auto-empty (retention 0 = disabled).
@@ -323,11 +319,6 @@ export default function App() {
                       <Share2 size={15} strokeWidth={1.8} />
                     </IconButton>
                   )}
-                  {platform.kind === "desktop" && (
-                    <IconButton onClick={() => setPairOpen(true)} label="Pair your phone">
-                      <Smartphone size={15} strokeWidth={1.8} />
-                    </IconButton>
-                  )}
                   <IconButton onClick={() => setSettingsOpen(true)} label="Settings">
                     <SettingsIcon size={15} strokeWidth={1.8} />
                   </IconButton>
@@ -475,11 +466,6 @@ export default function App() {
             onCreate={(title) => void createAndOpen(title)}
             onClose={() => setSwitcherOpen(false)}
           />
-        )}
-        {pairOpen && (
-          <Modal title="Pair your phone" onClose={() => setPairOpen(false)}>
-            <PairPhonePanel />
-          </Modal>
         )}
         {linkDialog && (
           <OpenLinkDialog

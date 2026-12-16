@@ -1353,7 +1353,7 @@ export function onRemoteChanges(fn: (c: RemoteChanges) => void): () => void {
 
 /**
  * Tell open screens that rows changed outside them, as a pull from another
- * device does — Sync itself, and jobs the paired phone queued (jobRunner.ts).
+ * device does.
  */
 export function announceChanges(c: RemoteChanges): void {
   if (c.tables.size > 0) for (const fn of changeListeners) fn(c);

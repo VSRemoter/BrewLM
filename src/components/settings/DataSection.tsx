@@ -1,4 +1,3 @@
-import { invoke } from "@tauri-apps/api/core";
 import { Download, FolderOpen, Trash2, TriangleAlert, Upload } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
@@ -51,13 +50,6 @@ export default function DataSection({
   const confirmImport = async () => {
     setImportError(null);
     try {
-      // The Rust server holds the DB open while sharing — refuse the swap.
-      const share = await invoke<{ url: string | null } | null>("share_status").catch(() => null);
-      if (share) {
-        setImportOpen(false);
-        setImportError("Stop phone sharing first (Phone Pairing section), then import again.");
-        return;
-      }
       await importBackup(); // opens the picker; reloads the window on success
       setImportOpen(false);
     } catch (e) {

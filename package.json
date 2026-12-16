@@ -5,14 +5,14 @@
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
-    "dev": "node scripts/build-phone-render.mjs && vite",
+    "dev": "vite",
     "dev:web": "vite --mode web",
-    "build": "tsc && node scripts/build-phone-render.mjs && vite build",
+    "build": "tsc && vite build",
     "build:web": "tsc && vite build --mode web",
     "deploy:web": "npm run build:web && sync-server/node_modules/.bin/wrangler deploy --config web/wrangler.jsonc",
     "preview": "vite preview",
     "tauri": "tauri",
-    "postinstall": "node scripts/copy-excalidraw-fonts.mjs && node scripts/build-phone-render.mjs",
+    "postinstall": "node scripts/copy-excalidraw-fonts.mjs",
     "test": "vitest run",
     "notices": "node scripts/build-notices.mjs",
     "test-notebooks": "MAKE_TEST_NOTEBOOKS=test-notebooks vitest run src/lib/fixtures/writeTestNotebooks.test.ts"

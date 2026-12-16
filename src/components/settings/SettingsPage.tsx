@@ -10,7 +10,6 @@ import {
   RefreshCw,
   Search,
   Share2,
-  Smartphone,
   Sparkles,
   Wand2,
   X,
@@ -33,7 +32,6 @@ import type { Settings } from "../../lib/types";
 import type { UpdateInfo } from "../../lib/updates";
 import { platform } from "../../platform";
 import { usePhone } from "../../lib/usePhone";
-import PairPhonePanel from "../PairPhonePanel";
 import AboutSection from "./AboutSection";
 import AiModelSection from "./AiModelSection";
 import AppearanceSection from "./AppearanceSection";
@@ -53,7 +51,6 @@ const SECTIONS = [
   { id: "audio", icon: AudioLines, group: 1 },
   { id: "usage", icon: BarChart3, group: 1 },
   { id: "data", icon: Database, group: 2 },
-  { id: "phone", icon: Smartphone, group: 2 },
   { id: "sync", icon: RefreshCw, group: 2 },
   { id: "sharing", icon: Share2, group: 2 },
   { id: "about", icon: Info, group: 3 },
@@ -181,11 +178,10 @@ export default function SettingsPage({
   // Sync appears only in builds with a sync server configured (dev, for now).
   const syncAvailable = useSyncStatus().state !== "off";
   const sections = SECTIONS.filter(
-    // Phone Pairing serves the library from this computer, and local models
-    // run on it: desktop only.
+    // Local models run on this computer: desktop only.
     (s) =>
       ((s.id !== "sync" && s.id !== "sharing") || syncAvailable) &&
-      ((s.id !== "phone" && s.id !== "local") || platform.kind === "desktop")
+      (s.id !== "local" || platform.kind === "desktop")
   );
 
   // Settings search: an empty field leaves the page as it was.
@@ -423,16 +419,6 @@ export default function SettingsPage({
                 {section === "audio" && <AudioSection settings={settings} patch={patch} />}
                 {section === "usage" && <UsageSection />}
                 {section === "data" && <DataSection settings={settings} patch={patch} />}
-                {section === "phone" && (
-                  <div data-setting="phone-pairing">
-                    <h2 className="mb-3 text-[17px] font-semibold tracking-tight text-ink">
-                      Phone Pairing
-                    </h2>
-                    <div className="rounded-2xl border border-edge bg-panel px-4 py-3">
-                      <PairPhonePanel />
-                    </div>
-                  </div>
-                )}
                 {section === "sync" && <SyncSection />}
                 {section === "sharing" && <SharingSection />}
                 {section === "about" && (

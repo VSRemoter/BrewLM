@@ -59,11 +59,6 @@ jobs:
       - name: Frontend unit tests
         run: npm test
 
-      # The bundler wants the cloudflared sidecar for this platform to exist.
-      - name: Fetch sidecar binaries
-        shell: bash
-        run: bash scripts/fetch-sidecars.sh
-
       # And the whisper.cpp sidecar, for this runner's architecture only.
       - name: Build whisper.cpp sidecar
         shell: bash

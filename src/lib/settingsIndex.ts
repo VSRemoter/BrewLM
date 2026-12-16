@@ -15,7 +15,6 @@ export const SECTION_LABELS: Record<SettingsSectionId, string> = {
   audio: "Audio Voices",
   usage: "Usage & Cost",
   data: "Data & Storage",
-  phone: "Phone Pairing",
   sync: "Sync",
   sharing: "Sharing",
   about: "About & Updates",
@@ -147,8 +146,6 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   { id: "factory-reset", section: "data", label: "Factory reset", help: "Erase every notebook, source, chat and setting on this machine.", keywords: "delete erase wipe reset everything" },
   { id: "largest-items", section: "data", label: "Largest items", help: "The sources and recordings taking the most space.", keywords: "storage space disk size big files delete" },
 
-  // Phone Pairing
-  { id: "phone-pairing", section: "phone", label: "Pair a phone", help: "Open your library on your phone over your home network.", keywords: "phone mobile iphone android qr code wifi", desktop: true },
 
   // Sync
   { id: "sync-signin", section: "sync", label: "Sign in to Sync", help: "Free for 14 days. We'll email you a sign-in link.", keywords: "account login log in email" },

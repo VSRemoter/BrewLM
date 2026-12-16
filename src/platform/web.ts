@@ -1,4 +1,4 @@
-/** The browser build's platform — the phone app (see types.ts). */
+/** The browser build's platform (see types.ts). */
 import type { FileFilter, Platform, SqlDb, SqlResult } from "./types";
 import type { DbRequest } from "./webDbWorker";
 import { bootStep } from "../lib/boot";

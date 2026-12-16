@@ -4,7 +4,6 @@ import {
   MessageSquare,
   Settings as SettingsIcon,
   Share2,
-  Smartphone,
   Sparkles,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from "react";
@@ -66,7 +65,6 @@ import {
   type LayoutNode,
 } from "../lib/chatLayout";
 import { confirmAction } from "./ConfirmDialog";
-import PairPhonePanel from "./PairPhonePanel";
 import ShareDialog from "./ShareDialog";
 import SharedBanner from "./SharedBanner";
 import SourcesPanel from "./SourcesPanel";
@@ -74,7 +72,6 @@ import StudioPanel, { type StudioPanelHandle } from "./StudioPanel";
 import { IconButton, Modal } from "./ui";
 import { onRemoteChanges } from "../lib/sync";
 import { panelFor, useTour } from "../lib/tour";
-import { platform } from "../platform";
 import { NARROW, useMediaQuery } from "../lib/usePhone";
 import { LocalOnlyBadge, toggleLocalOnly, useLocalOnly } from "./LocalOnly";
 import { notebookTintStyle } from "../lib/notebookColors";
@@ -201,7 +198,6 @@ export default function NotebookView({
   onOpenNotebook: (id: string) => void;
 }) {
   const [sources, setSources] = useState<Source[]>([]);
-  const [pairOpen, setPairOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   /** Opened from someone's link: their sources and outputs can't be changed here. */
   const readOnly = !!notebook.share_id;
@@ -687,11 +683,6 @@ export default function NotebookView({
           <Share2 size={15} strokeWidth={1.8} />
         </IconButton>
       )}
-      {platform.kind === "desktop" && (
-        <IconButton onClick={() => setPairOpen(true)} label="Pair your phone">
-          <Smartphone size={15} strokeWidth={1.8} />
-        </IconButton>
-      )}
       <IconButton onClick={onOpenSettings} label="Settings">
         <SettingsIcon size={15} strokeWidth={1.8} />
       </IconButton>
@@ -912,12 +903,6 @@ export default function NotebookView({
     />
   );
 
-  const pairModal = pairOpen && (
-    <Modal title="Pair your phone" onClose={() => setPairOpen(false)}>
-      <PairPhonePanel />
-    </Modal>
-  );
-
   const sharedBanner = readOnly && (
     <SharedBanner
       notebook={notebook}
@@ -1048,7 +1033,6 @@ export default function NotebookView({
             <div className="-mx-5 -my-4 flex max-h-[60dvh] min-h-48 flex-col">{chatsPanel}</div>
           </Modal>
         )}
-        {pairModal}
         {shareModal}
         {citeModal}
         {selectAsk}
@@ -1060,7 +1044,6 @@ export default function NotebookView({
     <div data-notebook={notebook.id} className={`flex h-full flex-col${tintClass}`} style={tintStyle}>
       {!tabbed && header}
       {sharedBanner}
-      {pairModal}
       {shareModal}
       {citeModal}
       {selectAsk}

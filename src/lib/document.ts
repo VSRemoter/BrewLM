@@ -8,7 +8,7 @@
  * PowerPoint, JSON sheets with styles for Excel. That content is what's saved
  * (artifact.data, as DocumentData JSON), synced, shared and revised; the file
  * itself is built from it whenever someone downloads it (docfile/), on the
- * desktop, in the web app and on a paired phone alike.
+ * desktop and in the web app alike.
  *
  * The request is in charge: length, coverage, structure, wording and look
  * all follow it, and the prompts' own suggestions apply only where it says

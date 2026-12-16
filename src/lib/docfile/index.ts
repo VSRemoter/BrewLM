@@ -1,7 +1,7 @@
 /**
  * Office files from a document's content: Word, PowerPoint and Excel, written
  * here with no library beyond the zip the app already uses, so the same code
- * builds them on the desktop, in the web app and on a paired phone
+ * builds them on the desktop, and in the web app
  * (src/phone/docfile.ts). Loaded on first download (document.ts).
  */
 import type { DocumentData } from "../document";

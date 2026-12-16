@@ -70,9 +70,6 @@ export async function installUpdate(
       onProgress(total ? Math.min(1, done / total) : null);
     }
   });
-  // On Windows install() hands over to the installer and exits this process,
-  // so stop sharing (the cloudflared sidecar) before it does.
-  await invoke("stop_sharing");
   await update.install();
   await invoke("restart_app");
 }

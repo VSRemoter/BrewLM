@@ -2,7 +2,7 @@
  * Previews of a document's file, as HTML: slides drawn in the deck's look,
  * a Word document on its page in its fonts and colors, a sheet as a grid
  * with its cell styles and merges. The desktop and web app show these in
- * the Studio panel; the paired phone gets them from /assets/docfile.js. They
+ * the Studio panel. They
  * read the same looks (look.ts) as the file writers, so the preview is the
  * file.
  *

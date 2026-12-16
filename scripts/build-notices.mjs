@@ -102,7 +102,6 @@ function rustCrates() {
 function bundled() {
   const whisper = readdirSync("src-tauri/whisper-src").find((d) => d.startsWith("whisper.cpp-"));
   if (!whisper) throw new Error("whisper.cpp's source is missing: run scripts/build-whisper.sh first");
-  const cloudflared = /CLOUDFLARED_VERSION:-([\d.]+)/.exec(read("scripts/fetch-sidecars.sh"))[1];
   const gpl = read("scripts/licenses/GPL-3.0.txt");
   const ofl = read("scripts/licenses/OFL-1.1.txt");
   const font = (name, copyright) => ({ name, license: "OFL-1.1", author: copyright, texts: [ofl] });
@@ -114,15 +113,6 @@ function bundled() {
       author: "Jonathan Duddington, Reece H. Dunn and the eSpeak NG contributors",
       note: "Compiled to WebAssembly inside the phonemizer package, which the built-in voice uses. Build source: https://github.com/xenova/phonemizer.js",
       texts: [gpl],
-    },
-    {
-      name: "cloudflared",
-      version: cloudflared,
-      license: "Apache-2.0",
-      url: `https://github.com/cloudflare/cloudflared/tree/${cloudflared}`,
-      author: "Cloudflare, Inc.",
-      note: "A separate program in the desktop app. The Go libraries inside it, with their licenses, are in the vendor folder at the address above.",
-      texts: [read("scripts/licenses/Apache-2.0.txt")],
     },
     {
       name: "whisper.cpp and ggml",

@@ -21,6 +21,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+#[cfg(test)]
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use sha2::{Digest, Sha256};
 use tauri::{
@@ -96,6 +97,7 @@ pub fn put(dir: &Path, bytes: &[u8], ext: &str) -> Result<String, String> {
 
 /// Media bytes + mime for a stored value: a `brewblob:` ref, a `data:` URL, or
 /// (image library rows) raw base64 with the mime kept beside it.
+#[cfg(test)]
 pub fn load(dir: &Path, value: &str, raw_b64_mime: Option<&str>) -> Option<(String, Vec<u8>)> {
     let value = value.trim();
     if let Some(name) = value.strip_prefix(REF_PREFIX) {
@@ -115,17 +117,6 @@ pub fn load(dir: &Path, value: &str, raw_b64_mime: Option<&str>) -> Option<(Stri
     }
     let mime = raw_b64_mime?;
     Some((mime.to_string(), B64.decode(value).ok()?))
-}
-
-/// A `data:` URL for a stored value (the phone client embeds covers/images inline).
-pub fn to_data_url(dir: &Path, value: &str) -> String {
-    if !value.starts_with(REF_PREFIX) {
-        return value.to_string();
-    }
-    match load(dir, value, None) {
-        Some((mime, bytes)) => format!("data:{mime};base64,{}", B64.encode(bytes)),
-        None => String::new(),
-    }
 }
 
 /* -------------------------------- commands -------------------------------- */
@@ -396,7 +387,7 @@ pub fn serve(app: &tauri::AppHandle, request: &Request<Vec<u8>>) -> Response<Vec
             .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
     };
     let range = request.headers().get(header::RANGE).and_then(|v| v.to_str().ok());
-    match crate::server::parse_range(range, len) {
+    match parse_range(range, len) {
         Some((start, end)) => {
             let mut buf = vec![0u8; (end - start + 1) as usize];
             if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
@@ -416,6 +407,38 @@ pub fn serve(app: &tauri::AppHandle, request: &Request<Vec<u8>>) -> Response<Vec
             }
             base().status(StatusCode::OK).header(header::CONTENT_LENGTH, buf.len()).body(buf).unwrap()
         }
+    }
+}
+
+/// Parse an HTTP `Range` header for a body of `len` bytes.
+fn parse_range(h: Option<&str>, len: u64) -> Option<(u64, u64)> {
+    if len == 0 {
+        return None;
+    }
+    let h = h?.trim().strip_prefix("bytes=")?;
+    let first = h.split(',').next()?.trim();
+    let (a, b) = first.split_once('-')?;
+    if a.trim().is_empty() {
+        let n: u64 = b.trim().parse().ok()?;
+        if n == 0 {
+            return None;
+        }
+        let start = len.saturating_sub(n);
+        Some((start, len - 1))
+    } else {
+        let start: u64 = a.trim().parse().ok()?;
+        if start >= len {
+            return None;
+        }
+        let end = if b.trim().is_empty() {
+            len - 1
+        } else {
+            b.trim().parse::<u64>().ok()?.min(len - 1)
+        };
+        if end < start {
+            return None;
+        }
+        Some((start, end))
     }
 }
 
@@ -508,5 +531,20 @@ mod tests {
         restore_zip(dst.path(), &zip_path).unwrap();
         assert_eq!(std::fs::read(dst.path().join("brewlm.db")).unwrap(), b"db-bytes");
         assert!(load(&dst.path().join("blobs"), &r, None).is_some());
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::parse_range;
+    #[test]
+    fn parses_ranges() {
+        assert_eq!(parse_range(Some("bytes=0-99"), 1000), Some((0, 99)));
+        assert_eq!(parse_range(Some("bytes=10-"), 1000), Some((10, 999)));
+        assert_eq!(parse_range(Some("bytes=-25"), 1000), Some((975, 999)));
+        assert_eq!(parse_range(Some("bytes=500-9999"), 1000), Some((500, 999)));
+        assert_eq!(parse_range(None, 1000), None);
+        assert_eq!(parse_range(Some("bytes=1000-"), 1000), None);
+        assert_eq!(parse_range(Some("garbage"), 1000), None);
     }
 }
