@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   AI_TIERS,
   aiBlock,
@@ -192,18 +192,58 @@ export function BrewLmAiStatusRow() {
   );
 }
 
-/** From this share of the allowance used, the ring turns amber; from the next, red. */
-const RING_WARN = 0.8;
-const RING_DANGER = 0.95;
+/** From this share of the allowance used, the cup turns amber; from the next, red. */
+const CUP_WARN = 0.8;
+const CUP_DANGER = 0.95;
 
 /**
- * The chat composer's usage ring: how much of this month's BrewLM AI a paying
+ * A coffee cup that fills from the bottom as the month's allowance is used:
+ * empty at 0%, brimming at 100%. The outline and a faint inside stay visible
+ * when it's empty, so it reads as a gauge. `tone` colours the coffee.
+ */
+function UsageCup({ fraction, tone }: { fraction: number; tone: string }) {
+  // A clip id that's valid inside url(#…): React's ids carry colons or guillemets.
+  const clip = `cup-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  // The inside of the cup, a little in from the outline.
+  const inside = "M3 5.3 L3.8 11.5 Q3.9 12.2 4.5 12.2 L8.9 12.2 Q9.5 12.2 9.6 11.5 L10.4 5.3 Z";
+  // A sliver shows as soon as anything is used, so 1% isn't an empty cup.
+  const level = fraction > 0 ? Math.max(0.08, fraction) : 0;
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+      <defs>
+        <clipPath id={clip}>
+          <path d={inside} />
+        </clipPath>
+      </defs>
+      <path d={inside} className="text-ink-3" fill="currentColor" fillOpacity="0.15" />
+      {/* The clip sits on the group: on the rect itself it would scale with the coffee. */}
+      <g clipPath={`url(#${clip})`}>
+        <rect
+          x="2.5"
+          y="5.3"
+          width="8.5"
+          height="6.9"
+          fill="currentColor"
+          className={`${tone} motion-safe:transition-transform motion-safe:duration-500`}
+          style={{ transform: `scaleY(${level})`, transformOrigin: "bottom", transformBox: "fill-box" }}
+        />
+      </g>
+      <g fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" strokeLinecap="round" className="text-ink-3">
+        <path d="M2.2 4.5 L3.1 11.9 Q3.25 12.9 4.2 12.9 L9.2 12.9 Q10.15 12.9 10.3 11.9 L11.2 4.5 Z" />
+        <path d="M10.95 6.6 H12 A1.8 1.8 0 0 1 12 10.2 H10.5" />
+      </g>
+    </svg>
+  );
+}
+
+/**
+ * The chat composer's usage cup: how much of this month's BrewLM AI a paying
  * AI Tall or AI Latte subscriber has used, at a glance. Clicking it shows what's left,
  * when it refills, and a top-up. Hidden for everyone else (signed out, no plan,
  * the free trial) and while BrewLM AI is paused. `busy` is whether an answer
  * is being written: the numbers are refetched when it ends.
  */
-export function BrewLmUsageRing({ busy, onOpenSettings }: { busy: boolean; onOpenSettings: () => void }) {
+export function BrewLmUsageCup({ busy, onOpenSettings }: { busy: boolean; onOpenSettings: () => void }) {
   const { status, access } = useAiAccess();
   // Refetch once each answer ends (busy true → false), not while it streams.
   const [answered, setAnswered] = useState(0);
@@ -238,14 +278,10 @@ export function BrewLmUsageRing({ busy, onOpenSettings }: { busy: boolean; onOpe
   const fraction = Math.min(1, Math.max(0, usage.usedFraction));
   const used = Math.round(fraction * 100);
   const left = 100 - used;
-  const tone = fraction >= RING_DANGER ? "text-danger" : fraction >= RING_WARN ? "text-warn" : "text-accent";
-  const bar = fraction >= RING_DANGER ? "bg-danger" : fraction >= RING_WARN ? "bg-warn" : "bg-accent";
+  const tone = fraction >= CUP_DANGER ? "text-danger" : fraction >= CUP_WARN ? "text-warn" : "text-accent";
+  const bar = fraction >= CUP_DANGER ? "bg-danger" : fraction >= CUP_WARN ? "bg-warn" : "bg-accent";
   const plan = status.account?.plan === "max" ? "AI Latte" : "AI Tall";
   const ramp = !!usage.unlocksAt;
-  // The ring: r = 4.5 in a 12px box. A clearly visible full track with the share
-  // used filled in from 12 o'clock, so it reads as a gauge, not a loading spinner.
-  const r = 4.5;
-  const around = 2 * Math.PI * r;
   const label = `BrewLM AI: ${left}% left${ramp ? " this week" : " this month"}`;
 
   return (
@@ -261,22 +297,7 @@ export function BrewLmUsageRing({ busy, onOpenSettings }: { busy: boolean; onOpe
         aria-expanded={open}
         title={label}
       >
-        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-          <circle cx="6" cy="6" r={r} fill="none" strokeWidth="1.75" className="text-ink-3" stroke="currentColor" strokeOpacity="0.35" />
-          {fraction > 0 && (
-            <circle
-              cx="6"
-              cy="6"
-              r={r}
-              fill="none"
-              strokeWidth="1.75"
-              stroke="currentColor"
-              className={tone}
-              strokeDasharray={`${Math.max(0.5, fraction * around)} ${around}`}
-              transform="rotate(-90 6 6)"
-            />
-          )}
-        </svg>
+        <UsageCup fraction={fraction} tone={tone} />
       </button>
       {open && (
         <span
@@ -303,7 +324,7 @@ export function BrewLmUsageRing({ busy, onOpenSettings }: { busy: boolean; onOpe
           <span className="mt-1.5 block h-1 overflow-hidden rounded-full bg-canvas">
             <span className={`block h-full rounded-full ${bar}`} style={{ width: `${Math.max(2, used)}%` }} />
           </span>
-          {fraction >= RING_WARN && usage.topupAdds && (
+          {fraction >= CUP_WARN && usage.topupAdds && (
             <span className="mt-1.5 block text-[11px] leading-snug text-warn">Running low. A top-up lasts until you use it.</span>
           )}
           <span className="mt-2 flex items-center justify-between gap-2">

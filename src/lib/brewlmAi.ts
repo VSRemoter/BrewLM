@@ -261,7 +261,7 @@ export function aiBlock(message: string): "limit" | "ramp" | "plan" | null {
 }
 
 /**
- * Dev builds only: preview the BrewLM AI usage ring and rows without a plan.
+ * Dev builds only: preview the BrewLM AI usage cup and rows without a plan.
  * `VITE_FAKE_AI_USAGE=0.86 npm run tauri dev` acts as a Pro subscriber who has
  * used 86% of the month (0–1). Release builds always ignore it.
  */
