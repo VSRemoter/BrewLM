@@ -91,7 +91,7 @@ export function costBudgets(env: Env) {
     trial: usd(env.COST_DAY_TRIAL_USD, 0.05),
     none: usd(env.COST_DAY_NONE_USD, 0.1),
     /** Everyone who views one account's shared links, together (charged to `pub:<owner>`). */
-    share: usd(env.COST_DAY_SHARE_USD, 0.25),
+    share: usd(env.COST_DAY_SHARE_USD, 0.01),
     /** Callers with no account (sign-in, wrong tokens), all together (`__anon__`). */
     anon: usd(env.COST_DAY_ANON_USD, 3),
     /** The cron jobs together (`__cron__`), and one run of one job at most. */
