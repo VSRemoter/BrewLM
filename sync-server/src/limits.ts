@@ -28,6 +28,11 @@ export const NEW_ACCOUNT_FACTOR = 2;
  * week, else 1. Never for a free trial (`trial`): trials cost nothing to make,
  * so each one's caps are what a run of throwaway accounts multiplies.
  */
+/** A new account's cost budget multiplier for its first week, trial or paid: room for a first sync. */
+export const FIRST_WEEK_COST_FACTOR = 3;
+export const costFactor = (user: { created_at: number }, now = Date.now()): number =>
+  now - user.created_at < NEW_ACCOUNT_DAYS * 86_400_000 ? FIRST_WEEK_COST_FACTOR : 1;
+
 export const capFactor = (user: { created_at: number; trial?: boolean }, now = Date.now()): number =>
   !user.trial && now - user.created_at < NEW_ACCOUNT_DAYS * 86_400_000 ? NEW_ACCOUNT_FACTOR : 1;
 
@@ -64,12 +69,13 @@ const over = new Map<string, string>();
  * and one request at most. The account's plan decides its day: "paid" for a
  * plan, "trial", or "none" (no plan: the library can still be downloaded).
  * Callers that don't know the plan get "paid", the most any account gets.
- * A paid account's first week doubles it (capFactor), for a first sync.
+ * Any account's first week triples it (costFactor), for a first sync.
  *
- * Real use is a small fraction of each: a whole first sync of 20,000 records
+ * A normal day costs well under a cent; a whole first sync of 20,000 records
  * and 3,000 files costs about $0.08. So the most one account can cost in a
- * month is about $18 on a paid plan (first week doubled), $3.50 on a trial, and
- * $3 without a plan, whatever a bug or a script makes it do.
+ * month is about $4.40 on a paid plan ($0.10 a day, first week tripled), about
+ * $1.75 for a whole trial, and $3 without a plan, whatever a bug or a script
+ * makes it do: below what a paid plan earns.
  */
 export type Tier = "paid" | "trial" | "none";
 
@@ -81,8 +87,8 @@ function usd(v: string | undefined, fallback: number): number {
 export function costBudgets(env: Env) {
   return {
     request: usd(env.COST_REQUEST_USD, 0.02),
-    paid: usd(env.COST_DAY_PAID_USD, 0.5),
-    trial: usd(env.COST_DAY_TRIAL_USD, 0.25),
+    paid: usd(env.COST_DAY_PAID_USD, 0.1),
+    trial: usd(env.COST_DAY_TRIAL_USD, 0.05),
     none: usd(env.COST_DAY_NONE_USD, 0.1),
     /** Everyone who views one account's shared links, together (charged to `pub:<owner>`). */
     share: usd(env.COST_DAY_SHARE_USD, 0.25),
@@ -180,7 +186,7 @@ export async function overLimit(
   if (over.get(userId) === day) return DAILY_LIMIT;
   if (!(await env.ACCOUNT_RATE.limit({ key: userId })).success) return SLOW_DOWN;
   const tier = (typeof user === "string" ? undefined : user.tier) ?? "paid";
-  if (!(await chargeTo(env, userId, costBudgets(env)[tier] * factor, now))) return DAILY_LIMIT;
+  if (!(await chargeTo(env, userId, costBudgets(env)[tier] * (typeof user === "string" ? 1 : costFactor(user, now)), now))) return DAILY_LIMIT;
   if (random() * SAMPLE >= 1) return null;
   const row = await env.DB.prepare(
     `INSERT INTO request_days (user_id, day, n) VALUES (?, ?, ?)
