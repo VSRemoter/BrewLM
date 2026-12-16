@@ -12,6 +12,10 @@
     -->
     <script>
       (function () {
+        // Run only in the app's sandbox: an opaque origin, framed. Anywhere
+        // else (another site framing it, opened on its own) stay inert, so
+        // nothing can run code as BrewLM's own origin through this page.
+        if (window.origin !== "null" || parent === window) return;
         var done = false;
         addEventListener("message", function (e) {
           var m = e.data;

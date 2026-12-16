@@ -147,6 +147,12 @@ async function serveMedia(request, url, clientId) {
     "accept-ranges": "bytes",
     // Content-addressed: a name's bytes never change.
     "cache-control": "public, max-age=31536000, immutable",
+    // Files come from other people's shared notebooks too. Opened on their
+    // own (a link straight to /_media/…svg), the sandbox keeps any script in
+    // them from running as app.brewlm.com; in <img>/<audio>/<video> they show
+    // as before. Cloudflare's _headers never apply to these answers.
+    "content-security-policy": "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox",
+    "x-content-type-options": "nosniff",
   };
   const blob = await hit.blob();
   const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get("range") || "");

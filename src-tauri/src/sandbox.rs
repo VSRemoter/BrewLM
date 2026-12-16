@@ -13,7 +13,7 @@ use tauri::http::{header, Request, Response};
 const SANDBOX_HTML: &str = include_str!("../../public/sandbox.html");
 
 /// Keep in step with `/sandbox` in public/_headers (src/lib/csp.test.ts checks).
-pub const SANDBOX_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'";
+pub const SANDBOX_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; sandbox allow-scripts; frame-ancestors 'self' https://app.brewlm.com tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420";
 
 pub fn serve(_request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
     Response::builder()
@@ -35,5 +35,7 @@ mod tests {
         assert!(String::from_utf8_lossy(res.body()).contains("brewlm-sandbox-ready"));
         let csp = res.headers().get("Content-Security-Policy").unwrap().to_str().unwrap();
         assert!(csp.contains("connect-src 'none'"));
+        assert!(csp.contains("sandbox allow-scripts"));
+        assert!(csp.contains("frame-ancestors"));
     }
 }

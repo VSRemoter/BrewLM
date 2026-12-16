@@ -4,6 +4,7 @@
 /*
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
+  Cross-Origin-Opener-Policy: same-origin
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
 
@@ -25,10 +26,14 @@
 # as /sandbox: Cloudflare redirects the .html name, and rules match the
 # path asked for). It has its own policy because a srcdoc frame would
 # inherit the app's, which blocks the page's inline scripts. The app frames
-# it, so it can't be DENY.
+# it, so it can't be DENY: frame-ancestors lets only BrewLM frame it (the web
+# app, the desktop app, and the desktop dev server). The policy's sandbox
+# directive keeps it in an opaque origin even if framed or opened without the
+# app's sandbox attribute, so no page can run code as app.brewlm.com through
+# it. Keep in step with SANDBOX_CSP in src-tauri/src/sandbox.rs.
 /sandbox
   ! X-Frame-Options
-  Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'
+  Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; sandbox allow-scripts; frame-ancestors 'self' https://app.brewlm.com tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420
   Cache-Control: no-cache
 
 # Checked on every launch so a new version is picked up straight away.
