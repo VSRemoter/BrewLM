@@ -22,7 +22,7 @@
  */
 import { isDisposableEmail } from "./disposable";
 import { sendSignInEmail } from "./email";
-import { ipKey } from "./limits";
+import { ipKey, MAX_DEVICES } from "./limits";
 import { signupsPaused } from "./syncGuard";
 
 export const SIGN_IN_TTL_MS = 15 * 60 * 1000;
@@ -266,6 +266,13 @@ export async function pollSignIn(req: Request, env: Env): Promise<Response> {
   const session = randomToken();
   await env.DB.prepare("INSERT INTO sessions (token_hash, user_id, created_at, last_used_at) VALUES (?, ?, ?, ?)")
     .bind(await sha256(session), user.id, now, now)
+    .run();
+  // At most MAX_DEVICES signed in: the device unused for longest is signed out.
+  await env.DB.prepare(
+    `DELETE FROM sessions WHERE user_id = ?1 AND token_hash NOT IN
+       (SELECT token_hash FROM sessions WHERE user_id = ?1 ORDER BY last_used_at DESC, created_at DESC LIMIT ?2)`
+  )
+    .bind(user.id, MAX_DEVICES)
     .run();
   return json({ status: "ok", session, email: user.email, vault: user.id });
 }

@@ -199,3 +199,6 @@ export async function overLimit(
 export async function sweepRequestDays(env: Env, now = Date.now()): Promise<void> {
   await env.DB.prepare("DELETE FROM request_days WHERE day < ?").bind(dayOf(now - KEEP_DAYS * 86_400_000)).run();
 }
+
+/** Devices one account can have signed in at once (a person's own plus a few shared). */
+export const MAX_DEVICES = 8;

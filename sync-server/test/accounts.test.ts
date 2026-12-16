@@ -531,3 +531,17 @@ describe("production safeguards", () => {
     expect((await call("/v1/me", { session })).status).toBe(401);
   });
 });
+
+describe("device limit", () => {
+  it("keeps at most 8 devices signed in, signing out the one unused longest", async () => {
+    const first = await signIn("devices@example.com");
+    // Make the first device the least recently used.
+    await env.DB.prepare("UPDATE sessions SET last_used_at = 1 WHERE token_hash = ?").bind(await sha256(first.session)).run();
+    const later: string[] = [];
+    for (let i = 0; i < 8; i++) later.push((await signIn("devices@example.com")).session);
+    const n = await env.DB.prepare("SELECT count(*) AS n FROM sessions WHERE user_id = ?").bind(first.vault).first<{ n: number }>();
+    expect(n!.n).toBe(8);
+    expect((await call("/v1/me", { session: first.session })).status).toBe(401);
+    for (const s of later) expect((await call("/v1/me", { session: s })).status).toBe(200);
+  });
+});
