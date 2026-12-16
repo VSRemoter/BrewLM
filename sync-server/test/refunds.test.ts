@@ -2,7 +2,7 @@ import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { sha256, type User } from "../src/auth";
-import { finishRefunds, inboxOf, refundOption, requestRefund, suggestRefund, suggestTopupRefunds } from "../src/refunds";
+import { finishRefunds, inboxOf, MAX_AUTO_REFUNDS_PER_DAY, refundOption, requestRefund, suggestRefund, suggestTopupRefunds } from "../src/refunds";
 
 const DAY = 86_400_000;
 const admin = { authorization: "Bearer admin-test-token" };
@@ -138,17 +138,47 @@ describe("the refund button", () => {
     expect((await suggestRefund(env, a.id))!.why).toMatch(/already had a full refund/);
   });
 
-  it("leaves it to the admin once half of a month's AI is used", async () => {
+  it("leaves yearly plans to the admin, suggesting a full refund", async () => {
+    const a = await account("refund-yearly");
+    await subscribe(a.id, "prod-pro-y");
+    await pay(a.id, "prod-pro-y", "order-yearly", 9999, 2);
+    expect((await me(a.session)).refund?.kind).toBe("ask");
+    expect(await suggestRefund(env, a.id)).toMatchObject({ cents: 9999, why: expect.stringMatching(/yearly plan/) });
+    expect((await post(a.session, "/v1/billing/refund")).body.result).toBe("asked");
+    expect(await calls("order-yearly")).toHaveLength(0);
+  });
+
+  it("leaves it to the admin once today's automatic refunds reach their limit", async () => {
+    const now = Date.now();
+    const fillers = [];
+    for (let i = 0; i < MAX_AUTO_REFUNDS_PER_DAY; i++) fillers.push((await account(`cap-filler-${i}`)).id);
+    const filler = fillers.map((id, i) =>
+      env.DB.prepare(
+        "INSERT INTO first_refunds (user_id, claimed_at, subscriptions, inbox, refunded_at, net_amount) VALUES (?, ?, '[]', ?, ?, 500)"
+      ).bind(id, now, `cap-filler-${i}@example.com`, now)
+    );
+    await env.DB.batch(filler);
+    const a = await account("refund-capped");
+    await subscribe(a.id, "prod-pro-m");
+    await pay(a.id, "prod-pro-m", "order-capped", 1200, 2);
+    expect((await me(a.session)).refund?.kind).toBe("ask");
+    expect(await suggestRefund(env, a.id)).toMatchObject({ cents: 1200, why: expect.stringMatching(/reached their limit/) });
+    expect((await post(a.session, "/v1/billing/refund")).body.result).toBe("asked");
+    expect(await calls("order-capped")).toHaveLength(0);
+    await env.DB.prepare("UPDATE first_refunds SET refunded_at = NULL WHERE user_id LIKE 'user-cap-filler-%'").run();
+  });
+
+  it("leaves it to the admin once a first week's AI is used", async () => {
     const a = await account("refund-heavy");
     await subscribe(a.id, "prod-pro-m");
     await pay(a.id, "prod-pro-m", "order-heavy", 1200, 2);
     const spend = (dollars: number) =>
       env.DB.prepare("UPDATE ai_accounts SET cap = 4, carried = ?, key_hash = NULL WHERE user_id = ?").bind(dollars, a.id).run();
-    await spend(1.99);
+    await spend(0.99);
     expect((await me(a.session)).refund?.kind).toBe("full");
-    await spend(2);
+    await spend(1);
     expect((await me(a.session)).refund?.kind).toBe("ask");
-    expect(await suggestRefund(env, a.id)).toMatchObject({ cents: 1200, why: expect.stringMatching(/used \$2\.00 of AI/) });
+    expect(await suggestRefund(env, a.id)).toMatchObject({ cents: 1200, why: expect.stringMatching(/used \$1\.00 of AI/) });
     expect((await post(a.session, "/v1/billing/refund")).body.result).toBe("asked");
     expect(await calls("order-heavy")).toHaveLength(0);
     expect((await me(a.session)).plan).toBe("pro");

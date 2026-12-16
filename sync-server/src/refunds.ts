@@ -7,9 +7,11 @@
  * The refund policy, kept simple so asking us is easier than asking the bank
  * (a dispute costs far more than any plan payment):
  * - Within REFUND_DAYS of an account's first plan payment, everything it paid
- *   for plans goes back in full and the plan ends at once. From AUTO_AI_SHARE
- *   of a month's AI on, the admin decides instead, so nobody drains the AI
- *   and gets the money back unseen.
+ *   for plans goes back in full and the plan ends at once. The admin decides
+ *   instead from AUTO_AI_SHARE of a month's AI on (a first week's whole
+ *   allowance, AI_RAMP_SHARE), for yearly plans (their fees are large), and
+ *   past MAX_AUTO_REFUNDS_PER_DAY automatic refunds a day across everyone,
+ *   so nobody drains the AI or cycles payments and gets the money back unseen.
  *   Once per person (one inbox, whatever aliases it signs up with), no
  *   approval needed.
  * - Anything else is emailed to the admin with a suggested amount
@@ -30,8 +32,10 @@ import { sendAdminEmail, sendUserEmail } from "./email";
 import { polar, PolarError } from "./polar";
 
 export const REFUND_DAYS = 14;
-/** The button refunds by itself only below this share of a month's AI allowance. */
-export const AUTO_AI_SHARE = 0.5;
+/** The button refunds by itself only below this share of a month's AI allowance: a first week's whole allowance (AI_RAMP_SHARE) goes to the admin. */
+export const AUTO_AI_SHARE = 0.25;
+/** Automatic refunds a UTC day, across every account; past it the admin decides. Real refunds never come this fast. */
+export const MAX_AUTO_REFUNDS_PER_DAY = 10;
 /** A renewal counts as barely used below this share of the month's AI. */
 const BARELY_USED = 0.1;
 const DAY = 86_400_000;
@@ -161,11 +165,18 @@ export async function refundOption(env: Env, userId: string, now = Date.now()): 
   if (await env.DB.prepare("SELECT 1 FROM refund_asks WHERE order_id = ? AND emailed_at IS NOT NULL").bind(latest.order_id).first())
     return { kind: "asked", until: null };
   const until = orders[0].paid_at + REFUND_DAYS * DAY;
-  if (had === null && now < until && !(await isBlocked(env, userId))) {
+  if (had === null && now < until && !orders.some((o) => o.interval === "year") && !(await autoRefundsSpent(env, now)) && !(await isBlocked(env, userId))) {
     const { spent, monthly } = await aiUse(env, userId, orders, now);
     if (monthly === 0 || spent < monthly * AUTO_AI_SHARE) return { kind: "full", until };
   }
   return { kind: "ask", until: null };
+}
+
+/** Has today (UTC) had its MAX_AUTO_REFUNDS_PER_DAY automatic refunds already? */
+async function autoRefundsSpent(env: Env, now: number): Promise<boolean> {
+  const day = Math.floor(now / DAY) * DAY;
+  const row = await env.DB.prepare("SELECT count(*) AS n FROM first_refunds WHERE refunded_at >= ?").bind(day).first<{ n: number }>();
+  return (row?.n ?? 0) >= MAX_AUTO_REFUNDS_PER_DAY;
 }
 
 /** POST /v1/billing/refund */
@@ -302,6 +313,13 @@ export async function suggestRefund(env: Env, userId: string, now = Date.now()):
         cents: left,
         why: `their first payment, less than ${REFUND_DAYS} days old, but they've used $${spent.toFixed(2)} of AI (a month's allowance is $${monthly.toFixed(2)}), so it wasn't refunded automatically. Refunding it in full is usually still cheaper than a dispute; say no if it looks like abuse.`,
       };
+    const reason = orders.some((o) => o.interval === "year")
+      ? "It's a yearly plan, so it comes to you"
+      : (await autoRefundsSpent(env, now))
+        ? `Today's automatic refunds reached their limit (${MAX_AUTO_REFUNDS_PER_DAY}), so it comes to you`
+        : null;
+    if (reason)
+      return { cents: left, why: `their first payment, less than ${REFUND_DAYS} days old: refund it in full. ${reason}; say no if it looks like abuse.` };
   }
   if (had === null && recent) {
     if (quote.interval === "year") return { cents: left, why: `a yearly payment less than ${REFUND_DAYS} days old: refund it in full` };
