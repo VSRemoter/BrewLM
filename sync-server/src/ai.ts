@@ -192,8 +192,11 @@ export async function reconcile(env: Env, userId: string, now = Date.now()): Pro
       continue; // someone else created it first
     }
 
-    // Back after the plan ended: a new payment, so a fresh cycle from the new billing day.
-    const restarted = row.monthly <= 0 && monthly > 0;
+    // Back after the plan ended with a new payment (the renewal date moved): a
+    // fresh cycle from the new billing day. Back within the same billing period
+    // (a failed payment that went through, a switch away and back) carries on
+    // with this cycle and what it already spent.
+    const restarted = row.monthly <= 0 && monthly > 0 && (row.anchor === null || Math.abs(billingDay - row.anchor) > DAY);
     if (now >= row.cycle_end || restarted) {
       // A new cycle: the old key retires with its cycle, and spending starts
       // over. Unused top-up credit (spent after the allowance) carries over.
@@ -266,6 +269,8 @@ export async function reconcile(env: Env, userId: string, now = Date.now()): Pro
     }
     let cap = row.cap + (monthly - row.monthly) * restOfCycle(row, now);
     if (lowering) cap = Math.max(cap, Math.min(row.cap, spent));
+    // Back within the same period: never more than a whole month, or than it had.
+    if (row.monthly <= 0) cap = Math.min(cap, Math.max(row.cap, monthly));
     const next = { monthly, cap: usd(cap), carried: usd(carried), ...key, ramp_until: rampUntil };
     if (!(await save(env, row, next, now))) continue;
     if (firstPaid) await markPaid(env, userId, now);
@@ -591,6 +596,19 @@ async function isBusy(res: Response): Promise<boolean> {
  * request is OpenRouter's own format, so the app only swaps the base URL and
  * sends its BrewLM session in place of a key. Streams pass straight through.
  */
+/** How long a refund's claim holds (refunds.ts): AI waits while it's being refunded. */
+export const REFUND_CLAIM_MS = 2 * 60_000;
+
+/** Is a plan refund going through, or done with the plan not ended yet? AI waits meanwhile. */
+async function refundUnderway(env: Env, userId: string, now: number): Promise<boolean> {
+  return !!(await env.DB.prepare(
+    `SELECT 1 AS b FROM first_refunds WHERE user_id = ?
+     AND ((refunded_at IS NULL AND claimed_at >= ?) OR (refunded_at IS NOT NULL AND ended_at IS NULL))`
+  )
+    .bind(userId, now - REFUND_CLAIM_MS)
+    .first());
+}
+
 async function proxy(req: Request, env: Env, user: User, endpoint: string, now = Date.now()): Promise<Response> {
   if (!PROXIED.has(endpoint)) return orFail(404, "BrewLM AI doesn't offer that.");
   if (Number(req.headers.get("content-length") ?? 0) > MAX_PROXY_BODY) return orFail(413, "That request is too large.");
@@ -613,6 +631,7 @@ async function proxy(req: Request, env: Env, user: User, endpoint: string, now =
   // The kill switch, and accounts BrewLM AI is turned off for (aiGuard.ts).
   if (await currentPause(env, now)) return orFail(503, PAUSED_MESSAGE);
   if (await isBlocked(env, user.id)) return orFail(403, BLOCKED_MESSAGE);
+  if (await refundUnderway(env, user.id, now)) return orFail(403, "BrewLM AI is off on this account while your plan is being refunded.");
   // OpenRouter's per-user id, for its abuse checks; the account id is opaque.
   if (endpoint === "chat/completions" || endpoint === "audio/transcriptions") body.user = user.id;
   // Who serves it, and the search engine (the config's prices assume both);

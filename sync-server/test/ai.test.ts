@@ -192,6 +192,28 @@ describe("BrewLM AI keys", () => {
     expect(kept?.plan_spent).toBeCloseTo(1.25, 4);
   });
 
+  it("carries on the same month, spending included, when AI comes back within the billing period", async () => {
+    const u = await account("comeback@example.com", "max");
+    await getKey(u.session);
+    const old = (await row(u.id))!;
+    await setUsage(old.key_hash!, AI_MONTHLY.max - 0.5);
+
+    // A failed payment that later goes through, then a switch away and back: no fresh allowance either time.
+    for (const away of [["max", "past_due"], ["sync", "active"]] as const) {
+      await subscribe(u.id, away[0], away[1]);
+      expect((await getKey(u.session)).status).toBe(402);
+      await subscribe(u.id, "max", "active");
+      expect((await getKey(u.session)).status).toBe(200);
+      const back = (await row(u.id))!;
+      expect(back.cycle).toBe(old.cycle);
+      expect(back.carried).toBeCloseTo(AI_MONTHLY.max - 0.5, 4);
+      expect(back.cap).toBeLessThanOrEqual(AI_MONTHLY.max + 1e-9);
+      const limit = (await orKeys()).find((k) => k.hash === back.key_hash)!.limit;
+      expect(limit).toBeLessThanOrEqual(0.5 + 1e-6);
+      await setUsage(back.key_hash!, 0);
+    }
+  });
+
   it("starts the month on the billing day: a plan bought late in the month gets a whole month", async () => {
     // Bought just now; Polar renews it a month from today (current_period_end).
     const renews = addMonthsClamped(Date.now(), 1);

@@ -3,6 +3,7 @@ import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { sha256, type User } from "../src/auth";
 import { finishRefunds, inboxOf, MAX_AUTO_REFUNDS_PER_DAY, refundOption, requestRefund, suggestRefund, suggestTopupRefunds } from "../src/refunds";
+import { AI_CONFIG } from "../src/aiConfig";
 
 const DAY = 86_400_000;
 const admin = { authorization: "Bearer admin-test-token" };
@@ -165,7 +166,65 @@ describe("the refund button", () => {
     expect(await suggestRefund(env, a.id)).toMatchObject({ cents: 1200, why: expect.stringMatching(/reached their limit/) });
     expect((await post(a.session, "/v1/billing/refund")).body.result).toBe("asked");
     expect(await calls("order-capped")).toHaveLength(0);
-    await env.DB.prepare("UPDATE first_refunds SET refunded_at = NULL WHERE user_id LIKE 'user-cap-filler-%'").run();
+    await env.DB.prepare("UPDATE first_refunds SET refunded_at = NULL, claimed_at = 0 WHERE user_id LIKE 'user-cap-filler-%'").run();
+  });
+
+  it("refunds one account of an inbox when several ask at the same moment", async () => {
+    const accts = [await account("same+1"), await account("same+2"), await account("same+3")];
+    for (const [i, a] of accts.entries()) {
+      await subscribe(a.id, "prod-pro-m");
+      await pay(a.id, "prod-pro-m", `order-same-${i}`, 1200, 2);
+    }
+    const results = await Promise.all(accts.map((a) => post(a.session, "/v1/billing/refund")));
+    expect(results.map((r) => r.body.result).sort()).toEqual(["asked", "asked", "refunded"]);
+    let refunded = 0;
+    for (let i = 0; i < accts.length; i++) refunded += (await calls(`order-same-${i}`)).filter((c) => c.path.includes("/v1/refunds")).length;
+    expect(refunded).toBe(1);
+  });
+
+  it("keeps to today's limit when the last automatic refunds are asked for at the same moment", async () => {
+    const now = Date.now();
+    // Today's real refunds from earlier tests count too: fill up to one short of the limit.
+    const today = await env.DB.prepare("SELECT count(*) AS n FROM first_refunds WHERE refunded_at >= ?")
+      .bind(Math.floor(now / DAY) * DAY)
+      .first<{ n: number }>();
+    const fillers = [];
+    for (let i = 0; i < MAX_AUTO_REFUNDS_PER_DAY - 1 - today!.n; i++) fillers.push((await account(`race-filler-${i}`)).id);
+    await env.DB.batch(
+      fillers.map((id, i) =>
+        env.DB.prepare(
+          "INSERT INTO first_refunds (user_id, claimed_at, subscriptions, inbox, refunded_at, net_amount) VALUES (?, ?, '[]', ?, ?, 500)"
+        ).bind(id, now, `race-filler-${i}@example.com`, now)
+      )
+    );
+    const a = await account("race-a");
+    const b = await account("race-b");
+    for (const [x, o] of [[a, "order-race-a"], [b, "order-race-b"]] as const) {
+      await subscribe(x.id, "prod-pro-m");
+      await pay(x.id, "prod-pro-m", o, 1200, 2);
+    }
+    try {
+      const results = await Promise.all([post(a.session, "/v1/billing/refund"), post(b.session, "/v1/billing/refund")]);
+      expect(results.map((r) => r.body.result).sort()).toEqual(["asked", "refunded"]);
+    } finally {
+      await env.DB.prepare("UPDATE first_refunds SET refunded_at = NULL, claimed_at = 0 WHERE user_id LIKE 'user-race-%'").run();
+    }
+  });
+
+  it("holds BrewLM AI off while a plan is being refunded", async () => {
+    const a = await account("refund-ai-hold");
+    await env.DB.prepare("INSERT INTO first_refunds (user_id, claimed_at, subscriptions, inbox) VALUES (?, ?, '[]', ?)")
+      .bind(a.id, Date.now(), inboxOf(a.email))
+      .run();
+    const res = await call("/v1/ai/openrouter/embeddings", {
+      method: "POST",
+      session: a.session,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: AI_CONFIG.roles.embedding.model, input: "hi", dimensions: 512 }),
+    });
+    expect(res.status).toBe(403);
+    expect(await res.text()).toMatch(/being refunded/);
+    await env.DB.prepare("UPDATE first_refunds SET claimed_at = 0 WHERE user_id = ?").bind(a.id).run();
   });
 
   it("leaves it to the admin once a first week's AI is used", async () => {

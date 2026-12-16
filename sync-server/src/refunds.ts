@@ -21,7 +21,7 @@
  * otherwise the next renewal would charge someone who was just refunded. If
  * ending it fails, the hourly cron tries again (finishRefunds).
  */
-import { planSpentSince, reconcile, topupLeft } from "./ai";
+import { planSpentSince, reconcile, REFUND_CLAIM_MS, topupLeft } from "./ai";
 import { AI_MONTHLY } from "./aiConfig";
 import { isBlocked, purchasesBlocked, PURCHASES_BLOCKED_MESSAGE } from "./aiGuard";
 import { inboxOf, type User } from "./auth";
@@ -39,8 +39,8 @@ export const MAX_AUTO_REFUNDS_PER_DAY = 10;
 /** A renewal counts as barely used below this share of the month's AI. */
 const BARELY_USED = 0.1;
 const DAY = 86_400_000;
-/** A second press within this long of the first waits for it. */
-const CLAIM_MS = 2 * 60_000;
+/** A second press within this long of the first waits for it (AI waits too, ai.ts). */
+const CLAIM_MS = REFUND_CLAIM_MS;
 const LIVE = "('active', 'trialing', 'past_due')";
 
 const json = (body: unknown, status = 200) =>
@@ -206,17 +206,37 @@ export async function requestRefund(env: Env, user: User, now = Date.now()): Pro
  * problem instead when Polar wouldn't, for the admin to sort out: the person
  * asking still gets an answer, and never a dead end.
  */
-async function refundInFull(env: Env, user: User, now: number): Promise<Response | { problem: string }> {
+async function refundInFull(env: Env, user: User, now: number): Promise<Response | { problem?: string }> {
+  // One statement, so requests at the same moment can't all pass: no other
+  // account of the same inbox refunded or being refunded, and today's
+  // automatic refunds (those under way included) under the limit.
   const claim = await env.DB.prepare(
-    `INSERT INTO first_refunds (user_id, claimed_at, subscriptions, inbox) VALUES (?1, ?2, ?3, ?5)
+    `INSERT INTO first_refunds (user_id, claimed_at, subscriptions, inbox)
+     SELECT ?1, ?2, ?3, ?5
+     WHERE NOT EXISTS (SELECT 1 FROM first_refunds WHERE inbox = ?5 AND user_id != ?1 AND (refunded_at IS NOT NULL OR claimed_at >= ?4))
+       AND (SELECT count(*) FROM first_refunds WHERE user_id != ?1 AND (refunded_at >= ?6 OR (refunded_at IS NULL AND claimed_at >= ?4))) < ?7
      ON CONFLICT (user_id) DO UPDATE SET claimed_at = ?2, subscriptions = ?3
      WHERE first_refunds.refunded_at IS NULL AND first_refunds.claimed_at < ?4`
   )
-    .bind(user.id, now, JSON.stringify(await liveSubscriptions(env, user.id)), now - CLAIM_MS, inboxOf(user.email))
+    .bind(user.id, now, JSON.stringify(await liveSubscriptions(env, user.id)), now - CLAIM_MS, inboxOf(user.email), Math.floor(now / DAY) * DAY, MAX_AUTO_REFUNDS_PER_DAY)
     .run();
-  if (claim.meta.changes === 0) return json({ error: "Your refund is already on its way. Give it a minute." }, 409);
+  if (claim.meta.changes === 0) {
+    const mine = await env.DB.prepare("SELECT 1 AS b FROM first_refunds WHERE user_id = ? AND refunded_at IS NULL AND claimed_at >= ?")
+      .bind(user.id, now - CLAIM_MS)
+      .first();
+    if (mine) return json({ error: "Your refund is already on its way. Give it a minute." }, 409);
+    return {}; // another account of theirs, or today's limit: the admin decides
+  }
 
   const orders = await planOrders(env, user.id);
+  // A second look at AI use now that the claim holds AI off (ai.ts): spending
+  // between the button's check and the claim can't slip through.
+  const use = await aiUse(env, user.id, orders, now).catch(() => null);
+  if (!use || (use.monthly > 0 && use.spent >= use.monthly * AUTO_AI_SHARE)) {
+    await env.DB.prepare("UPDATE first_refunds SET claimed_at = 0 WHERE user_id = ? AND refunded_at IS NULL").bind(user.id).run();
+    return {};
+  }
+
   let total = 0;
   try {
     for (const o of orders) {
