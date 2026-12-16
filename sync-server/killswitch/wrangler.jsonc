@@ -21,8 +21,8 @@
     // The whole account's Cloudflare usage per UTC day at list price (the
     // plan's included amounts ignored, so the real bill is lower): an email
     // at the alert; HOST blocked at the kill, until lifted by hand.
-    "ALERT_USD": "5",
-    "KILL_USD": "25",
+    "ALERT_USD": "3",
+    "KILL_USD": "8",
     "EMAIL_FROM": "BrewLM <signin@brewlm.com>"
   },
   "triggers": { "crons": ["*/10 * * * *"] },
