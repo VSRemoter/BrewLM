@@ -5,7 +5,7 @@
  * zone's other rules alone.
  */
 import { afterEach, describe, expect, it } from "vitest";
-import ks, { block, unblock, usage, watch } from "../killswitch/src/index";
+import ks, { block, guard, GUARD, unblock, usage, watch } from "../killswitch/src/index";
 
 type Rule = { id: string; description?: string; expression?: string; action?: string };
 const realFetch = globalThis.fetch;
@@ -136,5 +136,26 @@ describe("kill switch", () => {
     expect(cf.rules.map((r) => r.description)).toContain("brewlm-killswitch");
     // Admin routes need the token; without it they don't exist.
     expect((await ks.fetch(new Request("https://ks.test/status"), env)).status).toBe(404);
+  });
+});
+
+describe("kill switch guard", () => {
+  it("adds one rule blocking its own address without the secret, and keeps it in step", async () => {
+    const state = fakeCloudflare({ workers: 0, r2: [] });
+    const env = killEnv({ SELF_HOST: "killswitch.brewlm.com" });
+    expect(await guard(env)).toBe(true);
+    expect(await guard(env)).toBe(false);
+    const rules = state.rules.filter((r) => r.description === GUARD);
+    expect(rules).toHaveLength(1);
+    expect(rules[0].action).toBe("block");
+    expect(rules[0].expression).toContain('http.host eq "killswitch.brewlm.com"');
+    expect(rules[0].expression).toContain(`"Bearer ${"k".repeat(32)}"`);
+    // A new secret replaces the rule; the block rule and others are untouched.
+    expect(await guard(killEnv({ SELF_HOST: "killswitch.brewlm.com", KILLSWITCH_TOKEN: "n".repeat(32) }))).toBe(true);
+    expect(state.rules.filter((r) => r.description === GUARD)).toHaveLength(1);
+    expect(state.rules.some((r) => r.description === "someone else's rule")).toBe(true);
+    await block(env);
+    await unblock(env);
+    expect(state.rules.filter((r) => r.description === GUARD)).toHaveLength(1);
   });
 });

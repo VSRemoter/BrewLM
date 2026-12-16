@@ -32,6 +32,8 @@ interface KillEnv {
   ACCOUNT_ID: string;
   ZONE_NAME: string;
   HOST: string;
+  /** The kill switch's own address, on the zone so the firewall can guard it. */
+  SELF_HOST?: string;
   ALERT_USD: string;
   KILL_USD: string;
   EMAIL_FROM: string;
@@ -166,6 +168,30 @@ export async function unblock(env: KillEnv): Promise<boolean> {
   return rules.length > 0;
 }
 
+/**
+ * Requests to the kill switch's own address without its secret are blocked by
+ * the firewall, before they reach (and are billed as) a Worker request: a flood
+ * on it costs nothing. Added if missing; kept in step if the secret changes.
+ */
+export const GUARD = "brewlm-killswitch-guard";
+export async function guard(env: KillEnv): Promise<boolean> {
+  if (!env.SELF_HOST || !env.KILLSWITCH_TOKEN) return false;
+  if (!/^[A-Za-z0-9._-]+$/.test(env.KILLSWITCH_TOKEN)) throw new Error("KILLSWITCH_TOKEN must be letters and digits");
+  const t = env.KILLSWITCH_TOKEN;
+  const expression =
+    `(http.host eq "${env.SELF_HOST}" and not any(http.request.headers["authorization"][*] eq "Bearer ${t}")` +
+    ` and not any(http.request.headers["cf-webhook-auth"][*] eq "${t}"))`;
+  const zone = await zoneId(env);
+  const set = await entrypoint(env, zone);
+  const have = (set?.rules ?? []).filter((r) => r.description === GUARD) as { id: string; expression?: string }[];
+  if (have.length === 1 && have[0].expression === expression) return false;
+  for (const r of have) await cf(env, "DELETE", `/zones/${zone}/rulesets/${set!.id}/rules/${r.id}`);
+  const rule = { action: "block", expression, description: GUARD, enabled: true };
+  if (set) await cf(env, "POST", `/zones/${zone}/rulesets/${set.id}/rules`, rule);
+  else await cf(env, "PUT", `/zones/${zone}/rulesets/phases/${PHASE}/entrypoint`, { rules: [rule] });
+  return true;
+}
+
 /* ----------------------------------- mail ---------------------------------- */
 
 async function mail(env: KillEnv, subject: string, text: string): Promise<void> {
@@ -202,7 +228,7 @@ export async function watch(env: KillEnv, now = Date.now()): Promise<Usage & { b
       await mail(
         env,
         `BrewLM KILL SWITCH: ${env.HOST} blocked (${money(u.usd)} today)`,
-        `Cloudflare usage today (UTC) is about ${money(u.usd)} at list price, over KILL_USD (${money(killAt)}), so every request to ${env.HOST} is now blocked by a firewall rule before it reaches the Worker. Sync, shared links, sign-in and BrewLM AI are all off until you lift it.\n\n${breakdown(u)}\n\nFind out what happened first (the sync server's GET /v1/admin/sync shows who cost the most; the dashboard shows Cloudflare's own figures). To lift the block:\n  curl -X POST https://<this worker>/unblock -H "authorization: Bearer $KILLSWITCH_TOKEN"\nor delete the "${RULE}" rule in the dashboard: ${env.ZONE_NAME} → Security → WAF → Custom rules.`
+        `Cloudflare usage today (UTC) is about ${money(u.usd)} at list price, over KILL_USD (${money(killAt)}), so every request to ${env.HOST} is now blocked by a firewall rule before it reaches the Worker. Sync, shared links, sign-in and BrewLM AI are all off until you lift it.\n\n${breakdown(u)}\n\nFind out what happened first (the sync server's GET /v1/admin/sync shows who cost the most; the dashboard shows Cloudflare's own figures). To lift the block:\n  curl -X POST https://killswitch.brewlm.com/unblock -H "authorization: Bearer $KILLSWITCH_TOKEN"\nor delete the "${RULE}" rule in the dashboard: ${env.ZONE_NAME} → Security → WAF → Custom rules.`
       );
   } else if (u.usd >= alertAt && !(await env.STATE.get(`alert:${u.day}`))) {
     await env.STATE.put(`alert:${u.day}`, "1", { expirationTtl: 3 * 86_400 });
@@ -245,7 +271,8 @@ export default {
     if (!sameSecret(req.headers.get("authorization")?.replace(/^Bearer /, "") ?? null, env.KILLSWITCH_TOKEN))
       return json({ error: "not found" }, 404);
     try {
-      if (path === "/status" && req.method === "GET") return json({ ...(await usage(env)), blocked: await isBlocked(env) });
+      if (path === "/status" && req.method === "GET")
+        return json({ ...(await usage(env)), blocked: await isBlocked(env), guardAdded: await guard(env) });
       if (path === "/block" && req.method === "POST") return json({ blocked: true, changed: await block(env) });
       if (path === "/unblock" && req.method === "POST") return json({ blocked: false, changed: await unblock(env) });
       if (path === "/test" && req.method === "POST") {
@@ -263,6 +290,7 @@ export default {
     return json({ error: "not found" }, 404);
   },
   async scheduled(_event: ScheduledController, env: KillEnv, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(guard(env).catch((e) => console.error(`kill switch guard: ${e instanceof Error ? e.message : String(e)}`)));
     ctx.waitUntil(
       watch(env).then(
         (r) => console.log(`kill switch: ${money(r.usd)} today${r.blocked ? ", BLOCKED" : ""}${r.alerted ? ", alerted" : ""}`),
