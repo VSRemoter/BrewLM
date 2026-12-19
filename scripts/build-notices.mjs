@@ -10,7 +10,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 const OUT = "public/third-party-notices.txt";
-const LICENSE_FILE = /^(licen[sc]e|copying|notice|unlicense)/i;
+const LICENSE_FILE = /^(licen[sc]e|copying|notice|unlicense|ofl)/i;
 
 const read = (path) => readFileSync(path, "utf8").replace(/\r\n/g, "\n").trim();
 

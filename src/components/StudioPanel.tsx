@@ -601,7 +601,7 @@ const StudioPanel = forwardRef<
   };
 
   /**
-   * Document: a Word, PowerPoint, Excel or Markdown file written from the
+   * Document: a Word, PDF, PowerPoint, Excel or Markdown file written from the
    * user's request, grounded in the picked sources (or general knowledge when
    * none are picked). What's saved is the content; the file is built when
    * it's downloaded (document.ts).
@@ -1089,7 +1089,7 @@ const StudioPanel = forwardRef<
               <span className="text-[12.5px] font-semibold leading-none">Drawings</span>
               <span className="text-[11px] leading-tight text-ink-3">Sketch, write &amp; work problems</span>
             </div>
-            {/* Document — a Word, PowerPoint, Excel or Markdown file */}
+            {/* Document — a Word, PDF, PowerPoint, Excel or Markdown file */}
             <div
               role="button"
               tabIndex={0}
@@ -1111,7 +1111,7 @@ const StudioPanel = forwardRef<
                 {runningSpinner("document")}
               </span>
               <span className="text-[11px] leading-tight text-ink-3">
-                Word, PowerPoint, Excel or Markdown files
+                Word, PDF, PowerPoint, Excel or Markdown files
               </span>
             </div>
             {/* Interactive — an AI-built web page: app, animation, game, simulation… */}

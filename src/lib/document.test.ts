@@ -225,7 +225,9 @@ describe("document content", () => {
     expect(docFormatFrom("Excel")).toBe("xlsx");
     expect(docFormatFrom(".docx")).toBe("docx");
     expect(docFormatFrom("markdown")).toBe("md");
-    expect(docFormatFrom("pdf")).toBeNull();
+    expect(docFormatFrom("pdf")).toBe("pdf");
+    expect(docFormatFrom("LaTeX")).toBe("pdf");
+    expect(docFormatFrom("video")).toBeNull();
   });
 
   it("takes slides leniently: fences, prose, aliases and missing layouts", () => {

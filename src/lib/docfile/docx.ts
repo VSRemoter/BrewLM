@@ -177,6 +177,9 @@ export function buildDocx(markdown: string, opts: DocxOptions): Uint8Array {
           return para("", `<w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="${look.tableBorder}"/></w:pBdr>`);
         case "pagebreak":
           return pageBreak;
+        case "math":
+          // Only PDFs read math; shown as its TeX if it ever reaches Word.
+          return para(`<w:r>${textRuns(b.tex)}</w:r>`, '<w:pStyle w:val="CodeBlock"/>');
       }
     })
     .join("");

@@ -106,7 +106,7 @@ export interface Chat {
  * "drawing" is the user's own Excalidraw sketch — never sent to the AI.
  * "interactive" is an AI-written HTML page (animation, simulation or game),
  * shown in a sandboxed iframe.
- * "document" is a file the AI wrote: Word, PowerPoint, Excel or Markdown
+ * "document" is a file the AI wrote: Word, PDF, PowerPoint, Excel or Markdown
  * (DocumentData JSON; the file is built on download, see document.ts).
  */
 export type ArtifactKind =

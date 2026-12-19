@@ -117,7 +117,7 @@ const USAGE: Record<string, string> = {
   audio: "`/audio [solo] [deep-dive|brief|debate|critique] [short|standard|long] [optional focus]`",
   report: "`/report [summary|study-guide|briefing|faq|timeline|analysis|custom <instructions>]`",
   research: "`/research <topic>` — a topic is required",
-  document: "`/document [word|slides|excel|markdown] <what it should cover and do>` — say what the file is for",
+  document: "`/document [word|pdf|slides|excel|markdown] <what it should cover and do>` — say what the file is for",
 };
 
 /** A file's default name from what it should cover: its first clause, capitalized, cut at a word. */

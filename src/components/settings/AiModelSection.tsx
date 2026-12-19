@@ -661,7 +661,7 @@ export default function AiModelSection({
             desc={
               isLocal
                 ? `Ask in your own words for flashcards, a quiz, a mind map, a report or a document, and the AI sets it up. Nothing is made until you click Make it, and it makes one at most per message. Needs a model that can call tools and a window of at least ${tokens(MIN_WINDOW.study)} tokens; the Studio panel and commands like /quiz work with any model.`
-                : "Ask in your own words for flashcards, a quiz, a mind map, a report or a document (Word, PowerPoint, Excel or Markdown), and the AI sets it up. Nothing is made until you click Make it, and it makes one at most per message. Audio overviews and deep research stay in the Studio panel."
+                : "Ask in your own words for flashcards, a quiz, a mind map, a report or a document (Word, PDF, PowerPoint, Excel or Markdown), and the AI sets it up. Nothing is made until you click Make it, and it makes one at most per message. Audio overviews and deep research stay in the Studio panel."
             }
             alignTop
           >

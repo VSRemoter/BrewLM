@@ -357,6 +357,8 @@ export function docHtml(markdown: string, style?: DocStyle): string {
           return `<hr style="border:0;border-top:1px solid #${look.tableBorder};margin:0.8em 0">`;
         case "pagebreak":
           return pageBreak;
+        case "math":
+          return `<pre>${h(b.tex)}</pre>`;
       }
     })
     .join("");

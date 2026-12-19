@@ -292,7 +292,7 @@ export default function ArtifactView({
           )}
           {artifact.kind === "research" && <ResearchView data={artifact.data} />}
           {artifact.kind === "audio" && <AudioView id={artifact.id} title={artifact.title} data={artifact.data} />}
-          {artifact.kind === "document" && <DocumentView data={artifact.data} onDownload={download} />}
+          {artifact.kind === "document" && <DocumentView data={artifact.data} title={artifact.title} onDownload={download} />}
         </div>
       )}
       {(usage || storageLine) && (
@@ -899,10 +899,10 @@ function AudioView({ id, title, data }: { id: string; title: string; data: strin
  * A document's preview, drawn by the same code and in the same look as its
  * file (docfile/preview.ts): Word on its page in its fonts and colors,
  * slides in the deck's theme with their speaker notes, sheets with their
- * styles and formulas worked out. Markdown files show as formatted text.
- * Download saves the real file.
+ * styles and formulas worked out. PDFs show their real pages, typeset.
+ * Markdown files show as formatted text. Download saves the real file.
  */
-function DocumentView({ data, onDownload }: { data: string; onDownload: () => Promise<void> }) {
+function DocumentView({ data, title, onDownload }: { data: string; title: string; onDownload: () => Promise<void> }) {
   const doc = useMemo(() => parseDocument(data), [data]);
   const [saving, setSaving] = useState(false);
   if (!doc) return <ParseError />;
@@ -942,8 +942,71 @@ function DocumentView({ data, onDownload }: { data: string; onDownload: () => Pr
         <SheetsPreview doc={doc} />
       ) : doc.format === "docx" ? (
         <div className="text-[13.5px] text-black" dangerouslySetInnerHTML={{ __html: docHtml(doc.markdown ?? "", doc.style) }} />
+      ) : doc.format === "pdf" ? (
+        <PdfPreview doc={doc} title={title} />
       ) : (
         <div className="md text-[13.5px] leading-relaxed" dangerouslySetInnerHTML={{ __html: renderMarkdown(doc.markdown ?? "") }} />
+      )}
+    </div>
+  );
+}
+
+/** A PDF's pages as the file draws them: typeset here, then drawn by pdf.js. */
+function PdfPreview({ doc, title }: { doc: DocumentData; title: string }) {
+  const [pages, setPages] = useState<string[]>([]);
+  const [count, setCount] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let stop = false;
+    const urls: string[] = [];
+    setPages([]);
+    setCount(0);
+    setError(null);
+    // A short wait, so a document that's still changing isn't typeset at every step.
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const file = await documentFile(doc, title);
+          if (stop || typeof file.data === "string") return;
+          const { renderPdfPages } = await import("../lib/docfile/pdf/render");
+          await renderPdfPages(
+            file.data,
+            720,
+            (url, _i, n) => {
+              urls.push(url);
+              setCount(n);
+              setPages(urls.slice());
+            },
+            () => stop
+          );
+        } catch (e) {
+          if (!stop) setError(e instanceof Error ? e.message : String(e));
+        }
+      })();
+    }, 250);
+    return () => {
+      stop = true;
+      clearTimeout(timer);
+      urls.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [doc, title]);
+  if (error)
+    return (
+      <div className="flex flex-col gap-3">
+        <p className="rounded-lg bg-hover-soft px-3 py-2 text-[12px] text-ink-3">Couldn't draw the pages here ({error}). The text is below; Download still makes the PDF.</p>
+        <div className="md text-[13.5px] leading-relaxed" dangerouslySetInnerHTML={{ __html: renderMarkdown(doc.markdown ?? "") }} />
+      </div>
+    );
+  return (
+    <div className="flex flex-col items-center gap-4">
+      {pages.map((url, i) => (
+        <img key={url} src={url} alt={`Page ${i + 1} of ${count}`} className="w-full max-w-[720px] rounded-sm bg-white shadow-[0_1px_4px_rgba(0,0,0,0.18)]" />
+      ))}
+      {(!count || pages.length < count) && (
+        <span className="flex items-center gap-2 py-6 text-[12px] text-ink-3">
+          <Loader2 size={13} className="animate-spin" />
+          {count ? `Drawing page ${pages.length + 1} of ${count}…` : "Typesetting…"}
+        </span>
       )}
     </div>
   );

@@ -1,10 +1,11 @@
 /**
- * Document: the Studio tool that writes a file — a Word document, PowerPoint
- * slides, an Excel spreadsheet or a Markdown file — from the user's request
- * and their sources.
+ * Document: the Studio tool that writes a file — a Word document, a PDF,
+ * PowerPoint slides, an Excel spreadsheet or a Markdown file — from the
+ * user's request and their sources.
  *
  * The model writes content, not files: markdown (with an optional style
- * block) for Word, plain markdown for Markdown, JSON slides with a theme for
+ * block) for Word, the same plus LaTeX math for PDF (typeset by docfile/pdf),
+ * plain markdown for Markdown, JSON slides with a theme for
  * PowerPoint, JSON sheets with styles for Excel. That content is what's saved
  * (artifact.data, as DocumentData JSON), synced, shared and revised; the file
  * itself is built from it whenever someone downloads it (docfile/), on the
@@ -23,9 +24,9 @@ export type { Cell } from "./docfile/formula";
 export type { NumFormat } from "./docfile/numfmt";
 export type { Fill, Hex } from "./docfile/style";
 
-export type DocFormat = "docx" | "pptx" | "xlsx" | "md";
+export type DocFormat = "docx" | "pdf" | "pptx" | "xlsx" | "md";
 /** In the order the pickers show them. */
-export const DOC_FORMATS: DocFormat[] = ["docx", "pptx", "xlsx", "md"];
+export const DOC_FORMATS: DocFormat[] = ["docx", "pdf", "pptx", "xlsx", "md"];
 
 export const DOC_FORMAT_INFO: Record<
   DocFormat,
@@ -38,6 +39,14 @@ export const DOC_FORMAT_INFO: Record<
     ext: "docx",
     mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     desc: "A formatted document with headings, lists and tables",
+  },
+  pdf: {
+    label: "PDF",
+    long: "PDF document",
+    noun: "a PDF document",
+    ext: "pdf",
+    mime: "application/pdf",
+    desc: "A typeset document with LaTeX math, numbered equations and footnotes",
   },
   pptx: {
     label: "PowerPoint",
@@ -71,6 +80,7 @@ export const isDocFormat = (v: unknown): v is DocFormat => typeof v === "string"
 export function docFormatFrom(word: string): DocFormat | null {
   const w = word.trim().toLowerCase().replace(/^\./, "");
   if (["docx", "doc", "word", "worddoc"].includes(w)) return "docx";
+  if (["pdf", "latex", "tex", "typeset", "typesetted"].includes(w)) return "pdf";
   if (["pptx", "ppt", "powerpoint", "slides", "slide", "deck", "presentation", "keynote"].includes(w)) return "pptx";
   if (["xlsx", "xls", "excel", "spreadsheet", "sheet", "sheets", "csv", "table"].includes(w)) return "xlsx";
   if (["md", "markdown", "text", "txt"].includes(w)) return "md";
@@ -204,6 +214,16 @@ export interface DocStyle {
   pageNumbers?: boolean;
   /** The title (and a subtitle paragraph right after it) on a page of their own. */
   coverPage?: boolean;
+  /* PDF only. */
+  /** A table of contents after the title. */
+  toc?: boolean;
+  /** Sections numbered 1, 1.1, 1.1.1. */
+  numberSections?: boolean;
+  /** Paragraphs start with an indent instead of a gap between them. */
+  indent?: boolean;
+  /** Under the title. */
+  author?: string;
+  date?: string;
 }
 
 /* ------------------------------ excel: types ------------------------------ */
@@ -555,6 +575,11 @@ export function normalizeDocStyle(v: unknown): DocStyle | undefined {
     footer: str(o.footer, 300) || undefined,
     pageNumbers: bool(o.pageNumbers),
     coverPage: bool(o.coverPage ?? o.titlePage),
+    toc: bool(o.toc ?? o.tableOfContents ?? o.contents),
+    numberSections: bool(o.numberSections ?? o.numberedSections ?? o.numberHeadings),
+    indent: bool(o.indent ?? o.paragraphIndent),
+    author: str(o.author ?? o.authors, 300) || undefined,
+    date: str(o.date, 100) || undefined,
   });
   return Object.keys(s).length ? s : undefined;
 }
@@ -808,7 +833,7 @@ export function documentFromReply(format: DocFormat, prompt: string, raw: string
     return defined({ ...base, sheetStyle: book.style, sheets: book.sheets });
   }
   const cleaned = cleanMarkdown(raw);
-  const { style, markdown } = format === "docx" ? splitStyleBlock(cleaned) : { style: undefined, markdown: cleaned };
+  const { style, markdown } = format === "docx" || format === "pdf" ? splitStyleBlock(cleaned) : { style: undefined, markdown: cleaned };
   if (markdown.length < 30) throw new Error("The document came back empty — try again.");
   return defined({ ...base, markdown, style });
 }
@@ -828,7 +853,7 @@ export function parseDocument(data: string): DocumentData | null {
       return defined({ format: "xlsx" as const, prompt, sheetStyle: book.style, sheets: book.sheets });
     }
     if (typeof d.markdown !== "string") return null;
-    return defined({ format: d.format, prompt, markdown: d.markdown, style: d.format === "docx" ? normalizeDocStyle(d.style) : undefined });
+    return defined({ format: d.format, prompt, markdown: d.markdown, style: d.format === "docx" || d.format === "pdf" ? normalizeDocStyle(d.style) : undefined });
   } catch {
     return null;
   }
@@ -836,7 +861,7 @@ export function parseDocument(data: string): DocumentData | null {
 
 /** Just the format, for icons in lists (no full parse). */
 export function docFormatOf(data: string): DocFormat | null {
-  const m = /"format"\s*:\s*"(docx|pptx|xlsx|md)"/.exec(data.slice(0, 200));
+  const m = /"format"\s*:\s*"(docx|pdf|pptx|xlsx|md)"/.exec(data.slice(0, 200));
   if (m) return m[1] as DocFormat;
   try {
     const f = JSON.parse(data)?.format;
@@ -887,6 +912,26 @@ Colors are hex. "align" is left, center, right or justify; "paper" is letter or 
 Then the document: a # title, ## sections and ### subsections, paragraphs, bullet and numbered lists (nest them with two spaces), tables, > quotes, **bold**, *italic*, \`code\`, [links](https://…), --- for a horizontal line, and <!-- pagebreak --> to start a new page. For finer control you may also use <span style="color:#hex; background-color:#hex; font-size:14pt; font-family:Georgia">…</span>, <u>…</u>, <mark>…</mark>, <sup>…</sup>, <sub>…</sub>, and <p align="center">…</p> (or right, justify) around a paragraph. No other HTML, no images, no diagrams and no LaTeX: write math in plain text and Unicode (x², √, ≤).
 
 Defaults, for whatever the request leaves open: a structure that suits the purpose, and a tasteful look that fits the topic and audience (or no style block). ${REQUEST_WINS}
+Output ONLY the document (its style block first, if it has one), with no preface and no code fence around the whole thing.`,
+
+  pdf: `Write it as a complete markdown document with LaTeX math; it will be typeset into a PDF (in the style of a LaTeX article).
+
+To set its look, start with a style block holding one JSON object (every field optional; leave the block out for the classic LaTeX look — Computer Modern, justified text, black headings):
+\`\`\`style
+{"font": "Computer Modern", "headingFont": "Computer Modern", "size": 11, "text": "#000000", "heading": "#1E3A8A", "subheading": "#1E40AF", "accent": "#1E3A8A", "link": "#1E40AF",
+ "align": "justify", "titleAlign": "center", "lineSpacing": 1, "pageColor": "#FFFFFF", "paper": "letter", "orientation": "portrait", "margins": 1.1,
+ "author": "Author name", "date": "December 2026", "toc": false, "numberSections": false, "indent": false,
+ "tableHeader": "#1E3A8A", "tableHeaderText": "#FFFFFF", "tableStripe": "#F1F5F9", "tableBorder": "#CBD5E1",
+ "header": "Running header text", "footer": "Footer text", "pageNumbers": true, "coverPage": false}
+\`\`\`
+Fonts: "Computer Modern" (the LaTeX look, the default), "Source Serif" (a modern book serif), "Inter" (a clean sans-serif); other font names are matched to the closest of these. Colors are hex. "align" is justify (default), left, center or right; "paper" letter or a4; "margins" in inches. "author" and "date" go under the title. "toc": true adds a table of contents; "numberSections": true numbers sections 1, 1.1, 1.1.1; "indent": true starts paragraphs with an indent instead of a gap. Tables get clean LaTeX-style rules unless you set table colors. "coverPage": true puts the title, a subtitle paragraph right after it, the author and the date on a page of their own.
+
+Then the document: one # title, ## sections and ### subsections, paragraphs, bullet and numbered lists (nest them with two spaces; "- [ ] " and "- [x] " make checkboxes), tables, > quotes, **bold**, *italic*, \`code\`, [links](https://…), code blocks in \`\`\` fences, --- for a horizontal line, and <!-- pagebreak --> to start a new page. The same <span style="…">, <u>, <mark>, <sup>, <sub> and <p align="…"> as in Word files work too.
+Math is LaTeX, typeset as LaTeX would: inline as $...$, display on its own lines as $$...$$, or with environments — \\begin{equation}…\\end{equation} and \\begin{align}…\\end{align} are numbered (the starred forms aren't), \\label{eq:x} with \\eqref{eq:x} (also in the text) refers to them, and \\tag{…} sets a number. amsmath, amssymb, mathtools, cases, matrices, \\boxed, \\cancel, \\color, \\mathbb, \\mathcal, \\operatorname, chemistry with \\ce{H2O} (mhchem) and \\newcommand all work. Write a dollar sign as \\$.
+Footnotes: put [^1] in the text and "[^1]: the note" on its own line anywhere; they appear at the foot of the page.
+Callouts and theorem-style blocks are quotes whose first line names the kind: "> [!theorem] Pythagoras" (also lemma, proposition, corollary, definition, example, exercise, problem, remark, solution and proof — numbered and set like LaTeX's amsthm, a proof ending in □) or "> [!note]", "> [!tip]", "> [!important]", "> [!warning]", "> [!caution]" for colored boxes; the lines after it are the body and may hold lists and math. No images or diagrams.
+
+Defaults, for whatever the request leaves open: a structure that suits the purpose, and the classic LaTeX look (or a tasteful one that fits the topic and audience). ${REQUEST_WINS}
 Output ONLY the document (its style block first, if it has one), with no preface and no code fence around the whole thing.`,
 
   pptx: `Write the deck as one JSON object. Only "slides" is required; use whatever else the request calls for.
@@ -1084,7 +1129,7 @@ export function documentSummary(d: DocumentData): string {
 
 /* ---------------------------------- files --------------------------------- */
 
-/** The file to save: bytes for Office formats, text for Markdown. */
+/** The file to save: bytes for Office formats and PDF, text for Markdown. */
 export async function documentFile(
   d: DocumentData,
   title: string
@@ -1092,6 +1137,12 @@ export async function documentFile(
   const info = DOC_FORMAT_INFO[d.format];
   const filterName = info.long;
   if (d.format === "md") return { data: d.markdown ?? "", ext: info.ext, mime: info.mime, filterName };
+  if (d.format === "pdf") {
+    // Typeset on first use: the PDF engine and its fonts load only when someone makes one.
+    const { buildPdf } = await import("./docfile/pdf");
+    const { defaultPaper } = await import("./docfile/docx");
+    return { data: await buildPdf(d.markdown ?? "", { title, style: d.style, paper: defaultPaper() }), ext: info.ext, mime: info.mime, filterName };
+  }
   // The writers load on first use: most sessions never build a file.
   const { buildOfficeFile } = await import("./docfile");
   return { data: buildOfficeFile(d, title), ext: info.ext, mime: info.mime, filterName };

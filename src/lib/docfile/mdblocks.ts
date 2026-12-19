@@ -7,6 +7,11 @@
  * style="color/background/font-size/font-family/…">, <u>, <mark>, <sup>,
  * <sub>, and <p|div|center align="…"> for alignment. Anything else stays
  * text, and every style value is checked (style.ts) before it's used.
+ *
+ * PDFs (pdf/) also turn on `math`: LaTeX math inline ($…$, \(…\), $$…$$)
+ * and in its own block ($$…$$, \[…\], \begin{equation}…, ```math),
+ * footnotes ([^1] and their "[^1]: …" lines), and quotes read as blocks of
+ * their own, with GitHub-style callouts ("> [!NOTE]", "> [!theorem] Name").
  */
 import { color, font, num, type Hex } from "./style";
 
@@ -26,6 +31,17 @@ export interface Inline {
   size?: number;
   font?: string;
   script?: "super" | "sub";
+  /** LaTeX math (PDFs only): `text` is the TeX source. */
+  math?: "inline" | "display";
+  /** A footnote mark (PDFs only): `text` is the note's label. */
+  footnote?: boolean;
+}
+
+/** What only PDFs read: math, footnotes, and quotes as blocks. */
+export interface ParseOptions {
+  math?: boolean;
+  /** Footnote texts by label, filled in as their "[^label]: …" lines are read. */
+  footnotes?: Map<string, Inline[]>;
 }
 
 export type Align = "left" | "center" | "right" | "justify";
@@ -44,7 +60,8 @@ export type Block =
   | { type: "paragraph"; inlines: Inline[]; align?: Align }
   | { type: "list"; items: ListItem[] }
   | { type: "code"; text: string }
-  | { type: "quote"; paragraphs: Inline[][] }
+  | { type: "quote"; paragraphs: Inline[][]; blocks?: Block[]; callout?: { kind: string; title: string } }
+  | { type: "math"; tex: string }
   | { type: "table"; header: Inline[][]; rows: Inline[][][]; align: ("left" | "center" | "right")[] }
   | { type: "rule" }
   | { type: "pagebreak" };
@@ -110,8 +127,10 @@ function closingTag(s: string, tag: string, from: number): { start: number; end:
 }
 
 /** Inline markdown → styled runs. `<br>` becomes a newline. */
-export function parseInline(src: string, base: Style = {}): Inline[] {
+export function parseInline(src: string, base: Style = {}, o: ParseOptions = {}): Inline[] {
   const s = src.replace(/<br\s*\/?>/gi, "\n");
+  // Closing marks are looked for outside math and code: "*a $x*y$ b*" is one italic run.
+  const scan = o.math ? maskMath(s) : s;
   const out: Inline[] = [];
   let buf = "";
   const flush = () => {
@@ -121,6 +140,27 @@ export function parseInline(src: string, base: Style = {}): Inline[] {
   let i = 0;
   while (i < s.length) {
     const c = s[i];
+    if (o.math) {
+      const m = mathAt(s, i);
+      if (m) {
+        flush();
+        out.push({ ...base, text: m.tex, math: m.display ? "display" : "inline" });
+        i = m.end;
+        continue;
+      }
+      if (c === "\\" && s[i + 1] === "$") {
+        buf += "$";
+        i += 2;
+        continue;
+      }
+      const fn = c === "[" && s[i + 1] === "^" ? /^\[\^([^\]\s]{1,40})\]/.exec(s.slice(i)) : null;
+      if (fn) {
+        flush();
+        out.push({ ...base, text: fn[1], footnote: true });
+        i += fn[0].length;
+        continue;
+      }
+    }
     if (c === "\\" && i + 1 < s.length && /[\\`*_~[\]()#+\-.!|>{}]/.test(s[i + 1])) {
       buf += s[i + 1];
       i += 2;
@@ -137,11 +177,11 @@ export function parseInline(src: string, base: Style = {}): Inline[] {
     }
     const two = s.slice(i, i + 2);
     if ((two === "**" || two === "__" || two === "~~") && s[i + 2] && !/\s/.test(s[i + 2])) {
-      const end = s.indexOf(two, i + 2);
+      const end = scan.indexOf(two, i + 2);
       if (end > i + 2) {
         flush();
         const style = two === "~~" ? { strike: true } : { bold: true };
-        out.push(...parseInline(s.slice(i + 2, end), { ...base, ...style }));
+        out.push(...parseInline(s.slice(i + 2, end), { ...base, ...style }, o));
         i = end + 2;
         continue;
       }
@@ -150,7 +190,7 @@ export function parseInline(src: string, base: Style = {}): Inline[] {
       let end = i + 1;
       // The closing mark: not doubled, not after a space, and for _ not inside a word.
       for (;;) {
-        end = s.indexOf(c, end);
+        end = scan.indexOf(c, end);
         if (end < 0) break;
         const ok = s[end + 1] !== c && !/\s/.test(s[end - 1]) && !(c === "_" && /\w/.test(s[end + 1] ?? ""));
         if (ok) break;
@@ -158,7 +198,7 @@ export function parseInline(src: string, base: Style = {}): Inline[] {
       }
       if (end > i + 1) {
         flush();
-        out.push(...parseInline(s.slice(i + 1, end), { ...base, italic: true }));
+        out.push(...parseInline(s.slice(i + 1, end), { ...base, italic: true }, o));
         i = end + 1;
         continue;
       }
@@ -169,7 +209,7 @@ export function parseInline(src: string, base: Style = {}): Inline[] {
         const close = closingTag(s, open[1], i + open[0].length);
         if (close.start >= 0) {
           flush();
-          out.push(...parseInline(s.slice(i + open[0].length, close.start), { ...base, ...tagStyle(open[1], open[2] ?? "") }));
+          out.push(...parseInline(s.slice(i + open[0].length, close.start), { ...base, ...tagStyle(open[1], open[2] ?? "") }, o));
           i = close.end;
           continue;
         }
@@ -195,7 +235,7 @@ export function parseInline(src: string, base: Style = {}): Inline[] {
       if (m) {
         flush();
         const link = SAFE_LINK.test(m[2]) ? m[2] : undefined;
-        out.push(...parseInline(m[1], link ? { ...base, link } : base));
+        out.push(...parseInline(m[1], link ? { ...base, link } : base, o));
         i += m[0].length;
         continue;
       }
@@ -207,12 +247,61 @@ export function parseInline(src: string, base: Style = {}): Inline[] {
   return merge(out);
 }
 
-/** Join neighbouring runs with the same style. */
+/**
+ * LaTeX math starting at `i`: $$…$$, \[…\], \(…\) or $…$. A single $ only
+ * opens before a non-space and closes after one, not before a digit (so
+ * "$5 and $10" stays text).
+ */
+export function mathAt(s: string, i: number): { tex: string; display: boolean; end: number } | null {
+  const c = s[i];
+  if (c === "\\" && (s[i + 1] === "(" || s[i + 1] === "[")) {
+    const close = s[i + 1] === "(" ? "\\)" : "\\]";
+    const end = s.indexOf(close, i + 2);
+    if (end > i + 2) return { tex: s.slice(i + 2, end).trim(), display: s[i + 1] === "[", end: end + 2 };
+    return null;
+  }
+  if (c !== "$" || s[i - 1] === "\\") return null;
+  if (s[i + 1] === "$") {
+    const end = s.indexOf("$$", i + 2);
+    if (end > i + 2 && s.slice(i + 2, end).trim()) return { tex: s.slice(i + 2, end).trim(), display: true, end: end + 2 };
+    return null;
+  }
+  if (!s[i + 1] || /\s/.test(s[i + 1])) return null;
+  for (let j = i + 1; j < s.length; j++) {
+    if (s[j] === "\\") {
+      j++;
+      continue;
+    }
+    if (s[j] === "\n" && s[j + 1] === "\n") return null;
+    if (s[j] === "$") {
+      if (/\s/.test(s[j - 1]) || /\d/.test(s[j + 1] ?? "")) return null;
+      return { tex: s.slice(i + 1, j), display: false, end: j + 1 };
+    }
+  }
+  return null;
+}
+
+/** `s` with its math and code spans blanked out (same length, so indexes still line up). */
+function maskMath(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; ) {
+    const m = mathAt(s, i);
+    const code = !m && s[i] === "`" ? s.indexOf("`", i + 1) : -1;
+    const end = m ? m.end : code > i ? code + 1 : -1;
+    if (end > i) {
+      out += s[i] + "\u0000".repeat(end - i - 2) + s[end - 1];
+      i = end;
+    } else out += s[i++];
+  }
+  return out;
+}
+
+/** Join neighbouring runs with the same style (math and footnote marks stay apart). */
 function merge(runs: Inline[]): Inline[] {
   const out: Inline[] = [];
   for (const r of runs) {
     const prev = out[out.length - 1];
-    if (prev && sameStyle(prev, r)) prev.text += r.text;
+    if (prev && !prev.math && !r.math && !prev.footnote && !r.footnote && sameStyle(prev, r)) prev.text += r.text;
     else out.push({ ...r });
   }
   return out;
@@ -241,7 +330,7 @@ function alignOf(tag: string, attrs: string): Align | undefined {
 }
 
 /** One table row's cells, split on pipes that aren't escaped or inside code. */
-function splitRow(line: string): string[] {
+function splitRow(line: string, math = false): string[] {
   let t = line.trim();
   if (t.startsWith("|")) t = t.slice(1);
   if (t.endsWith("|") && !t.endsWith("\\|")) t = t.slice(0, -1);
@@ -256,6 +345,11 @@ function splitRow(line: string): string[] {
     } else if (c === "`") {
       code = !code;
       cur += c;
+    } else if (math && !code && (c === "$" || c === "\\") && mathAt(t, i)) {
+      // Pipes inside math ($|x|$) aren't cell borders.
+      const end = mathAt(t, i)!.end;
+      cur += t.slice(i, end);
+      i = end - 1;
     } else if (c === "|" && !code) {
       cells.push(cur.trim());
       cur = "";
@@ -267,11 +361,51 @@ function splitRow(line: string): string[] {
 
 const tabsToSpaces = (s: string) => s.replace(/\t/g, "    ");
 
-export function parseBlocks(markdown: string): Block[] {
+/** Display math environments that stand as their own block. */
+const MATH_ENV = /^\s*\\begin\{(equation|align|gather|multline|flalign|alignat|eqnarray|displaymath|math|split|subequations)(\*?)\}/;
+const FOOTNOTE_DEF = /^ {0,3}\[\^([^\]\s]{1,40})\]:\s?(.*)$/;
+const CALLOUT = /^\s*\[!([A-Za-z][\w-]{0,30})\][+-]?\s*(.*)$/;
+
+/** Where display math starting on `lines[i]` ends: its TeX and the line after it, or null. */
+function mathBlockAt(lines: string[], i: number): { tex: string; next: number } | null {
+  const line = lines[i];
+  const t = line.trim();
+  const until = (close: RegExp, first: string): { tex: string; next: number } | null => {
+    const body: string[] = [];
+    let rest = first;
+    for (let j = i; j < lines.length && j < i + 400; j++) {
+      const m = close.exec(rest);
+      if (m) {
+        body.push(rest.slice(0, m.index));
+        return { tex: body.join("\n").trim(), next: j + 1 };
+      }
+      body.push(rest);
+      rest = lines[j + 1] ?? "";
+    }
+    return null;
+  };
+  if (t.startsWith("$$")) return until(/\$\$/, t.slice(2));
+  if (t.startsWith("\\[")) return until(/\\\]/, t.slice(2));
+  const env = MATH_ENV.exec(line);
+  if (env) {
+    const name = env[1] + env[2];
+    const close = new RegExp(`\\\\end\\{${name.replace("*", "\\*")}\\}`);
+    const found = until(close, t);
+    if (!found) return null;
+    // "math" and "displaymath" are only wrappers; the rest MathJax reads as they are.
+    const tex = /^(display)?math$/.test(env[1]) ? found.tex.replace(MATH_ENV, "") : `${found.tex}\\end{${name}}`;
+    return { tex: tex.trim(), next: found.next };
+  }
+  return null;
+}
+
+export function parseBlocks(markdown: string, o: ParseOptions = {}): Block[] {
   const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
   const blocks: Block[] = [];
+  const inl = (text: string) => parseInline(text, {}, o);
   let i = 0;
   const startsBlock = (line: string, next?: string) =>
+    (o.math && (/^\s*(\$\$|\\\[)/.test(line) || MATH_ENV.test(line) || FOOTNOTE_DEF.test(line))) ||
     HEADING.test(line) ||
     PAGE_BREAK.test(line) ||
     ALIGN_OPEN.test(line) ||
@@ -313,11 +447,38 @@ export function parseBlocks(markdown: string): Block[] {
         if (i >= lines.length) break;
         rest = lines[i];
       }
-      for (const b of parseBlocks(body.join("\n"))) {
+      for (const b of parseBlocks(body.join("\n"), o)) {
         if ((b.type === "paragraph" || b.type === "heading") && align) b.align = align;
         blocks.push(b);
       }
       continue;
+    }
+
+    if (o.math) {
+      const def = FOOTNOTE_DEF.exec(line);
+      if (def) {
+        // The note's text: this line and any indented lines under it.
+        const text = [def[2].trim()];
+        i++;
+        while (i < lines.length && /^\s{2,}\S/.test(lines[i])) text.push(lines[i++].trim());
+        o.footnotes?.set(def[1], inl(text.join(" ")));
+        continue;
+      }
+      const math = mathBlockAt(lines, i);
+      if (math) {
+        if (math.tex) blocks.push({ type: "math", tex: math.tex });
+        i = math.next;
+        continue;
+      }
+      if (/^ {0,3}(```+|~~~+)\s*math\s*$/i.test(line)) {
+        const close = line.trim().slice(0, 3);
+        const body: string[] = [];
+        i++;
+        while (i < lines.length && !lines[i].trim().startsWith(close)) body.push(lines[i++]);
+        i++;
+        if (body.join("").trim()) blocks.push({ type: "math", tex: body.join("\n").trim() });
+        continue;
+      }
     }
 
     const fence = FENCE.exec(line);
@@ -333,7 +494,7 @@ export function parseBlocks(markdown: string): Block[] {
 
     const h = HEADING.exec(line);
     if (h) {
-      blocks.push({ type: "heading", level: h[1].length, inlines: parseInline(h[2]) });
+      blocks.push({ type: "heading", level: h[1].length, inlines: inl(h[2]) });
       i++;
       continue;
     }
@@ -345,18 +506,30 @@ export function parseBlocks(markdown: string): Block[] {
     }
 
     if (line.includes("|") && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1])) {
-      const header = splitRow(line);
+      const header = splitRow(line, o.math);
       const align = splitRow(lines[i + 1]).map((c) =>
         c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : "left"
       ) as ("left" | "center" | "right")[];
       i += 2;
       const rows: Inline[][][] = [];
       while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
-        const cells = splitRow(lines[i]);
-        rows.push(header.map((_, c) => parseInline(cells[c] ?? "")));
+        const cells = splitRow(lines[i], o.math);
+        rows.push(header.map((_, c) => inl(cells[c] ?? "")));
         i++;
       }
-      blocks.push({ type: "table", header: header.map((c) => parseInline(c)), rows, align: header.map((_, c) => align[c] ?? "left") });
+      blocks.push({ type: "table", header: header.map((c) => inl(c)), rows, align: header.map((_, c) => align[c] ?? "left") });
+      continue;
+    }
+
+    if (/^\s*>/.test(line) && o.math) {
+      // Read as blocks of their own (lists, math…); a first "[!kind] Title" line makes a callout.
+      const inner: string[] = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) inner.push(lines[i++].replace(/^\s*>\s?/, ""));
+      const co = CALLOUT.exec(inner[0] ?? "");
+      if (co) inner.shift();
+      const sub = parseBlocks(inner.join("\n"), o);
+      const paragraphs = sub.flatMap((b) => (b.type === "paragraph" || b.type === "heading" ? [b.inlines] : b.type === "quote" ? b.paragraphs : []));
+      if (sub.length || co) blocks.push({ type: "quote", paragraphs, blocks: sub, ...(co ? { callout: { kind: co[1].toLowerCase(), title: co[2].trim() } } : {}) });
       continue;
     }
 
@@ -366,12 +539,12 @@ export function parseBlocks(markdown: string): Block[] {
       while (i < lines.length && /^\s*>/.test(lines[i])) {
         const text = lines[i].replace(/^\s*>\s?/, "");
         if (!text.trim()) {
-          if (cur.length) paragraphs.push(parseInline(cur.join(" ")));
+          if (cur.length) paragraphs.push(inl(cur.join(" ")));
           cur = [];
         } else cur.push(text.trim());
         i++;
       }
-      if (cur.length) paragraphs.push(parseInline(cur.join(" ")));
+      if (cur.length) paragraphs.push(inl(cur.join(" ")));
       if (paragraphs.length) blocks.push({ type: "quote", paragraphs });
       continue;
     }
@@ -395,7 +568,7 @@ export function parseBlocks(markdown: string): Block[] {
           const fresh = ordinals[level] === undefined;
           ordinals.length = level + 1;
           ordinals[level] = ordered ? n : undefined;
-          items.push({ level, ordered, start: ordered && fresh ? n : undefined, inlines: parseInline(m[3]) });
+          items.push({ level, ordered, start: ordered && fresh ? n : undefined, inlines: inl(m[3]) });
           i++;
           continue;
         }
@@ -412,7 +585,7 @@ export function parseBlocks(markdown: string): Block[] {
         if (/^\s+\S/.test(raw) && items.length && !startsBlock(raw.trim(), lines[i + 1])) {
           // An item's text carried onto an indented line.
           const last = items[items.length - 1];
-          last.inlines = merge([...last.inlines, { text: " " }, ...parseInline(raw.trim())]);
+          last.inlines = merge([...last.inlines, { text: " " }, ...inl(raw.trim())]);
           i++;
           continue;
         }
@@ -426,7 +599,7 @@ export function parseBlocks(markdown: string): Block[] {
     const para: string[] = [line.trim()];
     i++;
     while (i < lines.length && lines[i].trim() && !startsBlock(lines[i], lines[i + 1])) para.push(lines[i++].trim());
-    blocks.push({ type: "paragraph", inlines: parseInline(para.join(" ")) });
+    blocks.push({ type: "paragraph", inlines: inl(para.join(" ")) });
   }
   return blocks;
 }

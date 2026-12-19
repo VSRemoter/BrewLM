@@ -725,12 +725,13 @@ export interface DocumentOptions {
 
 const DOC_PLACEHOLDER: Record<DocFormat, string> = {
   docx: "e.g. A two-page guide to car maintenance for new drivers, with a checklist and a table of service intervals. Georgia font, dark green headings on a cream page, page numbers.",
+  pdf: "e.g. Lecture notes on Fourier series for a second-year course: definitions, worked examples with numbered equations, a theorem with its proof, and practice problems. Table of contents, numbered sections.",
   pptx: "e.g. A 12-slide Christmas-themed talk on why sleep matters, red and green with gold stars, big statistics, a quote and speaker notes.",
   xlsx: "e.g. A yearly car running-costs budget: fuel, insurance and repairs by month, totals and averages in €, a bold title row and green headers.",
   md: "e.g. Revision notes on the engine and brakes, with headings, key terms in bold and a short quiz at the end.",
 };
 
-/** Name the file, pick Word / PowerPoint / Excel / Markdown, and say what it should cover and do. */
+/** Name the file, pick Word / PDF / PowerPoint / Excel / Markdown, and say what it should cover and do. */
 export function DocumentModal({
   sources,
   initialFormat = "docx",
@@ -764,7 +765,7 @@ export function DocumentModal({
       allowNoSources
     >
       <FormField label="File type">
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" role="radiogroup" aria-label="File type">
+        <div className="grid grid-cols-3 gap-2 sm:grid-cols-5" role="radiogroup" aria-label="File type">
           {DOC_FORMATS.map((f) => {
             const Icon = DOC_ICON[f];
             const on = f === format;
@@ -776,7 +777,7 @@ export function DocumentModal({
                 aria-checked={on}
                 onClick={() => setFormat(f)}
                 title={DOC_FORMAT_INFO[f].desc}
-                className={`flex flex-col items-start gap-1.5 rounded-lg border px-3 py-2.5 text-left transition-colors ${
+                className={`flex min-w-0 flex-col items-start gap-1.5 rounded-lg border px-2.5 py-2.5 text-left transition-colors ${
                   on ? "border-accent bg-hover-soft ring-1 ring-accent" : "border-edge hover:border-ink-3"
                 }`}
               >
