@@ -533,12 +533,23 @@ describe("Prompt caching", () => {
 });
 
 describe("thinking on local servers", () => {
-  const askLocal = (thinking?: Parameters<typeof complete>[0]["thinking"]) => {
+  const askLocal = (thinking?: Parameters<typeof complete>[0]["thinking"], thinkingBudget?: number) => {
     localServer.value = { baseUrl: "http://localhost:11434/v1", key: "", context: 0 };
     // Local requests go through the app's own HTTP client; here it's the same stub.
     vi.mocked(platform.fetch).mockImplementation((url, init) => fetch(url, init));
-    return ask({ provider: "local", apiKey: "", model: "qwen3:0.6b", thinking });
+    return ask({ provider: "local", apiKey: "", model: "qwen3:0.6b", thinking, thinkingBudget });
   };
+
+  it("turns a thinking budget into low effort, Auto included, but leaves Off alone", async () => {
+    replies.push(openAiText("a"), openAiText("b"), openAiText("c"));
+    await askLocal("auto", 3000);
+    await askLocal("high", 3000);
+    await askLocal("off", 3000);
+    expect(sent[0].reasoning_effort).toBe("low");
+    expect(sent[0].chat_template_kwargs).toBeUndefined();
+    expect(sent[1].reasoning_effort).toBe("low");
+    expect(sent[2]).toMatchObject({ reasoning_effort: "none", chat_template_kwargs: { enable_thinking: false } });
+  });
 
   it("maps each level to the fields engines read", () => {
     expect(localThinkingFields(undefined)).toBeNull();

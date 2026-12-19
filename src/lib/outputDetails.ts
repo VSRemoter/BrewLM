@@ -7,7 +7,7 @@
 import { brewlmModelLabel } from "./brewlmAi";
 import { PROVIDER_LABELS, TTS_PROVIDER_LABELS } from "./settings";
 import type { Provider } from "./types";
-import { fmtReplyCost, hasOutputDetails, type OutputUsage } from "./usage";
+import { fmtReplyCost, hasOutputDetails, type OutputStage, type OutputUsage } from "./usage";
 
 /** What the card says about one value: the value, and an optional line on where it came from. */
 export interface DetailValue {
@@ -60,10 +60,25 @@ export function detailsDuration(u: OutputUsage): DetailValue {
       note: u.partial ? "Revised from an output made before timing was recorded." : NOT_RECORDED,
     };
   const runs = u.runs ?? 1;
+  const steps = u.stages?.length ? `${runs > 1 ? "Latest run: " : ""}${u.stages.map(fmtStage).join(" · ")}.` : "";
   return {
     text: fmtDuration(u.durationMs),
-    note: runs > 1 ? `Total of ${runs} runs: the first generation and ${runs - 1} revision${runs > 2 ? "s" : ""}.` : undefined,
+    note:
+      [runs > 1 ? `Total of ${runs} runs: the first generation and ${runs - 1} revision${runs > 2 ? "s" : ""}.` : "", steps]
+        .filter(Boolean)
+        .join(" ") || undefined,
   };
+}
+
+/** "Sources 2 s", "Page: waiting 1 s, thinking 14 s, writing 2 min 5 s". */
+export function fmtStage(s: OutputStage): string {
+  if (s.ms != null) return `${s.label} ${fmtDuration(s.ms)}`;
+  const parts = [
+    s.waitMs ? `waiting ${fmtDuration(s.waitMs)}` : "",
+    s.thinkMs ? `thinking ${fmtDuration(s.thinkMs)}` : "",
+    s.writeMs ? `writing ${fmtDuration(s.writeMs)}` : "",
+  ].filter(Boolean);
+  return parts.length ? `${s.label}: ${parts.join(", ")}` : s.label;
 }
 
 /** Token counts, when every call that made the output reported them. */

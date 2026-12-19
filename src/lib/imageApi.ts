@@ -134,7 +134,7 @@ export async function generateImages(opts: ImageGenOptions): Promise<ImageGenRes
   }
 
   const api = openRouterApi(opts.via ?? "openrouter", opts.apiKey);
-  const r = await fetch(`${api.base}/images`, {
+  const r = await api.fetch(`${api.base}/images`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${api.key}`, ...api.headers },
     body: JSON.stringify(body),

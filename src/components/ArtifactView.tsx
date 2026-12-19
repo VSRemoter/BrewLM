@@ -28,7 +28,10 @@ import {
   parseInteractive,
   SANDBOX_PAGE,
   SANDBOX_READY,
+  SANDBOX_VIEW,
   sandboxDoc,
+  STARTUP_ERROR_MS,
+  takeFreshPage,
 } from "../lib/interactive";
 import type { Artifact, Flashcard, QuizQuestion } from "../lib/types";
 import { DOC_FORMAT_INFO, documentFile, documentSummary, parseDocument, sheetDisplay, type DocumentData } from "../lib/document";
@@ -339,11 +342,14 @@ function InteractiveView({
   const page = useMemo(() => parseInteractive(data), [data]);
   /** The app's Text size: the frame cancels it (see sandboxDoc) and the page applies it itself. */
   const zoom = useSyncExternalStore(subscribeZoom, getZoom);
-  const doc = useMemo(() => (page ? sandboxDoc(page.html, dark, zoom) : ""), [page, dark, zoom]);
-  /** The page is posted to the frame (platform.sandboxUrl) when it's ready; a new doc reloads the frame. */
-  const docRef = useRef(doc);
-  docRef.current = doc;
-  const docId = useMemo(() => ++docCount, [doc]);
+  /** Theme and Text size at the moment the page (re)loads; later changes are posted to it (SANDBOX_VIEW). */
+  const view = useRef({ dark, zoom });
+  view.current = { dark, zoom };
+  /** The page is posted to the frame (platform.sandboxUrl) when it's ready; a new page reloads the frame. */
+  const html = page?.html ?? "";
+  const docId = useMemo(() => ++docCount, [html]);
+  const htmlRef = useRef(html);
+  htmlRef.current = html;
   const frameRef = useRef<HTMLIFrameElement>(null);
   /** Bumped to restart the page from scratch. */
   const [run, setRun] = useState(0);
@@ -351,18 +357,37 @@ function InteractiveView({
   const [problem, setProblem] = useState<string | null>(null);
   const [fixing, setFixing] = useState(false);
   const [fixError, setFixError] = useState<string | null>(null);
+  /** When the current page was handed to the frame, and whether it was fresh (takeFreshPage). */
+  const loaded = useRef({ at: 0, fresh: false });
 
   // A new version of the page (fixed or revised) or a restart starts clean.
-  useEffect(() => setProblem(null), [doc, run]);
+  useEffect(() => setProblem(null), [html, run]);
+
+  // A theme or Text size change restyles the running page instead of reloading it.
+  useEffect(() => {
+    frameRef.current?.contentWindow?.postMessage({ type: SANDBOX_VIEW, dark, zoom }, "*");
+  }, [dark, zoom]);
 
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
       if (e.source !== frameRef.current?.contentWindow) return;
       const msg = e.data as { type?: unknown; message?: unknown } | null;
-      if (msg?.type === SANDBOX_READY)
-        (e.source as Window).postMessage({ type: SANDBOX_PAGE, html: docRef.current }, "*");
-      else if (msg?.type === INTERACTIVE_ERROR_MESSAGE && typeof msg.message === "string")
-        setProblem((cur) => cur ?? msg.message as string);
+      if (msg?.type === SANDBOX_READY) {
+        loaded.current = { at: Date.now(), fresh: takeFreshPage(htmlRef.current) };
+        (e.source as Window).postMessage(
+          { type: SANDBOX_PAGE, html: sandboxDoc(htmlRef.current, view.current.dark, view.current.zoom) },
+          "*"
+        );
+      } else if (msg?.type === INTERACTIVE_ERROR_MESSAGE && typeof msg.message === "string") {
+        const message = msg.message;
+        setProblem((cur) => cur ?? message);
+        // A page just built that fails as it starts: fix it once, without waiting for a click.
+        const l = loaded.current;
+        if (l.fresh && Date.now() - l.at < STARTUP_ERROR_MS) {
+          l.fresh = false;
+          autoFix.current(message);
+        }
+      }
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
@@ -377,16 +402,20 @@ function InteractiveView({
     return () => window.removeEventListener("keydown", onKey);
   }, [expanded, onExpandedChange]);
 
-  if (!page) return <ParseError />;
-
-  const fix = async () => {
-    if (!onFix || !problem) return;
+  const runFix = async (problem: string) => {
+    if (!onFix) return;
     setFixing(true);
     setFixError(null);
     const err = await onFix(problem);
     setFixing(false);
     setFixError(err);
   };
+  const autoFix = useRef(runFix);
+  autoFix.current = runFix;
+
+  if (!page) return <ParseError />;
+
+  const fix = () => (problem ? runFix(problem) : Promise.resolve());
 
   return (
     <div

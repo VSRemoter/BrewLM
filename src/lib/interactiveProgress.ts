@@ -86,6 +86,10 @@ export function wordCount(text: string): string {
 /** The status line for a page pass, e.g. "Writing the script · ~40s left". */
 export function pageStatus(p: PassProgress, expected: number, label = "Building the page"): string {
   if (!p.text) return p.thinking ? `${label} · thinking… ${wordCount(p.thinking)}` : `${label}…`;
+  if (/^\s*<{5,}\s*SEARCH/.test(p.text)) {
+    const n = (p.text.match(/^\s*<{5,}\s*SEARCH\s*$/gm) ?? []).length;
+    return `${label} · writing ${n === 1 ? "1 change" : `${n} changes`}`;
+  }
   const eta = timeLeft(p.text.length, p.writingMs, expected);
   return eta ? `${pageStage(p.text)} · ${eta}` : pageStage(p.text);
 }

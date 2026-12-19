@@ -8,8 +8,11 @@ vi.mock("./modelLimits", () => ({
     { id: "openai/gpt-6.1-sol", pricing: { prompt: "0.000002", completion: "0.00001" } },
   ],
 }));
+vi.mock("../platform", () => ({ platform: { fetch: (url: string, init?: RequestInit) => fetch(url, init) } }));
 vi.mock("./sync", () => ({
   shareServer: () => server,
+  // No server for the public config: these tests run on the built-in one.
+  syncServerUrl: async () => null,
   getSyncStatus: () => ({ state: "on", syncApiKeys: true, account: plan ? { plan } : undefined }),
 }));
 
@@ -23,7 +26,18 @@ beforeEach(() => {
 describe("BrewLM AI requests", () => {
   it("go to the sync server's proxy with the session, never to OpenRouter", () => {
     server = { url: "https://sync.example", session: "sess-1" };
-    expect(openRouterApi("brewlm", "sk-or-ignored")).toEqual({ base: "https://sync.example/v1/ai/openrouter", key: "sess-1", headers: {} });
+    const api = openRouterApi("brewlm", "sk-or-ignored");
+    expect({ base: api.base, key: api.key, headers: api.headers }).toEqual({ base: "https://sync.example/v1/ai/openrouter", key: "sess-1", headers: {} });
+  });
+
+  it("go through the app's own fetch, which the desktop app's CORS-less origin needs", async () => {
+    server = { url: "https://sync.example", session: "sess-1" };
+    const sent: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => (sent.push(url), new Response("{}")));
+    await openRouterApi("brewlm", "").fetch("https://sync.example/v1/ai/openrouter/images");
+    // The platform mock forwards to the global fetch: what matters is that it was the route taken.
+    expect(sent).toEqual(["https://sync.example/v1/ai/openrouter/images"]);
+    vi.unstubAllGlobals();
   });
 
   it("ask for a sign-in when signed out", () => {

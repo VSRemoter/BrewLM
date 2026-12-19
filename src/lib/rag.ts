@@ -1067,6 +1067,24 @@ async function sourcePieces(src: Source, cap: number): Promise<string[]> {
   return pieces;
 }
 
+/**
+ * One source's notes if they're already written and current (no AI call):
+ * its own text when short, the kept notes when its text hasn't changed since,
+ * else null.
+ */
+export async function cachedSourceNotes(src: Source): Promise<string | null> {
+  const text = sourceText(src);
+  if (text.length <= sourceNoteTarget(text.length)) return text;
+  try {
+    const raw = await getSetting(`condense.src.${src.id}`);
+    if (!raw) return null;
+    const cached = JSON.parse(raw) as { sig?: string; notes?: string };
+    return cached.sig === textSig(text) && typeof cached.notes === "string" && cached.notes.length > 0 ? cached.notes : null;
+  } catch {
+    return null;
+  }
+}
+
 /** One source's notes: its own text when short, else read in full and kept until the text changes. */
 async function sourceNotes(
   src: Source,

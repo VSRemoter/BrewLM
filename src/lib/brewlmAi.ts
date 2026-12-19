@@ -9,8 +9,9 @@
  * and embeddings. GET /v1/ai/config says which; changing a model there needs
  * no app release.
  */
+import { platform } from "../platform";
 import { loadOpenRouterCatalog } from "./modelLimits";
-import { getSyncStatus, shareServer } from "./sync";
+import { getSyncStatus, shareServer, syncServerUrl } from "./sync";
 import type { Provider, TtsProvider } from "./types";
 
 export const OPENROUTER_API = "https://openrouter.ai/api/v1";
@@ -110,13 +111,17 @@ function validConfig(v: unknown): v is AiConfig {
   );
 }
 
-/** The live config (refreshed hourly), or the built-in one when the server can't be reached. */
+/**
+ * The live config (refreshed hourly), or the built-in one when the server can't be reached.
+ * Public, so it's read signed out too: that's how a new user's setup tour learns
+ * BrewLM AI is on sale (`forSale`) before they have an account.
+ */
 export function loadAiConfig(): Promise<AiConfig> {
   if (Date.now() - fetchedAt < CONFIG_TTL_MS) return Promise.resolve(config);
-  const server = shareServer();
-  if (!server) return Promise.resolve(config);
-  return (inflight ??= fetch(`${server.url}/v1/ai/config`)
-    .then((r) => (r.ok ? r.json() : null))
+  return (inflight ??= syncServerUrl()
+    // The app's own fetch: the desktop app's page origin isn't one the server's CORS list names.
+    .then((url) => (url ? platform.fetch(`${url}/v1/ai/config`, { connectTimeout: 15000 }) : null))
+    .then((r) => (r?.ok ? r.json() : null))
     .then((c) => {
       if (validConfig(c)) {
         config = c;
@@ -209,14 +214,25 @@ export const SIGN_IN_FOR_AI = "BrewLM AI needs your BrewLM account. Sign in unde
  * proxy and the session for BrewLM AI, OpenRouter and the user's key otherwise.
  * `headers` are OpenRouter's attribution headers, which only go to OpenRouter
  * itself (the proxy adds its own, and they'd fail the web app's CORS check).
+ * `fetch` is the one to send it with: the app's own for BrewLM AI, because the
+ * desktop app's page origin isn't on the sync server's CORS list (the
+ * browser's fetch would be refused there); the browser's for OpenRouter.
  */
-export function openRouterApi(provider: Provider | TtsProvider, key: string): { base: string; key: string; headers: Record<string, string> } {
+export function openRouterApi(
+  provider: Provider | TtsProvider,
+  key: string
+): { base: string; key: string; headers: Record<string, string>; fetch: (url: string, init?: RequestInit) => Promise<Response> } {
   if (provider === "brewlm") {
     const server = shareServer();
     if (!server) throw new Error(SIGN_IN_FOR_AI);
-    return { base: `${server.url}/v1/ai/openrouter`, key: server.session, headers: {} };
+    return { base: `${server.url}/v1/ai/openrouter`, key: server.session, headers: {}, fetch: (url, init) => platform.fetch(url, init) };
   }
-  return { base: OPENROUTER_API, key, headers: { "HTTP-Referer": "https://brewlm.com", "X-Title": "BrewLM" } };
+  return {
+    base: OPENROUTER_API,
+    key,
+    headers: { "HTTP-Referer": "https://brewlm.com", "X-Title": "BrewLM" },
+    fetch: (url, init) => fetch(url, init),
+  };
 }
 
 /* ---------------------------------- usage --------------------------------- */
@@ -290,7 +306,10 @@ export async function fetchAiUsage(): Promise<AiUsage | null> {
   const server = shareServer();
   if (!server) return null;
   try {
-    const r = await fetch(`${server.url}/v1/ai/usage`, { headers: { authorization: `Bearer ${server.session}` } });
+    const r = await platform.fetch(`${server.url}/v1/ai/usage`, {
+      headers: { authorization: `Bearer ${server.session}` },
+      connectTimeout: 15000,
+    });
     return r.ok ? ((await r.json()) as AiUsage) : null;
   } catch {
     return null;

@@ -4,7 +4,8 @@ import { isSpeechModel, listLocalModels, listLocalVoices, LOCAL_TTS_VOICES, loca
 import { deleteKokoro, downloadKokoro, KOKORO_DOWNLOAD_MB, KOKORO_VOICES, kokoroReady } from "../../lib/builtinKokoro";
 import { speakLocalSample } from "../../lib/tts";
 import { platform } from "../../platform";
-import { Spinner } from "../ui";
+import { SelectMenu, Spinner } from "../ui";
+import { LIVE_MODELS, LIVE_VOICES, liveVoiceLabel } from "../../lib/liveConfig";
 import {
   builtInVoices,
   LOCAL_TTS_PRESETS,
@@ -25,7 +26,7 @@ import {
 } from "../../lib/settings";
 import { BrewLmAiStatusRow, useAiOffered } from "./BrewLmAi";
 import type { Settings, TtsProvider } from "../../lib/types";
-import { Card, ModelIdInput, SavedModelList, SectionTitle } from "./controls";
+import { Card, Footnote, ModelIdInput, Row, SavedModelList, SectionTitle } from "./controls";
 
 type SectionProps = {
   provider: VoiceProvider;
@@ -766,6 +767,38 @@ export default function AudioSection({
           )}
         </div>
       </Card>
+
+      {platform.kind === "desktop" && (
+        <>
+          <SectionTitle
+            title="Live"
+            desc="Studio → Live: a spoken, real-time conversation about your sources. It uses your OpenRouter API key (the chat key, else the OpenRouter voice key), whichever voice provider is picked above."
+            setting="live-model"
+          />
+          <Card>
+            <Row label="Real-time voice model" desc="Hears and speaks at the same time, so you can talk over it." setting="live-model">
+              <SelectMenu
+                label="Real-time voice model"
+                value={settings.liveModel}
+                options={LIVE_MODELS.map((m) => ({ id: m.id, label: `${m.label} · \$${m.perMinute.toFixed(2)}/min` }))}
+                onChange={(liveModel) => patch({ liveModel })}
+              />
+            </Row>
+            <Row label="Voice" setting="live-voice">
+              <SelectMenu
+                label="Live voice"
+                value={settings.liveVoice}
+                options={LIVE_VOICES.map((v) => ({ id: v, label: liveVoiceLabel(v) }))}
+                onChange={(liveVoice) => patch({ liveVoice })}
+              />
+            </Row>
+          </Card>
+          <Footnote>
+            Billed by OpenRouter for each minute the conversation is open; a session lasts up to 30 minutes.
+            Nothing from a Live conversation is saved.
+          </Footnote>
+        </>
+      )}
     </div>
   );
 }

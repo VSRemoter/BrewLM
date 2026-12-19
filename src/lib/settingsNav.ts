@@ -46,16 +46,21 @@ export function onSettingsSection(fn: (id: SettingsSectionId) => void): () => vo
   return () => window.removeEventListener(SECTION_EVENT, handler);
 }
 
-let planPicker = false;
+/** Why the plan picker was asked for: "ai" = to get BrewLM AI, so an account that already has it skips it. */
+let planPicker: "ai" | "any" | null = null;
 
 /** Open the plan picker as Settings → Sync shows the account next (a "See plans" button). */
-export function requestPlanPicker(): void {
-  planPicker = true;
+export function requestPlanPicker(reason: "ai" | "any" = "any"): void {
+  planPicker = reason;
 }
 
-/** Whether the plan picker was asked for, once. */
-export function takePlanPicker(): boolean {
+/**
+ * Whether to open the plan picker, once. `hasAi`: the account is already on a
+ * plan with BrewLM AI (someone signing in on a new device with the plan they
+ * bought elsewhere), so a request made to get the AI is dropped.
+ */
+export function takePlanPicker(hasAi: boolean): boolean {
   const asked = planPicker;
-  planPicker = false;
-  return asked;
+  planPicker = null;
+  return asked === "any" || (asked === "ai" && !hasAi);
 }

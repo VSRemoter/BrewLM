@@ -1,4 +1,5 @@
 mod blobs;
+mod live;
 mod oauth;
 mod sandbox;
 mod sync;
@@ -173,6 +174,9 @@ pub fn run() {
             whisper::whisper_cancel_download,
             whisper::whisper_delete_model,
             whisper::whisper_transcribe,
+            live::live_open,
+            live::live_send,
+            live::live_close,
         ])
         .setup(move |app| {
             if let (Some(p), Some(w)) = (&profile, app.get_webview_window("main")) {

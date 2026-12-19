@@ -271,12 +271,26 @@ export interface OutputUsage {
   durationMs?: number;
   /** Generations behind this output: 1, plus one per revision in place. */
   runs?: number;
+  /** Where the latest run's time went, step by step (Interactive pages only, for now). */
+  stages?: OutputStage[];
   /** The instructions sent, oldest first (at most MAX_PROMPTS). */
   prompts?: OutputPrompt[];
   /** Prompts sent but not kept once MAX_PROMPTS was reached. */
   promptsOmitted?: number;
   /** Revised in place from an output made before details were recorded: some are missing. */
   partial?: boolean;
+}
+
+/**
+ * One step of a run and its time: `ms` for a step with no model call (finding
+ * passages), or the model call's wait for a first token, thinking and writing.
+ */
+export interface OutputStage {
+  label: string;
+  ms?: number;
+  waitMs?: number;
+  thinkMs?: number;
+  writeMs?: number;
 }
 
 /** One model call's usage, with the provider and model that actually served it. */
@@ -306,6 +320,7 @@ export interface UsageMeter {
   voice?: { provider: VoiceProvider; model?: string };
   prompts: OutputPrompt[];
   promptsOmitted: number;
+  stages?: OutputStage[];
 }
 
 export function newUsageMeter(now = Date.now()): UsageMeter {
@@ -331,6 +346,11 @@ export function meterModel(m: UsageMeter, provider: Provider, model: string): vo
 }
 
 /** Keep one instruction sent for this output (cut to PROMPT_KEEP_CHARS). */
+/** Record one step's time (see OutputStage). */
+export function meterStage(m: UsageMeter, stage: OutputStage): void {
+  (m.stages ??= []).push(stage);
+}
+
 export function meterPrompt(m: UsageMeter, label: string, text: string): void {
   const t = text.trim();
   if (!t) return;
@@ -391,6 +411,7 @@ export function meterTotal(m: UsageMeter, now = Date.now()): OutputUsage {
     ...(m.voice ? { voice: { ...m.voice } } : {}),
     durationMs: Math.max(0, now - m.started),
     runs: 1,
+    ...(m.stages?.length ? { stages: [...m.stages] } : {}),
     prompts: [...m.prompts],
     ...(m.promptsOmitted ? { promptsOmitted: m.promptsOmitted } : {}),
   };
@@ -429,6 +450,9 @@ export function addOutputUsage(a: OutputUsage | null, b: OutputUsage | null): Ou
   if (voice) sum.voice = voice;
   if (a.durationMs != null && b.durationMs != null) sum.durationMs = a.durationMs + b.durationMs;
   if (a.runs != null && b.runs != null) sum.runs = a.runs + b.runs;
+  // Steps of different runs don't add up: keep the latest run's.
+  const stages = b.stages ?? a.stages;
+  if (stages) sum.stages = stages;
   const prompts = [...(a.prompts ?? []), ...(b.prompts ?? [])];
   sum.prompts = prompts.slice(0, MAX_PROMPTS);
   const omitted = (a.promptsOmitted ?? 0) + (b.promptsOmitted ?? 0) + Math.max(0, prompts.length - MAX_PROMPTS);

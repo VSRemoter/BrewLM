@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("../platform", () => ({ platform: {} }));
-import { detailsCost, detailsDuration, detailsModels, detailsTokens, fmtDuration, UNKNOWN } from "./outputDetails";
+import { detailsCost, detailsDuration, detailsModels, detailsTokens, fmtDuration, fmtStage, UNKNOWN } from "./outputDetails";
 import {
   addOutputUsage,
   MAX_PROMPTS,
@@ -157,5 +157,24 @@ describe("fmtDuration", () => {
     expect(fmtDuration(59_400)).toBe("59 s");
     expect(fmtDuration(125_000)).toBe("2 min 5 s");
     expect(fmtDuration(3_600_000)).toBe("1 h");
+  });
+});
+
+describe("stage timings", () => {
+  it("lists where the latest run's time went", () => {
+    const u = {
+      input: 1,
+      output: 1,
+      cachedRead: 0,
+      models: [],
+      durationMs: 150_000,
+      runs: 1,
+      stages: [
+        { label: "Sources", ms: 2000 },
+        { label: "Page", waitMs: 1000, thinkMs: 14_000, writeMs: 125_000 },
+      ],
+    };
+    expect(detailsDuration(u).note).toBe("Sources 2 s · Page: waiting 1 s, thinking 14 s, writing 2 min 5 s.");
+    expect(fmtStage({ label: "Edits", writeMs: 4000 })).toBe("Edits: writing 4 s");
   });
 });

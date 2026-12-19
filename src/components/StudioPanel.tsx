@@ -7,6 +7,7 @@ import {
   Loader2,
   MonitorPlay,
   Network,
+  AudioWaveform,
   Pencil,
   PenLine,
   Pin,
@@ -45,6 +46,7 @@ import {
   addOutputUsage,
   meterModel,
   meterPrompt,
+  meterStage,
   meterTotal,
   meterUsage,
   meterVoice,
@@ -85,15 +87,20 @@ import {
   withVariety,
 } from "../lib/studioVariety";
 import {
+  INTERACTIVE_PATCH_FORMAT,
   INTERACTIVE_REVISE_FORMAT,
+  editPage,
+  markFreshPage,
   buildPagePrompt,
   PAGE_SYSTEM,
   STORYBOARD_ROLE,
+  STORYBOARD_THINKING_BUDGET,
   buildStoryboardPrompt,
   parseInteractive,
   streamPass,
   writePage,
   type InteractiveOptions,
+  type StoryboardVariety,
 } from "../lib/interactive";
 import { expectedPageChars, pageStatus, storyboardStatus } from "../lib/interactiveProgress";
 import { writeAudioScript } from "../lib/audioScript";
@@ -103,6 +110,7 @@ import ArtifactView from "./ArtifactView";
 import OutputInfo from "./OutputInfo";
 import { confirmAction } from "./ConfirmDialog";
 import DrawingView from "./DrawingView";
+import LiveView from "./LiveView";
 import { activeTheme, isDarkTheme } from "../lib/themes";
 import {
   AudioModal,
@@ -212,6 +220,10 @@ const StudioPanel = forwardRef<
   const [viewing, setViewing] = useState<Artifact | null>(null);
   /** The drawing open in the sketchpad (takes over the panel like `viewing`). */
   const [drawing, setDrawing] = useState<Artifact | null>(null);
+  /** A Live voice conversation is open (takes over the panel; nothing is saved). */
+  const [live, setLive] = useState(false);
+  // Another notebook: its own sources, so a conversation about this one ends.
+  useEffect(() => setLive(false), [notebookId]);
   // Tell the layout when an output is open so it can widen the panel for reading.
   const reading = viewing !== null || drawing !== null;
   useEffect(() => onReadingChange?.(reading), [reading, onReadingChange]);
@@ -236,6 +248,8 @@ const StudioPanel = forwardRef<
   const [reviseAudio, setReviseAudio] = useState(false);
   /** Which modal action is busy (disables both buttons; shows the spinner). */
   const [reviseBusy, setReviseBusy] = useState<"new" | "replace" | null>(null);
+  /** How far a running page revision has got (interactive only). */
+  const [reviseStatus, setReviseStatus] = useState<string | null>(null);
   /** Aborts the running revision (the modal's Cancel button). */
   const reviseCtrlRef = useRef<AbortController | null>(null);
   // A job ending (saved, failed or cancelled) refreshes the lists — also when
@@ -514,13 +528,17 @@ const StudioPanel = forwardRef<
     const meter = newUsageMeter();
     try {
       // No topic: draw an angle and a format so blank runs don't all pick the same idea.
-      const lens = opts.topic.trim() ? {} : { angle: pickAngle(), format: pickFormat() };
+      const lens: StoryboardVariety = opts.topic.trim() ? {} : { angle: pickAngle(), format: pickFormat() };
       const prompt = buildStoryboardPrompt(opts, { ...lens, prior: interactivePrior(artifacts) });
-      const system = await groundedSystem(scopedSources(opts.sourceIds), opts.topic || buildStoryboardPrompt(opts, lens), {
+      const sourcesFrom = Date.now();
+      // Passages to pull in: what the user asked for, else the drawn lens (the whole prompt's
+      // generic words — "game", "animation" — would rank the wrong passages first).
+      const system = await groundedSystem(scopedSources(opts.sourceIds), opts.topic.trim() || lens.angle || "", {
         onPhase: job.setPhase,
         signal: job.signal,
         role: STORYBOARD_ROLE,
       });
+      meterStage(meter, { label: "Sources", ms: Date.now() - sourcesFrom });
       job.setPhase("Planning the storyboard…");
       meterPrompt(meter, "Storyboard prompt", prompt);
       const storyboard = (
@@ -530,7 +548,9 @@ const StudioPanel = forwardRef<
             { role: "system", content: system },
             { role: "user", content: prompt },
           ],
+          thinkingBudget: STORYBOARD_THINKING_BUDGET,
           onProgress: (p) => job.setPhase(storyboardStatus(p)),
+          onTiming: (t) => meterStage(meter, { label: "Storyboard", ...t }),
         })
       ).trim();
       if (storyboard.length < 100) throw new Error("The storyboard came back empty — try again.");
@@ -545,8 +565,10 @@ const StudioPanel = forwardRef<
           { role: "user", content: pagePrompt },
         ],
         onProgress: (p) => job.setPhase(pageStatus(p, expected)),
+        onTiming: (t) => meterStage(meter, { label: "Page", ...t }),
       });
       throwIfCancelled(job.signal);
+      markFreshPage(html);
       await addArtifact(
         notebookId,
         "interactive",
@@ -575,16 +597,17 @@ const StudioPanel = forwardRef<
     // The page's own code went with it; the details keep just the request.
     meterPrompt(meter, "Fix", `This page fails when it runs:\n\n${problem}\n\nFind and fix the cause, and any similar bugs. Change nothing else.\n\n[the page's HTML, ${Math.max(1, Math.round(page.html.length / 1024))} KB]`);
     try {
-      const html = await writePage({
+      const ask = `This page fails when it runs:\n\n${problem}\n\nFind and fix the cause, and any similar bugs. Change nothing else.\n\nThe current page:\n\n${page.html}`;
+      // Small edits first (seconds); the whole page again only if they can't be placed.
+      const html = await editPage({
         ...llmRequest(job.signal, meter),
-        messages: [
-          { role: "system", content: PAGE_SYSTEM },
-          {
-            role: "user",
-            content: `This page fails when it runs:\n\n${problem}\n\nFind and fix the cause, and any similar bugs. Change nothing else.\n\n${page.html}\n\n${INTERACTIVE_REVISE_FORMAT}`,
-          },
-        ],
+        current: page.html,
+        system: PAGE_SYSTEM,
+        editPrompt: `${ask}\n\n${INTERACTIVE_PATCH_FORMAT}`,
+        fullPrompt: `${ask}\n\n${INTERACTIVE_REVISE_FORMAT}`,
         onProgress: (p) => job.setPhase(pageStatus(p, page.html.length, "Fixing the page")),
+        onRewrite: () => job.setPhase("Rewriting the whole page…"),
+        onStage: (st) => meterStage(meter, st),
       });
       throwIfCancelled(job.signal);
       await updateArtifact(
@@ -796,6 +819,7 @@ const StudioPanel = forwardRef<
     reviseCtrlRef.current = ctrl;
     const meter = newUsageMeter();
     meterPrompt(meter, "Revision", note);
+    const pageSize = a.kind === "interactive" ? (parseInteractive(a.data)?.html.length ?? 0) : 0;
     try {
       const data = await reviseOutput({
         a,
@@ -804,10 +828,16 @@ const StudioPanel = forwardRef<
         settings,
         system: await groundedSystem(sources, note),
         request: llmRequest(ctrl.signal, meter),
+        onPageProgress: (p) => setReviseStatus(pageStatus(p, pageSize, "Revising the page")),
+        onStage: (st) => meterStage(meter, st),
       });
 
       const title = replace ? a.title : `${a.title} (revised)`;
       throwIfCancelled(ctrl.signal);
+      if (a.kind === "interactive") {
+        const revised = parseInteractive(data);
+        if (revised) markFreshPage(revised.html);
+      }
       if (reAudio && revoiced(a, data)) {
         const v = voiceUsed(settings, JSON.parse(data).script);
         meterVoice(meter, v.provider, v.model);
@@ -827,6 +857,7 @@ const StudioPanel = forwardRef<
     } finally {
       if (reviseCtrlRef.current === ctrl) reviseCtrlRef.current = null;
       setReviseBusy(null);
+      setReviseStatus(null);
     }
   };
 
@@ -906,6 +937,7 @@ const StudioPanel = forwardRef<
       close: () => {
         setViewing(null);
         setDrawing(null);
+        setLive(false);
       },
       run: async (cmd) => {
         switch (cmd.tool) {
@@ -949,6 +981,7 @@ const StudioPanel = forwardRef<
 
   const viewArtifact = (a: Artifact) => {
     // kind-specific data already stored; reopen latest copy from props
+    setLive(false);
     if (a.kind === "drawing") {
       setViewing(null);
       setDrawing(a);
@@ -975,7 +1008,9 @@ const StudioPanel = forwardRef<
       data-tour={reading ? "output" : "studio"}
     >
       {/* An opened output takes over the panel; Minimize brings the tools back. */}
-      {viewing ? (
+      {live ? (
+        <LiveView sources={sources} settings={settings} onClose={() => setLive(false)} onOpenSettings={onOpenSettings} />
+      ) : viewing ? (
         <ArtifactView
           key={viewing.id}
           artifact={artifacts.find((x) => x.id === viewing.id) ?? viewing}
@@ -1145,6 +1180,21 @@ const StudioPanel = forwardRef<
               </span>
               <span className="text-[11px] leading-tight text-ink-3">
                 Web-powered analysis with cited sources
+              </span>
+            </button>
+            {/* Live — talk it through by voice, in real time; nothing is saved */}
+            <button
+              onClick={() => {
+                setViewing(null);
+                setDrawing(null);
+                setLive(true);
+              }}
+              className="lift col-span-2 flex flex-col items-start gap-1.5 rounded-xl border border-edge bg-panel p-3 text-left hover:border-ink-3"
+            >
+              <AudioWaveform size={16} strokeWidth={1.8} className="text-ink" />
+              <span className="text-[12.5px] font-semibold leading-none">Live</span>
+              <span className="text-[11px] leading-tight text-ink-3">
+                Talk about your sources by voice, in real time
               </span>
             </button>
           </div>
@@ -1403,6 +1453,7 @@ const StudioPanel = forwardRef<
           reAudio={reviseAudio}
           onReAudioChange={setReviseAudio}
           busy={reviseBusy}
+          status={reviseStatus}
           onCancel={() => reviseCtrlRef.current?.abort()}
           onClose={() => {
             if (reviseBusy !== null) return;
@@ -1550,6 +1601,7 @@ function ReviseModal({
   reAudio,
   onReAudioChange,
   busy,
+  status,
   onCancel,
   onClose,
   onRun,
@@ -1562,6 +1614,8 @@ function ReviseModal({
   reAudio: boolean;
   onReAudioChange: (v: boolean) => void;
   busy: "new" | "replace" | null;
+  /** Progress of a running revision, when it reports any. */
+  status?: string | null;
   /** Stops the running revision; nothing is saved. */
   onCancel: () => void;
   onClose: () => void;
@@ -1585,9 +1639,12 @@ function ReviseModal({
       footer={
         <>
           {busy !== null && (
-            <button onClick={onCancel} className="mr-auto rounded-md px-2 py-1.5 text-[12.5px] text-ink-3 transition-colors hover:bg-hover hover:text-ink">
-              Stop
-            </button>
+            <div className="mr-auto flex min-w-0 items-center gap-2">
+              <button onClick={onCancel} className="shrink-0 rounded-md px-2 py-1.5 text-[12.5px] text-ink-3 transition-colors hover:bg-hover hover:text-ink">
+                Stop
+              </button>
+              {status && <span className="truncate text-[12px] text-ink-3" aria-live="polite">{status}</span>}
+            </div>
           )}
           <GhostButton onClick={() => onRun(false)} disabled={busy !== null || !note.trim()}>
             {busy === "new" ? <Spinner size={13} /> : null}

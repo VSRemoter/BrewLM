@@ -11,6 +11,8 @@
  */
 import type { PassProgress } from "./interactiveProgress";
 import { streamChat, type StreamOptions } from "./llm";
+import { applyPatches, looksLikePatches, parsePatches } from "./pagePatch";
+import type { OutputStage } from "./usage";
 
 export interface InteractiveOptions {
   /** What to build, in the user's words; empty = the model picks something fitting from the sources. */
@@ -107,7 +109,7 @@ Hard requirements:
   - Text inside drawings must stay readable when they shrink: at least 12px as rendered, not just in viewBox units. Below about 600px, rearrange the drawing (stack its rows, fewer columns), drop secondary labels or move them into the caption — never just scale the whole drawing down until its text is tiny.
   - Never set overflow hidden or clip on html, body or a full-page wrapper to hide sideways overflow — fix the width instead.
 - Readable text (at least 13px), large click targets.
-- Theming: define every color as a CSS variable on :root (light palette) and override them under :root[data-theme="dark"]. The host sets data-theme on <html>.
+- Theming: define every color as a CSS variable on :root (light palette) and override them under :root[data-theme="dark"]. The host sets data-theme on <html> and may switch it while the page runs: canvas drawings read their colors from the CSS variables each time they draw, and a still canvas redraws on window's "brewlm-theme" event.
 - Math and symbols as plain text, Unicode or <sup>/<sub> — never LaTeX syntax; nothing renders it.
 - Plain, robust JavaScript: wrap it in an IIFE, guard against null elements, no console errors. Readable code — small named functions, no dead code.
 
@@ -126,6 +128,22 @@ export function buildPagePrompt(storyboard: string): string {
 /** Revision contract (the current HTML is passed as the content to revise). */
 export const INTERACTIVE_REVISE_FORMAT =
   "Return ONLY the complete revised HTML document — start with <!DOCTYPE html>, end with </html>, no markdown fences or commentary. Keep every hard requirement: fully self-contained (no external resources or network), no storage/alert/forms, CSS color variables with a :root[data-theme=\"dark\"] override, and a layout that fits a narrow panel (minmax(0,1fr) columns, wrapping rows, no overflow hidden on html/body).";
+
+/**
+ * How to answer a Fix or a revision with small edits (pagePatch.ts) instead of
+ * the whole page. A change that reshapes most of the page may still come back
+ * whole.
+ */
+export const INTERACTIVE_PATCH_FORMAT = `Reply with only the changes, as one or more blocks in exactly this form:
+
+<<<<<<< SEARCH
+lines copied exactly from the current page, enough of them to match one place only
+=======
+the lines that replace them
+>>>>>>> REPLACE
+
+Each SEARCH must match the current page exactly once, character for character. Blocks apply in order. No text outside the blocks. Keep every hard requirement: fully self-contained (no external resources or network), no storage/alert/forms, CSS color variables with a :root[data-theme="dark"] override, and a layout that fits a narrow panel.
+Only if the change reshapes most of the page, reply instead with the complete revised HTML document, from <!DOCTYPE html> to </html>.`;
 
 /**
  * Pull the HTML document out of a model reply (fences, preamble). Throws when
@@ -151,8 +169,16 @@ export function extractHtml(raw: string): string {
  * One streamed pass (storyboard or page) that reports what it has so far —
  * reply, reasoning and how long it has been writing — at most every 400 ms.
  */
-export async function streamPass(opts: StreamOptions & { onProgress?: (p: PassProgress) => void }): Promise<string> {
-  const { onProgress, ...request } = opts;
+export async function streamPass(
+  opts: StreamOptions & {
+    onProgress?: (p: PassProgress) => void;
+    /** Called once the pass ends, with where its time went (see OutputStage). */
+    onTiming?: (t: { waitMs: number; thinkMs: number; writeMs: number }) => void;
+  }
+): Promise<string> {
+  const { onProgress, onTiming, ...request } = opts;
+  const started = Date.now();
+  let firstThought = 0;
   let text = "";
   let thinking = "";
   let firstText = 0;
@@ -169,6 +195,7 @@ export async function streamPass(opts: StreamOptions & { onProgress?: (p: PassPr
       firstText = 0;
     },
     onReasoning: (r) => {
+      if (!firstThought && r) firstThought = Date.now();
       thinking = r;
       request.onReasoning?.(r);
       report();
@@ -179,6 +206,12 @@ export async function streamPass(opts: StreamOptions & { onProgress?: (p: PassPr
     text += delta;
     report();
   }
+  if (onTiming) {
+    const end = Date.now();
+    const writeFrom = firstText || end;
+    const thinkFrom = firstThought && firstThought < writeFrom ? firstThought : writeFrom;
+    onTiming({ waitMs: thinkFrom - started, thinkMs: writeFrom - thinkFrom, writeMs: end - writeFrom });
+  }
   return text;
 }
 
@@ -188,17 +221,95 @@ export async function streamPass(opts: StreamOptions & { onProgress?: (p: PassPr
  * and time left (interactiveProgress.ts).
  */
 export async function writePage(
-  opts: StreamOptions & { signal: AbortSignal; onProgress?: (p: PassProgress) => void }
+  opts: Parameters<typeof streamPass>[0] & { signal: AbortSignal }
 ): Promise<string> {
   return extractHtml(await streamPass({ thinkingBudget: PAGE_THINKING_BUDGET, ...opts }));
 }
 
 /**
- * Most tokens a page build (new page, Fix, revision) may spend thinking. The
- * storyboard already did the planning; left alone, a reasoning model can
- * think through its whole output allowance and never write the page.
+ * Change an existing page (Fix, revision): ask for SEARCH/REPLACE edits first,
+ * and when they can't be placed, or the reply is neither edits nor a page, ask
+ * once more for the whole page. `editPrompt` ends with INTERACTIVE_PATCH_FORMAT,
+ * `fullPrompt` with INTERACTIVE_REVISE_FORMAT; both share `system`.
  */
-export const PAGE_THINKING_BUDGET = 8000;
+export async function editPage(
+  opts: Omit<StreamOptions, "messages"> & {
+    signal: AbortSignal;
+    current: string;
+    system: string;
+    editPrompt: string;
+    fullPrompt: string;
+    onProgress?: (p: PassProgress) => void;
+    /** Called when the edits didn't apply and the whole page is being rewritten. */
+    onRewrite?: () => void;
+    /** Each model call's timing: "Edits", then "Rewrite" if it came to that. */
+    onStage?: (stage: OutputStage) => void;
+  }
+): Promise<string> {
+  const { current, system, editPrompt, fullPrompt, onRewrite, onStage, ...request } = opts;
+  const messages = (content: string) => [
+    { role: "system" as const, content: system },
+    { role: "user" as const, content },
+  ];
+  const raw = await streamPass({
+    thinkingBudget: PAGE_THINKING_BUDGET,
+    ...request,
+    messages: messages(editPrompt),
+    onTiming: (t) => onStage?.({ label: "Edits", ...t }),
+  });
+  const patches = looksLikePatches(raw) ? parsePatches(raw) : null;
+  const patched = patches ? applyPatches(current, patches) : null;
+  if (patched !== null) {
+    try {
+      return extractHtml(patched);
+    } catch {
+      /* an edit broke the document's frame: rewrite it whole */
+    }
+  } else if (!patches) {
+    try {
+      return extractHtml(raw);
+    } catch {
+      /* neither edits nor a whole page */
+    }
+  }
+  if (request.signal.aborted) throw new DOMException("Aborted", "AbortError");
+  onRewrite?.();
+  return writePage({ ...request, messages: messages(fullPrompt), onTiming: (t) => onStage?.({ label: "Rewrite", ...t }) });
+}
+
+/**
+ * Most tokens a page build (new page, revision) may spend thinking. The
+ * storyboard already did the planning; left alone, a reasoning model can
+ * think through its whole output allowance and never write the page, and
+ * every thousand thinking tokens is another 10–20 s before the page starts.
+ */
+export const PAGE_THINKING_BUDGET = 3000;
+
+/** Most tokens planning a storyboard may spend thinking: a ~700-word plan needs little. */
+export const STORYBOARD_THINKING_BUDGET = 2000;
+
+/* ------------------------------ fresh pages ------------------------------ */
+
+/**
+ * Pages just built or revised on this device and not yet shown. The first time
+ * one is shown, an error while it starts up is fixed automatically, once
+ * (small edits, so seconds); a page that was fixed is never marked, so a fix
+ * can't loop, and opening an older page never spends anything unasked.
+ */
+const freshPages = new Set<string>();
+
+export function markFreshPage(html: string): void {
+  freshPages.add(html);
+  while (freshPages.size > 5) freshPages.delete(freshPages.values().next().value as string);
+}
+
+/** Whether `html` was fresh; it no longer is after this. */
+export function takeFreshPage(html: string): boolean {
+  return freshPages.delete(html);
+}
+
+/** How long after it loads an error still counts as the page failing to start. */
+export const STARTUP_ERROR_MS = 5000;
 
 /* --------------------------------- sandbox --------------------------------- */
 
@@ -221,6 +332,14 @@ const PAGE_CSP =
  */
 export const SANDBOX_READY = "brewlm-sandbox-ready";
 export const SANDBOX_PAGE = "brewlm-sandbox-page";
+/**
+ * Theme and Text size changes while a page runs: posted to the running page,
+ * which restyles itself (and fires "brewlm-theme"), so a game or simulation
+ * keeps its state instead of restarting.
+ */
+export const SANDBOX_VIEW = "brewlm-sandbox-view";
+
+const zoomRule = (zoom: number) => (zoom !== 1 ? `html{zoom:${zoom}}` : "");
 
 /**
  * Safety net for pages that are wider than the frame: models often hide
@@ -231,18 +350,22 @@ export const SANDBOX_PAGE = "brewlm-sandbox-page";
 export const PAGE_SCROLL_STYLE = "<style>html,body{overflow-x:auto!important}</style>";
 
 /**
- * The page as the iframe gets it: CSP, theme, a scroll safety net and an
- * error reporter injected at the top of <head>. `zoom` is the app's Text size:
+ * The page as the iframe gets it: CSP, theme, a scroll safety net, an error
+ * reporter and a SANDBOX_VIEW listener injected at the top of <head>. `zoom` is the app's Text size:
  * the frame cancels the app's zoom (WebKit lays a zoomed iframe out wider than
  * the box it draws into, cutting off the right side), so the page zooms itself.
  */
 export function sandboxDoc(html: string, dark: boolean, zoom = 1): string {
   const theme = dark ? "dark" : "light";
-  const zoomStyle = zoom !== 1 ? `\n<style>html{zoom:${zoom}}</style>` : "";
   const head = `<meta http-equiv="Content-Security-Policy" content="${PAGE_CSP}">
 <meta name="color-scheme" content="${theme}">
-${PAGE_SCROLL_STYLE}${zoomStyle}
+${PAGE_SCROLL_STYLE}
+<style id="brewlm-zoom">${zoomRule(zoom)}</style>
 <script>(function(){document.documentElement.setAttribute("data-theme","${theme}");
+addEventListener("message",function(e){var m=e.data;if(e.source!==parent||!m||m.type!=="${SANDBOX_VIEW}")return;
+var t=m.dark===true?"dark":"light",d=document.documentElement;if(d.getAttribute("data-theme")!==t){d.setAttribute("data-theme",t);
+var c=document.querySelector('meta[name="color-scheme"]');if(c)c.setAttribute("content",t);dispatchEvent(new Event("brewlm-theme"))}
+var z=Number(m.zoom),s=document.getElementById("brewlm-zoom");if(s&&z>0&&z<5)s.textContent=z===1?"":"html{zoom:"+z+"}"});
 var send=function(m){try{parent.postMessage({type:"${INTERACTIVE_ERROR_MESSAGE}",message:String(m).slice(0,400)},"*")}catch(e){}};
 addEventListener("error",function(e){send((e.message||"Script error")+(e.lineno?" (line "+e.lineno+")":""))});
 addEventListener("unhandledrejection",function(e){send((e.reason&&e.reason.message)||e.reason||"Unhandled promise rejection")});

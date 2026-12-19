@@ -92,7 +92,7 @@ async function searchOpenRouter(
 ): Promise<WebHit[]> {
   const provider = via === "openrouter" ? await openRouterPrefs(model) : null;
   const api = openRouterApi(via, apiKey);
-  const res = await fetch(`${api.base}/chat/completions`, {
+  const res = await api.fetch(`${api.base}/chat/completions`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -391,7 +391,7 @@ async function answerOpenRouter(
 ): Promise<WebAnswerOutcome> {
   const provider = via === "openrouter" ? await openRouterPrefs(model) : null;
   const api = openRouterApi(via, apiKey);
-  const res = await fetch(`${api.base}/chat/completions`, {
+  const res = await api.fetch(`${api.base}/chat/completions`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",

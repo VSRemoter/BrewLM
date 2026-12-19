@@ -251,6 +251,10 @@ export interface Settings {
   ttsVoiceSam: string;
   /** Direction for how the hosts should sound (tone, pace, accent…). OpenAI TTS only. */
   ttsInstructions: string;
+  /** Studio Live: OpenRouter's real-time voice model (live.ts). */
+  liveModel: string;
+  /** Studio Live: the voice it speaks with. */
+  liveVoice: string;
   /** Sampling temperature; null = provider default (the param is never sent). */
   temperature: number | null;
   /** Reasoning effort for models that think before answering. */

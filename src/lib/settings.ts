@@ -28,6 +28,7 @@ import { loadOpenRouterCatalog } from "./modelLimits";
 import { parseRouting, serializeRouting } from "./routing";
 import { aiConfigNow, brewlmChatModels, brewlmSession, currentBrewlmModel } from "./brewlmAi";
 import { getSyncStatus } from "./sync";
+import { DEFAULT_LIVE_MODEL, DEFAULT_LIVE_VOICE, LIVE_MODELS, LIVE_VOICES } from "./liveConfig";
 
 const DEFAULT_MODELS: Record<Provider, string> = {
   brewlm: "deepseek/deepseek-v4.1-flash-1214",
@@ -280,6 +281,8 @@ const SERIALIZERS: { [K in keyof Settings]: (s: Settings) => string } = {
   ttsVoiceAlex: (s) => s.ttsVoiceAlex,
   ttsVoiceSam: (s) => s.ttsVoiceSam,
   ttsInstructions: (s) => s.ttsInstructions,
+  liveModel: (s) => (s.liveModel === DEFAULT_LIVE_MODEL ? "" : s.liveModel),
+  liveVoice: (s) => (s.liveVoice === DEFAULT_LIVE_VOICE ? "" : s.liveVoice),
   temperature: (s) => (s.temperature == null ? "" : String(s.temperature)),
   thinking: (s) => s.thinking,
   maxOutput: (s) => (s.maxOutput == null ? "" : String(s.maxOutput)),
@@ -340,7 +343,7 @@ export async function loadSettings(): Promise<Settings> {
     imageRunsOn, localImageBaseUrl, localImageKey, localImageModel, localImageApi,
     localSttEngine, builtinWhisperModel, localEmbedBaseUrl, localEmbedKey, localVisionBaseUrl, localVisionKey, localImageWorkflow, localTtsEngine,
     animateBackgrounds, look, myLooks, appIcon, agentTools, agentStudio, chatQuotes, showChatQuotes,
-    figureReading, keepOriginalAudio,
+    figureReading, keepOriginalAudio, liveModel, liveVoice,
   ] = await Promise.all([
     getSetting("openrouterKey"),
     getSetting("openaiKey"),
@@ -419,6 +422,8 @@ export async function loadSettings(): Promise<Settings> {
     getSetting("showChatQuotes"),
     getSetting("figureReading"),
     getSetting("keepOriginalAudio"),
+    getSetting("liveModel"),
+    getSetting("liveVoice"),
   ]);
   // Validate what we read — earlier builds may have persisted garbage values.
   const ttsProv: TtsProvider = (Object.keys(TTS_PROVIDER_LABELS) as TtsProvider[]).includes(
@@ -502,6 +507,8 @@ export async function loadSettings(): Promise<Settings> {
     ttsVoiceAlex: scrubVoice(ttsVoiceAlex) || DEFAULT_TTS.ttsVoiceAlex,
     ttsVoiceSam: scrubVoice(ttsVoiceSam) || DEFAULT_TTS.ttsVoiceSam,
     ttsInstructions: ttsInstructions || DEFAULT_TTS.ttsInstructions,
+    liveModel: LIVE_MODELS.some((m) => m.id === liveModel) ? liveModel : DEFAULT_LIVE_MODEL,
+    liveVoice: LIVE_VOICES.includes(liveVoice) ? liveVoice : DEFAULT_LIVE_VOICE,
     temperature: safeTemp,
     thinking: pick(thinking, Object.keys(THINKING_LABELS) as Thinking[], DEFAULT_BEHAVIOR.thinking),
     maxOutput: safeMaxOutput,

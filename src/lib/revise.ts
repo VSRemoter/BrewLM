@@ -6,7 +6,9 @@
  */
 import { complete, isAbortError } from "./llm";
 import { cleanItems, readItems } from "./studyDeck";
-import { INTERACTIVE_REVISE_FORMAT, parseInteractive, writePage } from "./interactive";
+import { INTERACTIVE_PATCH_FORMAT, INTERACTIVE_REVISE_FORMAT, editPage, parseInteractive, writePage } from "./interactive";
+import type { PassProgress } from "./interactiveProgress";
+import type { OutputStage } from "./usage";
 import { MINDMAP_FORMAT } from "./studio";
 import { documentFromReply, documentReviseContent, documentReviseFormat, parseDocument } from "./document";
 import { writeInParts } from "./longWrite";
@@ -91,6 +93,10 @@ export async function reviseOutput(opts: {
   settings: Settings;
   system: string;
   request: ReviseRequest;
+  /** How far a page revision has got, for a status line (interactive only). */
+  onPageProgress?: (p: PassProgress) => void;
+  /** Where a page revision's time went (interactive only). */
+  onStage?: (stage: OutputStage) => void;
 }): Promise<string> {
   const { a, note, reAudio, settings } = opts;
   const signal = opts.request.signal;
@@ -105,9 +111,21 @@ export async function reviseOutput(opts: {
       { role: "user" as const, content: revisePrompt },
     ],
   };
-  // Pages come back as a whole HTML document; writePage extracts and checks it.
+  // Pages come back as small edits to the current page, or whole when the edits
+  // can't be placed (editPage); either way the result is a checked HTML document.
   // Documents may be longer than one reply: a cut-off one is continued.
-  const raw = a.kind === "interactive" ? await writePage(request) : doc ? await writeInParts(request) : await complete(request);
+  const raw =
+    a.kind === "interactive"
+      ? await editPage({
+          ...opts.request,
+          current: reviseContent(a),
+          system: opts.system,
+          editPrompt: `Here is the current "${a.title}" page:\n\n${reviseContent(a)}\n\nRevise it according to this instruction: ${note}\n\n${INTERACTIVE_PATCH_FORMAT}`,
+          fullPrompt: revisePrompt,
+          onProgress: opts.onPageProgress,
+          onStage: opts.onStage,
+        })
+      : doc ? await writeInParts(request) : await complete(request);
 
   let data: string;
   if (a.kind === "flashcards" || a.kind === "quiz") {

@@ -8,6 +8,7 @@ import { pickGoal, skipTour, useTour } from "../../lib/tour";
 import type { TourGoal } from "../../lib/tourSamples";
 import type { Settings } from "../../lib/types";
 import { BrewIcon } from "../BrewIcon";
+import { useAiAccess } from "../settings/BrewLmAi";
 import { useSyncStatus } from "../settings/SyncSection";
 import { PrimaryButton } from "../ui";
 import AiSetup from "./AiSetup";
@@ -71,7 +72,9 @@ export default function Welcome({
   const [goal, setGoal] = useState<TourGoal | undefined>(record.goal);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const on = !!activeKey(settings);
+  const { access } = useAiAccess();
+  // As AiSetup decides it: BrewLM AI counts once the account's plan includes it.
+  const on = !!activeKey(settings) && (settings.provider !== "brewlm" || access === "ok");
 
   const setTone = async (tone: Tone) => {
     const look = { ...settings.look, matchSystem: tone === "match" };

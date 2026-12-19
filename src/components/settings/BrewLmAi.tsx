@@ -172,7 +172,7 @@ export function BrewLmAiStatusRow() {
               <div className="text-[12px] font-medium text-warn">Needs AI Tall or AI Latte</div>
               <button
                 onClick={() => {
-                  requestPlanPicker();
+                  requestPlanPicker("ai");
                   goToSettingsSection("sync");
                 }}
                 className={`mt-2 ${smallButton}`}
@@ -404,7 +404,7 @@ export function AiBlockedNotice({ message, onOpenSettings }: { message: string; 
   const plan = status.account?.plan;
   const interval = status.account?.interval ?? "year";
   const settingsAt = (id: "ai" | "sync") => {
-    if (id === "sync" && block === "plan") requestPlanPicker();
+    if (id === "sync" && block === "plan") requestPlanPicker("ai");
     openSettingsAt(id);
     onOpenSettings();
   };

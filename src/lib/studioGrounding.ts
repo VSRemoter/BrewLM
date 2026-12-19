@@ -10,8 +10,9 @@
  */
 import { buildSystemPrompt } from "../components/ChatPanel";
 import { chunksForSource, sourceText } from "./db";
-import { contextBudget, ensureServerContext } from "./local";
+import { contextBudget, ensureServerContext, type ContextBudget } from "./local";
 import {
+  cachedSourceNotes,
   chunkText,
   ensureIndexed,
   excerptByRelevance,
@@ -19,6 +20,7 @@ import {
   isRetrievable,
   notebookNotes,
   rankChunks,
+  shareNotes,
   type RetrievedChunk,
   wholeNotebookFits,
 } from "./rag";
@@ -38,6 +40,8 @@ export interface StudioGroundingOptions {
   role?: { persona: string; rules: string };
   onPhase?: (phase: string) => void;
   signal?: AbortSignal;
+  /** A smaller budget than the chat model's (Live's instructions have a hard cap). */
+  budget?: ContextBudget;
 }
 
 /** The system prompt for one Studio output grounded in `sources`. */
@@ -50,7 +54,7 @@ export async function studioSystemPrompt(
   // Part of a source (a page or time range): never indexed under the real source's id.
   if (!scoped) await ensureIndexed(sources, settings);
   await ensureServerContext(settings, { load: true });
-  const budget = contextBudget(settings);
+  const budget = opts.budget ?? contextBudget(settings);
   const textual = sources.filter(isRetrievable);
   if (textual.length === 0 || wholeNotebookFits(textual, budget.sources)) {
     return buildSystemPrompt(sources, [], undefined, { budget, whole: textual.length > 0, role: opts.role });
@@ -78,6 +82,59 @@ export async function studioSystemPrompt(
     budget: { ...budget, sources: room },
     role: opts.role,
     notes,
+  });
+}
+
+/**
+ * Grounding that starts at once, with no AI call first (Studio → Live, where
+ * the user is waiting to talk): the whole notebook when it fits; otherwise
+ * each source gets an even share of the budget, filled with its notes when
+ * another tool already wrote them, else with passages spread evenly through
+ * it from start to end.
+ */
+export async function quickSystemPrompt(
+  sources: Source[],
+  opts: { budget: ContextBudget; role?: { persona: string; rules: string } }
+): Promise<string> {
+  const { budget, role } = opts;
+  const scoped = sources.some((s) => s.scoped);
+  const textual = inDocumentOrder(sources.filter(isRetrievable));
+  if (textual.length === 0 || wholeNotebookFits(textual, budget.sources)) {
+    return buildSystemPrompt(sources, [], undefined, { budget, whole: textual.length > 0, role });
+  }
+  const shares = shareNotes(
+    textual.map((s) => sourceText(s).length + s.title.length + 8),
+    budget.sources
+  );
+  const notes: string[] = [];
+  const passages: RetrievedChunk[] = [];
+  for (const [i, src] of textual.entries()) {
+    const share = shares[i];
+    const ready = scoped ? null : await cachedSourceNotes(src);
+    if (ready && ready.length + src.title.length + 8 <= share) {
+      notes.push(`### ${src.title}\n${ready}`);
+      continue;
+    }
+    const stored = scoped ? [] : await chunksForSource(src.id);
+    const chunks = stored.length > 0 ? stored : chunkText(sourceText(src));
+    const size = chunks.reduce((n, c) => n + c.text.length + 48, 0);
+    // Every k-th passage, so the whole source is represented, not just its start.
+    const every = size <= share ? 1 : Math.ceil(size / share);
+    let used = 0;
+    for (const [k, c] of chunks.entries()) {
+      if (k % every !== 0) continue;
+      // A passage longer than what's left (many sources, small shares) is cut to fit.
+      const room = share - used - 48;
+      if (room < 120) break;
+      const text = c.text.length <= room ? c.text : c.text.slice(0, room);
+      used += text.length + 48;
+      passages.push(passage(src, c.page, text, k));
+    }
+  }
+  return buildSystemPrompt(sources, [], passages.length > 0 ? passages : undefined, {
+    budget,
+    role,
+    notes: notes.length > 0 ? notes.join("\n\n") : undefined,
   });
 }
 

@@ -131,6 +131,8 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   { id: "local-voices-from", section: "audio", label: "Local voices from", help: "The built-in voice or a speech server.", keywords: "kokoro speech server offline", fallback: "voice-provider" },
   { id: "builtin-voice", section: "audio", label: "Built-in voice", help: "Kokoro, a small open voice model that runs inside BrewLM.", keywords: "kokoro offline download", fallback: "voice-provider" },
   { id: "speech-server", section: "audio", label: "Speech server", help: "A local server that makes the voices.", keywords: "tts server local offline", fallback: "voice-provider" },
+  { id: "live-model", section: "audio", label: "Real-time voice model", help: "The model Studio → Live talks with: GPT-Live 1 through OpenRouter.", keywords: "live realtime real-time voice conversation talk gpt-live openrouter speech" },
+  { id: "live-voice", section: "audio", label: "Live voice", help: "The voice Studio → Live speaks with.", keywords: "live realtime voice speaker marin cedar", fallback: "live-model" },
 
   // Usage & Cost
   { id: "usage", section: "usage", label: "Usage & Cost", help: "Tokens used and money spent over time, by model and feature. Export as CSV.", keywords: "tokens spend cost money price bill csv export" },
@@ -148,7 +150,7 @@ export const SETTINGS_INDEX: SettingEntry[] = [
 
 
   // Sync
-  { id: "sync-signin", section: "sync", label: "Sign in to Sync", help: "Free for 14 days. We'll email you a sign-in link.", keywords: "account login log in email" },
+  { id: "sync-signin", section: "sync", label: "Sign in or sign up", help: "Use the same email on every device. New accounts get 14 days free. We'll email you a sign-in link.", keywords: "account login log in sign up register email another device" },
   { id: "sync-account", section: "sync", label: "Account and plan", help: "Your BrewLM account, plan and trial.", keywords: "subscription billing upgrade plus pro max plans" },
   { id: "sync-cancel", section: "sync", label: "Cancel plan", help: "Stop your plan renewing.", keywords: "cancel subscription unsubscribe refund money back stop billing end plan" },
   { id: "sync-storage", section: "sync", label: "Sync storage", help: "How much of your sync storage is used.", keywords: "space quota full" },

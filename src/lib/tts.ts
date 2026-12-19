@@ -138,7 +138,7 @@ async function requestOpenRouterAudio(
   throwIfAborted(signal);
   // Provider routing is the user's own OpenRouter setting.
   const provider = api.base === OPENROUTER_API ? await openRouterPrefs(model) : null;
-  const resp = await fetch(`${api.base}/chat/completions`, {
+  const resp = await api.fetch(`${api.base}/chat/completions`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${api.key}`,
@@ -234,7 +234,7 @@ async function openRouterSpeech(
   signal?: AbortSignal
 ): Promise<{ bytes: Uint8Array; rate: number }> {
   throwIfAborted(signal);
-  const resp = await fetch(`${api.base}/audio/speech`, {
+  const resp = await api.fetch(`${api.base}/audio/speech`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${api.key}`,

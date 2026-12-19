@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildStoryboardPrompt, extractHtml, PAGE_SCROLL_STYLE, PAGE_SYSTEM, parseInteractive, sandboxDoc, STORYBOARD_ROLE } from "./interactive";
+import { buildStoryboardPrompt, editPage, extractHtml, PAGE_SCROLL_STYLE, PAGE_SYSTEM, parseInteractive, sandboxDoc, STORYBOARD_ROLE } from "./interactive";
+import { streamChat } from "./llm";
 
 // The page builder streams through llm.ts, which needs the app's platform layer; these helpers don't.
 vi.mock("./llm", () => ({ streamChat: vi.fn() }));
@@ -47,8 +48,8 @@ describe("sandboxDoc", () => {
   });
 
   it("applies the app's Text size inside the page, and nothing extra at 100%", () => {
-    expect(sandboxDoc(PAGE, false, 1.4)).toContain("<style>html{zoom:1.4}</style>");
-    expect(sandboxDoc(PAGE, false)).not.toContain("html{zoom");
+    expect(sandboxDoc(PAGE, false, 1.4)).toContain('<style id="brewlm-zoom">html{zoom:1.4}</style>');
+    expect(sandboxDoc(PAGE, false)).toContain('<style id="brewlm-zoom"></style>');
     expect(sandboxDoc(PAGE, false, 1)).toBe(sandboxDoc(PAGE, false));
   });
 
@@ -119,5 +120,59 @@ describe("streamPass", () => {
     expect(out).toBe("<!DOCTYPE html><html></html>");
     // Reports are throttled: the first one (the reasoning) always goes out.
     expect(seen[0]).toEqual({ text: "", thinking: "Let me think" });
+  });
+});
+
+describe("editPage", () => {
+  const replies = (...texts: string[]) => {
+    const asked: string[] = [];
+    vi.mocked(streamChat).mockImplementation((opts) => {
+      asked.push(String(opts.messages[1].content));
+      const text = texts.shift() ?? "";
+      return (async function* () {
+        yield text;
+      })();
+    });
+    return asked;
+  };
+  const run = (onRewrite?: () => void) =>
+    editPage({
+      provider: "openrouter",
+      apiKey: "k",
+      model: "m",
+      signal: new AbortController().signal,
+      current: PAGE,
+      system: "sys",
+      editPrompt: "EDIT",
+      fullPrompt: "FULL",
+      onRewrite,
+    });
+
+  it("applies small edits without rewriting the page", async () => {
+    const asked = replies("<<<<<<< SEARCH\n<script>1</script>\n=======\n<script>2</script>\n>>>>>>> REPLACE");
+    expect(await run()).toBe(PAGE.replace("<script>1</script>", "<script>2</script>"));
+    expect(asked).toEqual(["EDIT"]);
+  });
+
+  it("takes a whole page when the model sends one", async () => {
+    const other = PAGE.replace("AP", "New");
+    const asked = replies(other);
+    expect(await run()).toBe(other);
+    expect(asked).toEqual(["EDIT"]);
+  });
+
+  it("asks for the whole page when an edit can't be placed", async () => {
+    const other = PAGE.replace("AP", "Whole");
+    const asked = replies("<<<<<<< SEARCH\nnot in the page\n=======\nx\n>>>>>>> REPLACE", other);
+    const onRewrite = vi.fn();
+    expect(await run(onRewrite)).toBe(other);
+    expect(asked).toEqual(["EDIT", "FULL"]);
+    expect(onRewrite).toHaveBeenCalledOnce();
+  });
+
+  it("asks for the whole page when an edit breaks the document's frame", async () => {
+    const asked = replies("<<<<<<< SEARCH\n</body></html>\n=======\n</body>\n>>>>>>> REPLACE", PAGE);
+    expect(await run()).toBe(PAGE);
+    expect(asked).toEqual(["EDIT", "FULL"]);
   });
 });

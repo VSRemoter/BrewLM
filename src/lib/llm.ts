@@ -71,8 +71,8 @@ export interface StreamOptions {
    * Most tokens to spend thinking, for steps where long thinking buys nothing
    * (the planning is done) and can eat the whole output allowance. OpenRouter
    * takes it as `reasoning.max_tokens` (and maps it for effort-only models);
-   * OpenAI and Anthropic get "low" effort instead; local servers ignore it.
-   * Has no effect when thinking is Off.
+   * OpenAI, Anthropic and local servers get "low" effort instead (a cap no
+   * larger than what Low maps to on OpenRouter). Has no effect when thinking is Off.
    */
   thinkingBudget?: number;
   /** Settings → Max output, in tokens. null or undefined = automatic. */
@@ -740,7 +740,11 @@ async function openAICompatibleRequest(opts: StreamOptions) {
       if (effort) setEffort(effort);
     }
   }
-  const localThinking = local ? localThinkingFields(opts.thinking) : null;
+  // Local servers take no token cap, so a thinking budget means low effort, Auto included:
+  // a local model that thinks by default is the slowest place to think at length.
+  const localThinking = local
+    ? localThinkingFields(opts.thinkingBudget && opts.thinking !== "off" ? "low" : opts.thinking)
+    : null;
   if (localThinking) Object.assign(body, localThinking);
   if (opts.jsonMode && opts.provider === "openai") {
     body.response_format = { type: "json_object" };
@@ -871,7 +875,8 @@ async function* streamOpenAICompatible(opts: StreamOptions): AsyncGenerator<stri
     return false;
   };
   for (;;) {
-    const res = await (local ? platform.fetch : fetch)(base, {
+    // BrewLM AI goes through the app's own fetch too: the desktop app's origin isn't on the sync server's CORS list.
+    const res = await (local || opts.provider === "brewlm" ? platform.fetch : fetch)(base, {
       method: "POST",
       headers,
       body: JSON.stringify(body),

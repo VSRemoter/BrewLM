@@ -1654,6 +1654,41 @@ export async function openCheckout(plan: PaidPlan, interval: "month" | "year"): 
   if (!account) throw new Error("Sign in first.");
   const { url } = await accountApi<{ url: string }>("/v1/billing/checkout", "POST", { plan, interval }, account.session);
   await platform.openUrl(url);
+  watchForNewPlan();
+}
+
+/** How long, and how often, to look for the plan a checkout bought. */
+const PLAN_WATCH_MS = 15 * 60_000;
+const PLAN_WATCH_EVERY_MS = 10_000;
+let stopPlanWatch: (() => void) | null = null;
+
+/**
+ * After a checkout opens in the browser: refresh the account every few seconds,
+ * and as soon as the app is back in front, until the plan changes (Polar's
+ * webhook lands within seconds of paying) or 15 minutes pass. Without this the
+ * new plan, and BrewLM AI with it, only showed up at the next 10-minute
+ * refresh, or never on a device that hadn't turned on sync yet.
+ */
+function watchForNewPlan(): void {
+  stopPlanWatch?.();
+  const planNow = () => `${status.account?.plan}:${status.account?.interval ?? ""}`;
+  const before = planNow();
+  const until = Date.now() + PLAN_WATCH_MS;
+  const check = () => {
+    if (!account || Date.now() > until) return stop();
+    void refreshAccount()
+      .then(() => planNow() !== before && stop())
+      .catch(() => {});
+  };
+  const timer = setInterval(check, PLAN_WATCH_EVERY_MS);
+  const onFocus = () => check();
+  window.addEventListener("focus", onFocus);
+  const stop = () => {
+    clearInterval(timer);
+    window.removeEventListener("focus", onFocus);
+    if (stopPlanWatch === stop) stopPlanWatch = null;
+  };
+  stopPlanWatch = stop;
 }
 
 /**

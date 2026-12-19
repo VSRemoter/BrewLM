@@ -274,7 +274,7 @@ function SignInCard() {
             <Row
               setting="sync-signin"
               label="Check your email"
-              desc={`We sent a sign-in link to ${email}. Open it, check the page shows this code, and press “Yes, sign in”.`}
+              desc={`We sent a sign-in link to ${email}. Open it, check the page shows this code, and press “Yes, sign in”. Not there after a minute? Look in your spam folder.`}
               alignTop
             >
               <div className="flex w-72 flex-col items-end gap-2">
@@ -299,8 +299,8 @@ function SignInCard() {
             <>
               <Row
                 setting="sync-signin"
-                label="Sign in"
-                desc="Free for 14 days, no card needed. We'll email you a link — no password for your account."
+                label="Sign in or sign up"
+                desc="Already use BrewLM on another device? Use the same email to bring your library and plan here. New? Sync is free for 14 days, no card needed. We'll email you a link, so there's no account password."
                 alignTop
               >
                 <div className="w-72">
@@ -635,8 +635,9 @@ function LeaveRow({ account, onError, onLeave }: { account: AccountInfo; onError
 }
 
 function AccountCard({ account }: { account: AccountInfo }) {
-  // Opens straight away when a "See plans" button sent us here.
-  const [choosing, setChoosing] = useState(() => takePlanPicker());
+  // Opens straight away when a "See plans" button sent us here, unless it was
+  // to get BrewLM AI and this account already has it.
+  const [choosing, setChoosing] = useState(() => takePlanPicker(account.plan === "pro" || account.plan === "max"));
   const [leaving, setLeaving] = useState(false);
   const [fitting, setFitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -811,7 +812,12 @@ function UnlockCard() {
               </div>
             </Row>
           ) : mode === "password" ? (
-            <Row setting="sync-unlock" label="Enter your sync password" desc="The one you chose when you turned on sync." alignTop>
+            <Row
+              setting="sync-unlock"
+              label="Enter your sync password"
+              desc={`Your library is already syncing from another device. Enter the sync password you chose there to bring it to this ${HERE}.`}
+              alignTop
+            >
               <div className="w-72">
                 <input
                   type="password"

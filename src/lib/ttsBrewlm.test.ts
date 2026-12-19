@@ -7,7 +7,8 @@ let fail: (model: string, nth: number) => string | null = () => null;
 
 vi.mock("./db", () => ({ getSetting: async () => "", setSetting: async () => {}, hasSetting: async () => false }));
 vi.mock("./audioEncode", () => ({ encodeM4a: () => Promise.reject(new Error("no encoder in tests")) }));
-vi.mock("../platform", () => ({ platform: { kind: "desktop", fetch: async () => new Response("no", { status: 404 }) } }));
+// BrewLM AI requests go through the app's own fetch; here it hands them to the stubbed global one.
+vi.mock("../platform", () => ({ platform: { kind: "desktop", fetch: (url: string, init?: RequestInit) => globalThis.fetch(url, init) } }));
 vi.mock("./sync", async (original) => ({
   ...(await original<object>()),
   shareServer: () => ({ url: "https://sync.example", session: "sess-1" }),

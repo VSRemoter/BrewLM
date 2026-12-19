@@ -365,7 +365,9 @@ export default function AiSetup({
   const use = async (provider: Provider, key?: string) => {
     await patchSettings({
       provider,
-      model: defaultModelFor(provider),
+      // Keep the model already picked for this provider (e.g. a BrewLM AI tier that
+      // arrived by Sync from another device); a new provider starts on its default.
+      model: settings.provider === provider && settings.model ? settings.model : defaultModelFor(provider),
       ...(key && provider in KEY_SETTING ? { [KEY_SETTING[provider as KeyProvider]]: key } : {}),
     });
     await switched();
@@ -437,12 +439,15 @@ export default function AiSetup({
           desc={
             access === "ok"
               ? "Included with your plan. Nothing else to set up."
-              : "Included with the AI Tall and AI Latte plans. Sign in, choose a plan, and it works."
+              : access === "no-plan"
+                ? "Comes with the AI Tall and AI Latte plans. Choose one and it works, with nothing else to set up."
+                : "Comes with the AI Tall and AI Latte plans. Sign in to choose one, or to use the plan you already have."
           }
           onClick={() => {
             if (access === "ok") return void use("brewlm");
             wantsBrewlm.current = true;
-            requestPlanPicker();
+            // Signing in with a plan bought on another device: no picker, it just turns on.
+            requestPlanPicker("ai");
             openSettingsAt("sync");
             onOpenSettings();
           }}
