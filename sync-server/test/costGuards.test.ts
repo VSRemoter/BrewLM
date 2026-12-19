@@ -5,7 +5,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { afterAll, describe, expect, it } from "vitest";
-import { inboxOf, MAX_SIGN_INS_PER_HOUR_ALL, sha256 } from "../src/auth";
+import { inboxOf, MAX_SIGN_INS_PER_DAY_ALL, MAX_SIGN_INS_PER_HOUR_ALL, sha256 } from "../src/auth";
 import worker from "../src/index";
 import { capFactor, ipKey } from "../src/limits";
 import { MAX_UPLOADS_IN_FLIGHT, sharedBytes, STALE_SHARE_UPLOAD_MS, sweepShares } from "../src/shares";
@@ -274,6 +274,21 @@ describe("accounts and sign-in", () => {
     expect(res.status).toBe(429);
     expect(((await res.json()) as { error: string }).error).toMatch(/a lot of sign-ins/);
     await env.DB.prepare("DELETE FROM sign_ins WHERE email = 'flood@example.com'").run();
+  });
+
+  it("stops new-address sign-in emails past the daily total, but existing accounts still sign in", async () => {
+    // Spread over the last day, outside the current hour: a slow flood.
+    const then = Date.now() - 3 * 60 * 60 * 1000;
+    const stmt = env.DB.prepare("INSERT INTO sign_ins (pending_hash, token_hash, email, code, created_at, expires_at, ip, known) VALUES (?, ?, 'slow-flood@example.com', '0000', ?, ?, '', 0)");
+    const rows = [];
+    for (let i = 0; i < MAX_SIGN_INS_PER_DAY_ALL; i++) rows.push(stmt.bind(`sp-${i}-${then}`, `st-${i}-${then}`, then, then + 60_000));
+    await env.DB.batch(rows);
+    const fresh = await call("/v1/auth/start", { method: "POST", body: JSON.stringify({ email: "day-new@example.com" }), headers: { "cf-connecting-ip": "198.51.100.8" } });
+    expect(fresh.status).toBe(429);
+    await account("day-existing@example.com");
+    const existing = await call("/v1/auth/start", { method: "POST", body: JSON.stringify({ email: "day-existing@example.com" }), headers: { "cf-connecting-ip": "198.51.100.9" } });
+    expect(existing.status).toBe(200);
+    await env.DB.prepare("DELETE FROM sign_ins WHERE email = 'slow-flood@example.com'").run();
   });
 });
 

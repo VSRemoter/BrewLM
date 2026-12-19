@@ -31,11 +31,15 @@ const MAX_SIGN_INS_PER_HOUR = 5;
 /** Per network address, across emails: stops the server being used to spam people. */
 const MAX_SIGN_INS_PER_IP_HOUR = 20;
 /**
- * Sign-in emails for everyone together, per hour: far above real use, and a
- * ceiling on what a flood from many addresses can send (and cost) before the
- * sync guard (syncGuard.ts) says so.
+ * Sign-in emails to addresses without an account, all together, per hour:
+ * above real use, and low enough that a flood of made-up addresses can't use
+ * up Resend's daily allowance (100 a day on the free plan). Sign-ins for
+ * existing accounts and the admin's alert emails don't count here and keep
+ * the rest. Raise both with a bigger Resend plan.
  */
-export const MAX_SIGN_INS_PER_HOUR_ALL = 500;
+export const MAX_SIGN_INS_PER_HOUR_ALL = 30;
+/** The same over the last 24 hours, so a slow, steady flood can't use up the day either. */
+export const MAX_SIGN_INS_PER_DAY_ALL = 60;
 /** A session unused this long stops working (each use extends it). */
 export const SESSION_IDLE_MS = 90 * 24 * 60 * 60 * 1000;
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,63}$/;
@@ -128,15 +132,16 @@ export async function startSignIn(req: Request, env: Env): Promise<Response> {
   const recent = await env.DB.prepare(
     `SELECT (SELECT count(*) FROM sign_ins WHERE email = ?1 AND created_at > ?3) AS byEmail,
             (SELECT count(*) FROM sign_ins WHERE ip = ?2 AND ip != '' AND created_at > ?3) AS byIp,
-            (SELECT count(*) FROM sign_ins WHERE created_at > ?3 AND known = 0) AS byAll`
+            (SELECT count(*) FROM sign_ins WHERE created_at > ?3 AND known = 0) AS byAll,
+            (SELECT count(*) FROM sign_ins WHERE created_at > ?4 AND known = 0) AS byAllDay`
   )
-    .bind(email, ip, hourAgo)
-    .first<{ byEmail: number; byIp: number; byAll: number }>();
+    .bind(email, ip, hourAgo, now - 24 * 60 * 60 * 1000)
+    .first<{ byEmail: number; byIp: number; byAll: number; byAllDay: number }>();
   if ((recent?.byEmail ?? 0) >= MAX_SIGN_INS_PER_HOUR || (recent?.byIp ?? 0) >= MAX_SIGN_INS_PER_IP_HOUR)
     return json({ error: "Too many sign-in emails. Try again in an hour." }, 429);
   // The cap for everyone counts addresses without an account only: existing accounts can't be locked out by a flood of made-up ones.
-  if (!known && (recent?.byAll ?? 0) >= MAX_SIGN_INS_PER_HOUR_ALL) {
-    console.warn(`auth: ${recent?.byAll} sign-in emails this hour; refusing more`);
+  if (!known && ((recent?.byAll ?? 0) >= MAX_SIGN_INS_PER_HOUR_ALL || (recent?.byAllDay ?? 0) >= MAX_SIGN_INS_PER_DAY_ALL)) {
+    console.warn(`auth: ${recent?.byAll} new-address sign-in emails this hour, ${recent?.byAllDay} today; refusing more`);
     return json({ error: "BrewLM is getting a lot of sign-ins right now. Try again in a little while." }, 429);
   }
   // Only a request that sends an email is charged to the sign-in budget, so

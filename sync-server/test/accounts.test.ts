@@ -514,6 +514,8 @@ describe("production safeguards", () => {
   });
 
   it("limits sign-in emails per network address", async () => {
+    // Earlier tests' sign-ins would count toward the cap for everyone together, which isn't under test here.
+    await env.DB.prepare("DELETE FROM sign_ins").run();
     const start = (email: string) =>
       call("/v1/auth/start", {
         method: "POST",

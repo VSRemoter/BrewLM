@@ -202,6 +202,9 @@ describe("meter", () => {
 
   it("never lets traffic that sends no sign-in email use up the sign-in budget", async () => {
     // A flood of made-up paths, wrong tokens and sign-in polls, all with no account.
+    // Earlier tests' no-account requests (sign-in polls while making accounts)
+    // are sometimes recorded here by recordSpend's sampling: start from zero.
+    await env.DB.prepare("DELETE FROM request_days WHERE user_id IN (?, ?)").bind(UNAUTH, ANON).run();
     forgetSpentCache();
     expect(await spentToday(env, ANON)).toBe(0);
     expect(await spentToday(env, UNAUTH)).toBe(0);
