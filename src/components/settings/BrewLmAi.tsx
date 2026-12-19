@@ -58,6 +58,22 @@ export function useAiOffered(): boolean {
 }
 
 /**
+ * Whether Studio Live can be opened: the server's switch, off until OpenRouter
+ * approves realtime access. Off with no server too. Dev: VITE_LIVE=1 forces it on.
+ */
+export function useLiveOpen(): boolean {
+  const [live, setLive] = useState(aiConfigNow().live === true);
+  useEffect(() => {
+    let alive = true;
+    void loadAiConfig().then((c) => alive && setLive(c.live === true));
+    return () => {
+      alive = false;
+    };
+  }, []);
+  return live || import.meta.env.VITE_LIVE === "1";
+}
+
+/**
  * This month's allowance, refetched when the window regains focus (e.g. back
  * from a top-up checkout) and whenever `refresh` changes (e.g. an answer ended).
  */

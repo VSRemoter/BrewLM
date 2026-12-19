@@ -84,6 +84,19 @@
         "127.0.0.1"
       ],
       "port": 1432
+    },
+    {
+      "name": "web-node",
+      "runtimeExecutable": "/usr/local/bin/node",
+      "runtimeArgs": [
+        "node_modules/vite/bin/vite.js",
+        "--mode",
+        "web",
+        "--port",
+        "1430",
+        "--strictPort"
+      ],
+      "port": 1430
     }
   ]
 }

@@ -35,3 +35,6 @@ TURNSTILE_SECRET=
 # see and can buy them before that (you, testers). Accounts already on Pro or Max always keep theirs.
 AI_FOR_SALE=
 AI_EARLY_ACCESS=
+# Studio Live's switch: 1 lets the app open Live (OpenRouter's realtime voice); empty shows it as
+# "coming soon". `wrangler secret put LIVE_ON` with 1 turns it on without a deploy or app release.
+LIVE_ON=

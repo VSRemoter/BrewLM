@@ -715,7 +715,8 @@ export async function aiRoutes(req: Request, env: Env, path: string): Promise<Re
   if (path === "/v1/ai/config") {
     if (req.method !== "GET") return fail(405, "method not allowed");
     // forSale: the AI plans are open to everyone (signed-in accounts get their own answer from /v1/me).
-    return json({ ...AI_CONFIG, forSale: env.AI_FOR_SALE === "1" }, 200, "public, max-age=300");
+    // live: Studio Live is open (off until OpenRouter's realtime access is approved; the app shows it as coming soon).
+    return json({ ...AI_CONFIG, forSale: env.AI_FOR_SALE === "1", live: env.LIVE_ON === "1" }, 200, "public, max-age=300");
   }
   const proxied = path.startsWith("/v1/ai/openrouter/") ? path.slice("/v1/ai/openrouter/".length) : null;
   const route = proxied !== null ? "POST" : path === "/v1/ai/usage" ? "GET" : null;

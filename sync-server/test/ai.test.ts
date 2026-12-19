@@ -96,6 +96,11 @@ describe("BrewLM AI config", () => {
     expect(body.roles.embedding.dims).toBe(512);
     expect(JSON.stringify(body)).not.toMatch(/\$|usd|cost/i);
   });
+
+  it("keeps Studio Live switched off until LIVE_ON is set", async () => {
+    const body = (await (await call("/v1/ai/config")).json()) as { live: boolean };
+    expect(body.live).toBe(false);
+  });
 });
 
 describe("BrewLM AI keys", () => {

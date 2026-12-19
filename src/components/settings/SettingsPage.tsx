@@ -42,6 +42,7 @@ import SharingSection from "./SharingSection";
 import StudioSection from "./StudioSection";
 import SyncSection, { useSyncStatus } from "./SyncSection";
 import UsageSection from "./UsageSection";
+import { useLiveOpen } from "./BrewLmAi";
 
 const SECTIONS = [
   { id: "appearance", icon: Palette, group: 0 },
@@ -186,6 +187,7 @@ export default function SettingsPage({
 
   // Settings search: an empty field leaves the page as it was.
   const [query, setQuery] = useState("");
+  const liveOpen = useLiveOpen();
   const [active, setActive] = useState(0);
   const searchRef = useRef<HTMLInputElement>(null);
   const mainRef = useRef<HTMLElement>(null);
@@ -193,8 +195,8 @@ export default function SettingsPage({
   const visibleIds = sections.map((s) => s.id).join(" ");
   const hits = useMemo(() => {
     const visible = new Set(visibleIds.split(" "));
-    return searchSettings(query, (e) => visible.has(e.section) && (!e.desktop || platform.kind === "desktop"));
-  }, [query, visibleIds]);
+    return searchSettings(query, (e) => visible.has(e.section) && (!e.desktop || platform.kind === "desktop") && (!e.live || liveOpen));
+  }, [query, visibleIds, liveOpen]);
   /** The setting picked from search, to scroll to once its section is on screen. */
   // Opened from elsewhere to show one setting (openSettingsAt(section, "<setting id>")): reveal it the same way.
   const [reveal, setReveal] = useState<{ id: string } | null>(() => {

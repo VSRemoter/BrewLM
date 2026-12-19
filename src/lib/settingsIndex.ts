@@ -35,6 +35,8 @@ export interface SettingEntry {
   fallback?: string;
   /** Only in the desktop app. */
   desktop?: boolean;
+  /** Only while Studio Live is switched on. */
+  live?: boolean;
 }
 
 export const SETTINGS_INDEX: SettingEntry[] = [
@@ -131,8 +133,8 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   { id: "local-voices-from", section: "audio", label: "Local voices from", help: "The built-in voice or a speech server.", keywords: "kokoro speech server offline", fallback: "voice-provider" },
   { id: "builtin-voice", section: "audio", label: "Built-in voice", help: "Kokoro, a small open voice model that runs inside BrewLM.", keywords: "kokoro offline download", fallback: "voice-provider" },
   { id: "speech-server", section: "audio", label: "Speech server", help: "A local server that makes the voices.", keywords: "tts server local offline", fallback: "voice-provider" },
-  { id: "live-model", section: "audio", label: "Real-time voice model", help: "The model Studio → Live talks with: GPT-Live 1 through OpenRouter.", keywords: "live realtime real-time voice conversation talk gpt-live openrouter speech" },
-  { id: "live-voice", section: "audio", label: "Live voice", help: "The voice Studio → Live speaks with.", keywords: "live realtime voice speaker marin cedar", fallback: "live-model" },
+  { id: "live-model", section: "audio", desktop: true, live: true, label: "Real-time voice model", help: "The model Studio → Live talks with: GPT-Live 1 through OpenRouter.", keywords: "live realtime real-time voice conversation talk gpt-live openrouter speech" },
+  { id: "live-voice", section: "audio", desktop: true, live: true, label: "Live voice", help: "The voice Studio → Live speaks with.", keywords: "live realtime voice speaker marin cedar", fallback: "live-model" },
 
   // Usage & Cost
   { id: "usage", section: "usage", label: "Usage & Cost", help: "Tokens used and money spent over time, by model and feature. Export as CSV.", keywords: "tokens spend cost money price bill csv export" },

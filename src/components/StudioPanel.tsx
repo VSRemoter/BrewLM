@@ -41,7 +41,7 @@ import { deepResearch } from "../lib/research";
 import { activeKey, noKeyMessage } from "../lib/settings";
 import { askForAi } from "../lib/tour";
 import { aiBlock } from "../lib/brewlmAi";
-import { AiBlockedNotice } from "./settings/BrewLmAi";
+import { AiBlockedNotice, useLiveOpen } from "./settings/BrewLmAi";
 import {
   addOutputUsage,
   meterModel,
@@ -70,7 +70,6 @@ import { documentTitle, type StudioCommand } from "../lib/studioCommands";
 import {
   buildDocumentPrompt,
   DOC_FORMAT_INFO,
-  DOC_FORMATS,
   DOCUMENT_ROLE,
   documentFromReply,
   documentSummary,
@@ -122,7 +121,7 @@ import {
   ReportModal,
   type DocumentOptions,
 } from "./StudioCustomize";
-import { DOC_COLOR, DOC_ICON, DocIcon } from "./docIcons";
+import { DocIcon } from "./docIcons";
 import { FormField, GhostButton, inputClass, Modal, PrimaryButton, Spinner, textareaClass } from "./ui";
 import { Toggle } from "./settings/controls";
 import { LocalOnlyToggle, useLocalOnly } from "./LocalOnly";
@@ -167,6 +166,21 @@ const KIND_ICON = ARTIFACT_KIND_ICON;
 
 /** Tools with a customize modal (deep research already opens its own). */
 type CustomizeKind = "flashcards" | "quiz" | "mindmap" | "audio" | "report";
+
+/** One tool tile in Studio's grid. */
+interface StudioTile {
+  key: string;
+  icon: typeof Layers;
+  label: string;
+  /** Shown as its tooltip. */
+  desc: string;
+  open?: () => void;
+  /** Shows a spinner while a job of this kind runs. */
+  spin?: ArtifactKind;
+  customize?: CustomizeKind;
+  /** Not open yet: grayed out with a "Soon" label. */
+  soon?: boolean;
+}
 
 /** Imperative API for chat-side Studio commands (exposed via ref). */
 export interface StudioPanelHandle {
@@ -222,6 +236,8 @@ const StudioPanel = forwardRef<
   const [drawing, setDrawing] = useState<Artifact | null>(null);
   /** A Live voice conversation is open (takes over the panel; nothing is saved). */
   const [live, setLive] = useState(false);
+  /** Live is switched on at the server; until then its tile shows as coming soon. */
+  const liveOpen = useLiveOpen();
   // Another notebook: its own sources, so a conversation about this one ends.
   useEffect(() => setLive(false), [notebookId]);
   // Tell the layout when an output is open so it can widen the panel for reading.
@@ -1042,161 +1058,89 @@ const StudioPanel = forwardRef<
         </div>
 
         <div className="flex-1 overflow-y-auto p-3">
-          {/* generation grid */}
-          <div className={`stagger grid grid-cols-2 gap-2 ${readOnly ? "hidden" : ""}`}>
-            {TOOLS.map((t) => (
-              <div
-                key={t.kind}
-                role="button"
-                tabIndex={0}
-                onClick={() =>
-                  setNaming({ defaultTitle: t.name, run: (title) => void generate(t, { title, prompt: oneClickPrompt(t.kind) }) })
-                }
-                onKeyDown={(e) => {
-                  if (e.key === "Enter")
-                    setNaming({ defaultTitle: t.name, run: (title) => void generate(t, { title, prompt: oneClickPrompt(t.kind) }) });
-                }}
-                className="lift group relative flex cursor-pointer flex-col items-start gap-1.5 rounded-xl border border-edge bg-panel p-3 text-left hover:border-ink-3"
-              >
-                {customizeIcon(t.kind as CustomizeKind, t.name)}
-                <t.icon size={16} strokeWidth={1.8} className="text-ink" />
-                <span className="flex items-center gap-1.5 text-[12.5px] font-semibold leading-none">
-                  {t.name}
-                  {runningSpinner(t.kind)}
-                </span>
-                <span className="text-[11px] leading-tight text-ink-3">{t.desc}</span>
-              </div>
+          {/* Tools: same-size tiles in three groups; each one's description is its tooltip. */}
+          <div className={`@container ${readOnly ? "hidden" : ""}`}>
+            {(
+              [
+                ["Study", [...TOOLS.map((t) => ({
+                  key: t.kind,
+                  icon: t.icon,
+                  label: t.name,
+                  desc: t.desc,
+                  spin: t.kind,
+                  customize: t.kind as CustomizeKind,
+                  open: () => setNaming({ defaultTitle: t.name, run: (title) => void generate(t, { title, prompt: oneClickPrompt(t.kind) }) }),
+                }))]],
+                ["Create", [
+                  { key: "report", icon: FileText, label: "Report", desc: "Study guide, summary, FAQ and more", spin: "report", customize: "report", open: () => setReportOpen(true) },
+                  { key: "document", icon: FilePen, label: "Document", desc: "Word, PDF, PowerPoint, Excel or Markdown files", spin: "document", open: () => setDocumentOpen(true) },
+                  {
+                    key: "audio",
+                    icon: AudioLines,
+                    label: "Audio",
+                    desc: "Audio overview: a podcast-style conversation",
+                    spin: "audio",
+                    customize: "audio",
+                    open: () => setNaming({ defaultTitle: "Audio overview", run: (title) => void genAudio(oneClickAudio(), title) }),
+                  },
+                  { key: "interactive", icon: MonitorPlay, label: "Interactive", desc: "Web apps, animations, games, simulations and more", spin: "interactive", open: () => setInteractiveOpen(true) },
+                  // The user's own sketchpad; never sent to the AI.
+                  { key: "drawing", icon: PenLine, label: "Drawings", desc: "Sketch, write and work problems", open: () => setNaming({ defaultTitle: "Drawing", run: (title) => void newDrawing(title) }) },
+                ]],
+                ["Explore", [
+                  { key: "research", icon: Telescope, label: "Research", desc: "Deep research: web-powered analysis with cited sources", spin: "research", open: () => setResearchOpen(true) },
+                  liveOpen
+                    ? {
+                        key: "live",
+                        icon: AudioWaveform,
+                        label: "Live",
+                        desc: "Talk about your sources by voice, in real time",
+                        open: () => {
+                          setViewing(null);
+                          setDrawing(null);
+                          setLive(true);
+                        },
+                      }
+                    : { key: "live", icon: AudioWaveform, label: "Live", desc: "Talk through your sources by voice. Coming soon.", soon: true },
+                ]],
+              ] as [string, StudioTile[]][]
+            ).map(([group, tiles], i) => (
+              <section key={group} className={i ? "mt-3" : ""}>
+                <p className="mb-1.5 px-1 text-[10.5px] font-semibold uppercase tracking-wide text-ink-3">{group}</p>
+                <div className="stagger grid grid-cols-3 gap-1.5 @[26rem]:grid-cols-4">
+                  {tiles.map((t) => (
+                    <div
+                      key={t.key}
+                      role="button"
+                      tabIndex={t.soon ? -1 : 0}
+                      aria-disabled={t.soon || undefined}
+                      aria-label={t.soon ? `${t.label}, coming soon` : t.label}
+                      title={t.desc}
+                      onClick={t.open}
+                      onKeyDown={(e) => {
+                        if ((e.key === "Enter" || e.key === " ") && t.open) {
+                          e.preventDefault();
+                          t.open();
+                        }
+                      }}
+                      className={`group relative flex min-w-0 flex-col items-center justify-center gap-1.5 rounded-xl border bg-panel px-1.5 pb-2.5 pt-3 text-center ${
+                        t.soon ? "cursor-default border-dashed border-edge" : "lift cursor-pointer border-edge hover:border-ink-3"
+                      }`}
+                    >
+                      {t.customize && customizeIcon(t.customize, t.label)}
+                      {t.spin && <span className="absolute left-2 top-2 flex">{runningSpinner(t.spin)}</span>}
+                      <t.icon size={17} strokeWidth={1.8} className={t.soon ? "text-ink-3" : "text-ink"} />
+                      <span className={`flex max-w-full items-center gap-1 text-[11.5px] font-semibold leading-none ${t.soon ? "text-ink-3" : ""}`}>
+                        <span className="truncate">{t.label}</span>
+                        {t.soon && (
+                          <span className="shrink-0 rounded bg-hover-soft px-1 py-0.5 text-[9.5px] font-semibold leading-none">Soon</span>
+                        )}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
             ))}
-            {/* Audio overview */}
-            <div
-              role="button"
-              tabIndex={0}
-              onClick={() =>
-                setNaming({ defaultTitle: "Audio overview", run: (title) => void genAudio(oneClickAudio(), title) })
-              }
-              onKeyDown={(e) => {
-                if (e.key === "Enter")
-                  setNaming({ defaultTitle: "Audio overview", run: (title) => void genAudio(oneClickAudio(), title) });
-              }}
-              className="lift group relative flex cursor-pointer flex-col items-start gap-1.5 rounded-xl border border-edge bg-panel p-3 text-left hover:border-ink-3"
-            >
-              {customizeIcon("audio", "Audio overview")}
-              <AudioLines size={16} strokeWidth={1.8} className="text-ink" />
-              <span className="flex items-center gap-1.5 text-[12.5px] font-semibold leading-none">
-                Audio overview
-                {runningSpinner("audio")}
-              </span>
-              <span className="text-[11px] leading-tight text-ink-3">
-                Podcast-style conversation
-              </span>
-            </div>
-            {/* Report */}
-            <div
-              role="button"
-              tabIndex={0}
-              onClick={() => setReportOpen(true)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") setReportOpen(true);
-              }}
-              className="lift group relative flex cursor-pointer flex-col items-start gap-1.5 rounded-xl border border-edge bg-panel p-3 text-left hover:border-ink-3"
-            >
-              {customizeIcon("report", "Report")}
-              <FileText size={16} strokeWidth={1.8} className="text-ink" />
-              <span className="flex items-center gap-1.5 text-[12.5px] font-semibold leading-none">
-                Report
-                {runningSpinner("report")}
-              </span>
-              <span className="text-[11px] leading-tight text-ink-3">
-                Study guide, summary, FAQ…
-              </span>
-            </div>
-            {/* Drawings — the user's own sketchpad; never sent to the AI */}
-            <div
-              role="button"
-              tabIndex={0}
-              onClick={() => setNaming({ defaultTitle: "Drawing", run: (title) => void newDrawing(title) })}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") setNaming({ defaultTitle: "Drawing", run: (title) => void newDrawing(title) });
-              }}
-              className="lift group relative flex cursor-pointer flex-col items-start gap-1.5 rounded-xl border border-edge bg-panel p-3 text-left hover:border-ink-3"
-            >
-              <PenLine size={16} strokeWidth={1.8} className="text-ink" />
-              <span className="text-[12.5px] font-semibold leading-none">Drawings</span>
-              <span className="text-[11px] leading-tight text-ink-3">Sketch, write &amp; work problems</span>
-            </div>
-            {/* Document — a Word, PDF, PowerPoint, Excel or Markdown file */}
-            <div
-              role="button"
-              tabIndex={0}
-              onClick={() => setDocumentOpen(true)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") setDocumentOpen(true);
-              }}
-              className="lift group relative col-span-2 flex cursor-pointer flex-col items-start gap-1.5 rounded-xl border border-edge bg-panel p-3 text-left hover:border-ink-3"
-            >
-              <span className="absolute right-3 top-3 flex items-center gap-1" aria-hidden>
-                {DOC_FORMATS.map((f) => {
-                  const Icon = DOC_ICON[f];
-                  return <Icon key={f} size={13} strokeWidth={1.8} className={DOC_COLOR[f]} />;
-                })}
-              </span>
-              <FilePen size={16} strokeWidth={1.8} className="text-ink" />
-              <span className="flex items-center gap-1.5 text-[12.5px] font-semibold leading-none">
-                Document
-                {runningSpinner("document")}
-              </span>
-              <span className="text-[11px] leading-tight text-ink-3">
-                Word, PDF, PowerPoint, Excel or Markdown files
-              </span>
-            </div>
-            {/* Interactive — an AI-built web page: app, animation, game, simulation… */}
-            <div
-              role="button"
-              tabIndex={0}
-              onClick={() => setInteractiveOpen(true)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") setInteractiveOpen(true);
-              }}
-              className="lift group relative col-span-2 flex cursor-pointer flex-col items-start gap-1.5 rounded-xl border border-edge bg-panel p-3 text-left hover:border-ink-3"
-            >
-              <MonitorPlay size={16} strokeWidth={1.8} className="text-ink" />
-              <span className="flex items-center gap-1.5 text-[12.5px] font-semibold leading-none">
-                Interactive
-                {runningSpinner("interactive")}
-              </span>
-              <span className="text-[11px] leading-tight text-ink-3">
-                Generate web apps, animations, games, simulations and more
-              </span>
-            </div>
-            {/* Deep research */}
-            <button
-              onClick={() => setResearchOpen(true)}
-              className="lift col-span-2 flex flex-col items-start gap-1.5 rounded-xl border border-edge bg-panel p-3 text-left hover:border-ink-3"
-            >
-              <Telescope size={16} strokeWidth={1.8} className="text-ink" />
-              <span className="flex items-center gap-1.5 text-[12.5px] font-semibold leading-none">
-                Deep research
-                {runningSpinner("research")}
-              </span>
-              <span className="text-[11px] leading-tight text-ink-3">
-                Web-powered analysis with cited sources
-              </span>
-            </button>
-            {/* Live — talk it through by voice, in real time; nothing is saved */}
-            <button
-              onClick={() => {
-                setViewing(null);
-                setDrawing(null);
-                setLive(true);
-              }}
-              className="lift col-span-2 flex flex-col items-start gap-1.5 rounded-xl border border-edge bg-panel p-3 text-left hover:border-ink-3"
-            >
-              <AudioWaveform size={16} strokeWidth={1.8} className="text-ink" />
-              <span className="text-[12.5px] font-semibold leading-none">Live</span>
-              <span className="text-[11px] leading-tight text-ink-3">
-                Talk about your sources by voice, in real time
-              </span>
-            </button>
           </div>
 
           {error &&

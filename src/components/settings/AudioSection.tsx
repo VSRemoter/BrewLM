@@ -24,7 +24,7 @@ import {
   type VoiceProvider,
   voicesNeedIds,
 } from "../../lib/settings";
-import { BrewLmAiStatusRow, useAiOffered } from "./BrewLmAi";
+import { BrewLmAiStatusRow, useAiOffered, useLiveOpen } from "./BrewLmAi";
 import type { Settings, TtsProvider } from "../../lib/types";
 import { Card, Footnote, ModelIdInput, Row, SavedModelList, SectionTitle } from "./controls";
 
@@ -595,6 +595,7 @@ export default function AudioSection({
 }) {
   // BrewLM AI voices are listed once the server offers BrewLM AI to this account (or they're already picked).
   const aiOffered = useAiOffered();
+  const liveOpen = useLiveOpen();
   const ttsProviders = (Object.keys(TTS_PROVIDER_LABELS) as TtsProvider[])
     .filter((p) => p !== "brewlm" || aiOffered || settings.ttsProvider === "brewlm")
     // Local voices run on the computer: the web app can't reach them.
@@ -768,7 +769,8 @@ export default function AudioSection({
         </div>
       </Card>
 
-      {platform.kind === "desktop" && (
+      {/* Hidden while Live is coming soon (the server's switch is off). */}
+      {platform.kind === "desktop" && liveOpen && (
         <>
           <SectionTitle
             title="Live"

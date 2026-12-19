@@ -30,6 +30,8 @@ export interface AiConfig {
   defaultTier: AiTier;
   /** The AI plans are on sale to everyone (signed-in accounts hear it from /v1/me instead). */
   forSale?: boolean;
+  /** Studio Live is open (the server's LIVE_ON switch); otherwise it shows as coming soon. */
+  live?: boolean;
   /** Chat models no longer offered, and the tier that answers for each (a saved choice moves there). */
   retired?: Record<string, AiTier>;
   roles: {
