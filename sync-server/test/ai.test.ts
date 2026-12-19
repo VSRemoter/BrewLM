@@ -232,6 +232,23 @@ describe("BrewLM AI keys", () => {
     expect(usage.resetsAt).toBe(renews);
   });
 
+  it("gives only the rest of the month when Sync moves up to an AI plan mid-period", async () => {
+    // On Sync, renewing in two days: the prorated upgrade costs a few cents, so the AI must be too.
+    const renews = Date.now() + 2 * 86_400_000;
+    const up = await account("late-upgrade@example.com");
+    await subscribe(up.id, "sync", "active", renews);
+    expect(await reconcile(env, up.id)).toBeNull();
+    await subscribe(up.id, "max", "active", renews);
+    const r = (await reconcile(env, up.id))!;
+    expect(r.cycle_end).toBe(renews);
+    const share = (renews - Date.now()) / (r.cycle_end - r.cycle_start);
+    expect(r.cap).toBeCloseTo(AI_MONTHLY.max * share, 2);
+    expect(r.cap).toBeLessThan(AI_MONTHLY.max * 0.1);
+    // The next cycle, once renewed, is a whole month again.
+    const rolled = (await reconcile(env, up.id, renews + 3_600_000))!;
+    expect(rolled.cap).toBe(AI_MONTHLY.max);
+  });
+
   it("holds a first plan to the slow start's share for its first week", async () => {
     const first = await account("slow-start@example.com");
     await env.DB.prepare("UPDATE users SET ai_paid_since = NULL WHERE id = ?").bind(first.id).run();

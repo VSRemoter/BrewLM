@@ -50,6 +50,11 @@ const KEY_EXPIRY_SLACK_MS = 2 * DAY;
 const AI_STATUSES = ["active", "trialing"];
 const CRON_BATCH = 50;
 const RAMP_MS = AI_RAMP_DAYS * DAY;
+/**
+ * A first grant whose cycle began less than this long ago counts as a plan bought now and gets the
+ * whole month (the hourly cron may grant it a while after checkout; month lengths differ by days).
+ */
+const FRESH_GRANT_MS = 3 * DAY;
 
 export interface AiAccount {
   user_id: string;
@@ -178,12 +183,16 @@ export async function reconcile(env: Env, userId: string, now = Date.now()): Pro
     if (!row) {
       if (monthly <= 0) return null;
       // First grant: a whole cycle from the billing day (the slow start holds back most of it at first).
+      // A plan bought now starts its cycle now. One that began well before (Sync moved up to an AI
+      // plan mid-period, paying only the prorated difference) gets the part of the cycle that's left,
+      // as later plan changes do; otherwise a switch the day before renewal would buy a whole month.
       const c = cycleAround(billingDay, now);
+      const cap = now - c.start > FRESH_GRANT_MS ? usd(monthly * restOfCycle({ cycle_start: c.start, cycle_end: c.end }, now)) : usd(monthly);
       const ins = await env.DB.prepare(
         `INSERT OR IGNORE INTO ai_accounts (user_id, cycle, cycle_start, cycle_end, anchor, monthly, cap, ramp_until, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-        .bind(userId, c.label, c.start, c.end, billingDay, monthly, usd(monthly), ramp(null), now)
+        .bind(userId, c.label, c.start, c.end, billingDay, monthly, cap, ramp(null), now)
         .run();
       if (ins.meta.changes === 1) {
         if (firstPaid) await markPaid(env, userId, now);
