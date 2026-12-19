@@ -22,7 +22,7 @@
  */
 import { isDisposableEmail } from "./disposable";
 import { sendSignInEmail } from "./email";
-import { ipKey, MAX_DEVICES } from "./limits";
+import { ANON, chargeTo, costBudgets, ipKey, MAX_DEVICES } from "./limits";
 import { signupsPaused } from "./syncGuard";
 
 export const SIGN_IN_TTL_MS = 15 * 60 * 1000;
@@ -139,6 +139,10 @@ export async function startSignIn(req: Request, env: Env): Promise<Response> {
     console.warn(`auth: ${recent?.byAll} sign-in emails this hour; refusing more`);
     return json({ error: "BrewLM is getting a lot of sign-ins right now. Try again in a little while." }, 429);
   }
+  // Only a request that sends an email is charged to the sign-in budget, so
+  // traffic that sends none can't use it up and lock everyone out (limits.ts).
+  if (!(await chargeTo(env, ANON, costBudgets(env).anon)))
+    return json({ error: "Signing in is paused for a while. Devices already signed in keep syncing; try again later." }, 503);
   // Old attempts are no use to anyone; keep the table small.
   await env.DB.prepare("DELETE FROM sign_ins WHERE created_at < ?").bind(now - 24 * 60 * 60 * 1000).run();
 

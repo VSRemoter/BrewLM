@@ -8,7 +8,7 @@ import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { sha256 } from "../src/auth";
 import worker from "../src/index";
-import { ANON, costBudgets, CRON, recordSpend, shareKey, spentToday } from "../src/limits";
+import { ANON, costBudgets, CRON, forgetSpentCache, recordSpend, shareKey, spentToday, UNAUTH } from "../src/limits";
 import { Meter, type MeteredResult, meteredD1, meteredEnv, meteredR2, OverBudget, PRICE, runMetered, toNano } from "../src/meter";
 import { setSignupPause, setSyncPause, signupsPaused, syncWatch } from "../src/syncGuard";
 import { MAX_PULL_BYTES, MAX_SWEEPS_PER_DAY, SWEEP_BATCH, WIPE_ROWS, type Vault } from "../src/vault";
@@ -197,6 +197,49 @@ describe("meter", () => {
     const res = await send("/v1/auth/start", { method: "POST", body: JSON.stringify({ email: "someone@example.com" }) }, { COST_DAY_ANON_USD: "0.0000001" });
     expect(res.status).toBe(503);
     await env.DB.prepare("DELETE FROM request_days WHERE user_id = ?").bind(ANON).run();
+    forgetSpentCache();
+  });
+
+  it("never lets traffic that sends no sign-in email use up the sign-in budget", async () => {
+    // A flood of made-up paths, wrong tokens and sign-in polls, all with no account.
+    forgetSpentCache();
+    expect(await spentToday(env, ANON)).toBe(0);
+    expect(await spentToday(env, UNAUTH)).toBe(0);
+    for (const path of ["/v1/nothing-here", "/v1/me", "/v1/vaults/someone/pull?since=0"]) await send(path, { session: "not-a-session" });
+    await send("/v1/auth/poll", { method: "POST", body: JSON.stringify({ pendingId: "made-up" }) });
+    await send("/v1/auth/verify?token=made-up");
+    // Recorded apart from the sign-in budget (each request's cost is written
+    // one time in many, so the isolate's own copy is what shows it at once).
+    expect(await spentToday(env, ANON)).toBe(0);
+    expect(await spentToday(env, UNAUTH)).toBeGreaterThan(0);
+    // With that bucket far past anything, sign-in still works.
+    await env.DB.prepare(
+      "INSERT INTO request_days (user_id, day, n, cost) VALUES (?, ?, 0, ?) ON CONFLICT (user_id, day) DO UPDATE SET cost = excluded.cost"
+    )
+      .bind(UNAUTH, today(), toNano(1000))
+      .run();
+    forgetSpentCache();
+    const res = await send("/v1/auth/start", { method: "POST", body: JSON.stringify({ email: "still-works@example.com" }) });
+    expect(res.status).toBe(200);
+    // And it doesn't count toward the sync guard's pauses.
+    const out = await syncWatch(env);
+    expect(out.paused).toBe(false);
+    expect(out.noAccountCostUsd).toBeGreaterThanOrEqual(1000);
+    await env.DB.prepare("DELETE FROM request_days WHERE user_id = ?").bind(UNAUTH).run();
+    await env.DB.prepare("DELETE FROM ai_state WHERE name LIKE 'sync_mark:%'").run();
+    forgetSpentCache();
+  });
+
+  it("limits sign-in polls and confirm pages per network", async () => {
+    // The local runtime doesn't enforce rate limits, so a limiter that refuses, and notes what it was asked.
+    const keys: string[] = [];
+    const refusing = { limit: async ({ key }: { key: string }) => (keys.push(key), { success: false }) };
+    const vars = { ACCOUNT_RATE: refusing } as unknown as Record<string, string>;
+    const ip = { "cf-connecting-ip": "2001:db8:1:2:3:4:5:6" };
+    expect((await send("/v1/auth/poll", { method: "POST", body: JSON.stringify({ pendingId: "p" }), headers: ip }, vars)).status).toBe(429);
+    expect((await send("/v1/auth/verify?token=x", { headers: ip }, vars)).status).toBe(429);
+    // Per network: an IPv6 /64 is one key.
+    expect(keys).toEqual(["signin:2001:db8:1:2::/64", "signin:2001:db8:1:2::/64"]);
   });
 
   it("runs the cron jobs under a day's budget, the guards always", async () => {
@@ -225,6 +268,8 @@ describe("meter", () => {
     const out = await syncWatch(env);
     expect(out.paused).toBe(true);
     expect(out.costUsd).toBeGreaterThanOrEqual(25);
+    expect(out.unpaidCostUsd).toBeGreaterThanOrEqual(25);
+    await setSignupPause(env, 0);
     await env.DB.prepare("DELETE FROM request_days WHERE user_id = 'big-spender'").run();
     await env.DB.prepare("DELETE FROM ai_state WHERE name LIKE 'sync_mark:%'").run();
     await setSyncPause(env, null);

@@ -53,12 +53,12 @@ import { aiAdminRoutes, dailySummary, spendWatch } from "./aiGuard";
 import { pollSignIn, signOut, startSignIn, userForSession, verifySignIn, type User } from "./auth";
 import { aiForSale, billingAdminRoutes, billingDone, changePlan, checkout, entitlement, polarWebhook, portal } from "./billing";
 import { fetchFail, pageFetch } from "./fetch";
-import { ANON, capFactor, chargeTo, costBudgets, costEnforced, CRON, DAILY_LIMIT, overLimit, recordSpend, spentToday, sweepRequestDays, type Tier } from "./limits";
+import { capFactor, costBudgets, costEnforced, CRON, DAILY_LIMIT, ipKey, overLimit, recordSpend, SLOW_DOWN, spentToday, sweepRequestDays, type Tier, UNAUTH } from "./limits";
 import { Meter, meteredEnv, OverBudget, PRICE, runMetered } from "./meter";
 import { cancelPlan, finishRefunds, refundOption, requestRefund } from "./refunds";
 import { retentionSweep } from "./retention";
 import { sharedBytes, shareRoutes, sweepShares } from "./shares";
-import { currentSyncPause, syncAdminRoutes, syncWatch } from "./syncGuard";
+import { currentSyncPause, pausesAccount, syncAdminRoutes, syncWatch } from "./syncGuard";
 import { HLC_RE, MAX_ENVELOPE, MAX_FILES, MAX_KEY, MAX_PAYLOAD, MAX_PULL, MAX_PUSH, type Change, utf8Length, Vault } from "./vault";
 
 export { Vault };
@@ -117,6 +117,8 @@ async function vaultCaller(req: Request, env: Env, vault: string): Promise<Calle
   const ent = await entitlement(env, user);
   // A free trial gets no first-week allowance (limits.ts capFactor), and its own day's budget.
   const who = { ...user, trial: ent.plan === "trial", tier: tierOf(ent) };
+  // The sync guard's first stage pauses accounts without a paid plan only (syncGuard.ts).
+  if (await pausesAccount(env, who.tier)) return fail(503, PAUSED);
   const limited = await overLimit(env, who);
   if (limited) return fail(429, limited);
   // Shared links use the same storage as the library.
@@ -136,6 +138,7 @@ async function fetchCaller(req: Request, env: Env): Promise<string | Response> {
   const user = await userForSession(env, bearer(req));
   if (!user) return fetchFail(401, "Signed out — sign in again in Settings → Sync.");
   const ent = await entitlement(env, user);
+  if (await pausesAccount(env, tierOf(ent))) return fetchFail(503, PAUSED);
   const limited = await overLimit(env, { ...user, trial: ent.plan === "trial", tier: tierOf(ent) });
   if (limited) return fetchFail(429, limited);
   if (!ent.canSync)
@@ -253,7 +256,7 @@ export default {
     });
     ctx.waitUntil(
       Promise.allSettled(pending)
-        .then(() => recordSpend(rawEnv.DB, meter.account ?? ANON, meter.close()))
+        .then(() => recordSpend(rawEnv.DB, meter.account ?? UNAUTH, meter.close()))
         .catch((e) => console.error(`cost: recording: ${e instanceof Error ? e.message : String(e)}`))
     );
     return res;
@@ -341,10 +344,16 @@ async function route(req: Request, env: Env, ctx?: ExecutionContext): Promise<Re
   const url = new URL(req.url);
   // Before anything else, so a paused request costs no Durable Object or storage call (and, with
   // SYNC_PAUSED, no database call; the guard's pause is one read per isolate every 10 seconds).
-  if (PAUSABLE.test(url.pathname) && (syncPaused(env) || (await currentSyncPause(env)))) return fail(503, PAUSED);
-  // Sign-in needs no account, so everyone's sign-ins share one day's budget (limits.ts).
-  if (/^\/v1\/auth\/(start|verify|poll)$/.test(url.pathname) && !(await chargeTo(env, ANON, costBudgets(env).anon)))
-    return fail(503, "Signing in is paused for a while. Devices already signed in keep syncing; try again later.");
+  // A pause of the guard's first stage (accounts without a paid plan) is applied
+  // once the caller is known (vaultCaller, fetchCaller; new sign-ups by signupsPaused).
+  if (PAUSABLE.test(url.pathname) && (syncPaused(env) || (await currentSyncPause(env))?.scope === "all")) return fail(503, PAUSED);
+  // Sign-in polls and confirm pages need no account: a limit per network, so
+  // nobody can hammer them. (Sending a sign-in email is charged to the
+  // sign-in budget inside startSignIn, which has its own limits.)
+  if (/^\/v1\/auth\/(verify|poll)$/.test(url.pathname)) {
+    const ip = req.headers.get("cf-connecting-ip") ?? "";
+    if (ip && !(await env.ACCOUNT_RATE.limit({ key: `signin:${ipKey(ip)}` })).success) return fail(429, SLOW_DOWN);
+  }
   const account = await accountRoutes(req, env, url.pathname);
   if (account) return account;
   const shared = await shareRoutes(req, env, url.pathname, ctx);

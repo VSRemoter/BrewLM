@@ -6,17 +6,25 @@
  * accounts at once: a run of throwaway trials, or a flood of sign-ups. Every
  * 10 minutes this looks at the whole server:
  *
- * - what everything metered has cost today, all callers together (the cost
- *   meter, meter.ts; request_days.cost): an email at SYNC_ALERT_COST_USD, and
- *   at SYNC_CEILING_COST_USD Sync pauses until midnight UTC, like the request
- *   ceiling below. This sees what request counts can't: one request can write
- *   a thousand rows;
+ * - what everything metered has cost today (the cost meter, meter.ts;
+ *   request_days.cost): an email at SYNC_ALERT_COST_USD. The pauses come in
+ *   two stages, so nobody can switch Sync off for paying customers with
+ *   accounts that cost nothing to make:
+ *     1. what accounts WITHOUT a paid plan (free trials, lapsed accounts) cost
+ *        together reaching SYNC_CEILING_COST_USD pauses those accounts and new
+ *        sign-ups until midnight UTC; paid accounts keep syncing;
+ *     2. what accounts WITH a paid plan cost together reaching
+ *        SYNC_CEILING_PAID_COST_USD pauses everyone until midnight UTC (each
+ *        of those took a real payment, so only real use or a bug gets there).
+ *   Callers with no account (limits.ts UNAUTH, ANON), views of shared links
+ *   (pub:) and the cron jobs count toward neither: anyone can send the first
+ *   two, and each has its own cap. Anything past that is the kill switch's.
+ *   This sees what request counts can't: one request can write a thousand rows;
  * - new accounts in the past hour past SYNC_PAUSE_NEW_ACCOUNTS: new sign-ups
  *   stop until midnight UTC (existing accounts still sign in);
- * - requests today, all accounts together (request_days, limits.ts): an email
- *   at SYNC_ALERT_REQUESTS, and at SYNC_CEILING_REQUESTS Sync pauses (every
- *   route SYNC_PAUSED stops answers 503) until midnight UTC or the admin
- *   resumes it;
+ * - requests today (request_days, limits.ts): an email at SYNC_ALERT_REQUESTS
+ *   for all accounts together; SYNC_CEILING_REQUESTS from accounts without a
+ *   paid plan is stage 1 above, and from paid accounts stage 2;
  * - new accounts and sign-in emails in the past hour, and uploads to shared
  *   links today: an email at SYNC_ALERT_NEW_ACCOUNTS, SYNC_ALERT_SIGN_INS and
  *   SYNC_ALERT_SHARE_UPLOADS.
@@ -30,9 +38,12 @@
  */
 import { isAdmin } from "./auth";
 import { sendAdminEmail } from "./email";
+import { ANON, CRON, UNAUTH } from "./limits";
 import { toNano, toUsd } from "./meter";
 
 const HOUR_MS = 3_600_000;
+/** A plan past its period end still counts as paid this long, while Polar retries the renewal. */
+const RENEWAL_GRACE_MS = 3 * 24 * HOUR_MS;
 /** How long one isolate trusts its copy of the pause. */
 const PAUSE_TTL_MS = 10_000;
 const STATE = "sync_pause";
@@ -40,6 +51,12 @@ const SIGNUP_STATE = "signup_pause";
 
 export interface SyncPause {
   by: "admin" | "ceiling";
+  /**
+   * Who it stops: "all" (every route SYNC_PAUSED stops answers 503), or
+   * "untrusted" (the guard's first stage: accounts without a paid plan, and
+   * new sign-ups). Pauses stored before stages count as "all".
+   */
+  scope: "all" | "untrusted";
   reason: string;
   at: number;
   /** When it lifts by itself (the ceiling's: the next UTC day); null = until the admin resumes. */
@@ -66,6 +83,7 @@ export function syncLimits(env: Env) {
     pauseNewAccounts: num(env.SYNC_PAUSE_NEW_ACCOUNTS, 300),
     alertCost: toNano(num(env.SYNC_ALERT_COST_USD, 5)),
     ceilingCost: toNano(num(env.SYNC_CEILING_COST_USD, 20)),
+    ceilingPaidCost: toNano(num(env.SYNC_CEILING_PAID_COST_USD, 6)),
   };
 }
 
@@ -80,6 +98,7 @@ export async function currentSyncPause(env: Env, now = Date.now()): Promise<Sync
     let value: SyncPause | null = null;
     try {
       value = row ? (JSON.parse(row.value) as SyncPause) : null;
+      if (value) value.scope = value.scope === "untrusted" ? "untrusted" : "all";
     } catch {
       /* unreadable: treat as not paused */
     }
@@ -87,6 +106,12 @@ export async function currentSyncPause(env: Env, now = Date.now()): Promise<Sync
   }
   const p = cache.value;
   return p && (p.until === null || p.until > now) ? p : null;
+}
+
+/** Does the pause in force stop an account on this tier (limits.ts Tier)? */
+export async function pausesAccount(env: Env, tier: "paid" | "trial" | "none", now = Date.now()): Promise<boolean> {
+  const p = await currentSyncPause(env, now);
+  return !!p && (p.scope === "all" || tier !== "paid");
 }
 
 export async function setSyncPause(env: Env, pause: SyncPause | null, now = Date.now()): Promise<void> {
@@ -129,25 +154,66 @@ export interface SyncFigures {
   day: string;
   /** What everything metered has cost today, in dollars. */
   costUsd: number;
+  /** Of that, accounts with a paid plan (stage 2), and accounts without one (stage 1). */
+  paidCostUsd: number;
+  unpaidCostUsd: number;
+  /** Callers with no account (UNAUTH and ANON): shown, never paused on. */
+  noAccountCostUsd: number;
   requests: number;
+  paidRequests: number;
+  unpaidRequests: number;
   newAccounts: number;
   signIns: number;
   shareUploads: number;
 }
 
+/** A plan that still pays (billing.ts PAYING), allowing a few days for a renewal's webhook. */
+const PAID_ROW = `EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = r.user_id
+  AND s.status IN ('active', 'trialing', 'past_due') AND (s.current_period_end IS NULL OR s.current_period_end > ?3))`;
+
 async function figures(env: Env, now: number): Promise<SyncFigures> {
   const day = dayOf(now);
   const hourAgo = now - HOUR_MS;
+  // Rows that are accounts: not the no-account, cron or shared-link-view rows.
+  const account = `r.user_id NOT IN ('${ANON}', '${UNAUTH}', '${CRON}') AND r.user_id NOT LIKE 'pub:%'`;
   const row = await env.DB.prepare(
     `SELECT (SELECT coalesce(sum(n), 0) FROM request_days WHERE day = ?1) AS requests,
             (SELECT coalesce(sum(cost), 0) FROM request_days WHERE day = ?1) AS cost,
+            (SELECT coalesce(sum(r.cost), 0) FROM request_days r WHERE r.day = ?1 AND ${account} AND ${PAID_ROW}) AS paidCost,
+            (SELECT coalesce(sum(r.cost), 0) FROM request_days r WHERE r.day = ?1 AND ${account} AND NOT ${PAID_ROW}) AS unpaidCost,
+            (SELECT coalesce(sum(r.n), 0) FROM request_days r WHERE r.day = ?1 AND ${account} AND ${PAID_ROW}) AS paidRequests,
+            (SELECT coalesce(sum(r.n), 0) FROM request_days r WHERE r.day = ?1 AND ${account} AND NOT ${PAID_ROW}) AS unpaidRequests,
+            (SELECT coalesce(sum(cost), 0) FROM request_days WHERE day = ?1 AND user_id IN ('${ANON}', '${UNAUTH}')) AS noAccountCost,
             (SELECT count(*) FROM users WHERE created_at > ?2) AS newAccounts,
             (SELECT count(*) FROM sign_ins WHERE created_at > ?2) AS signIns,
             (SELECT coalesce(sum(n), 0) FROM share_upload_days WHERE day = ?1) AS shareUploads`
   )
-    .bind(day, hourAgo)
-    .first<Omit<SyncFigures, "day" | "costUsd"> & { cost: number }>();
-  return { day, costUsd: toUsd(row?.cost ?? 0), requests: row?.requests ?? 0, newAccounts: row?.newAccounts ?? 0, signIns: row?.signIns ?? 0, shareUploads: row?.shareUploads ?? 0 };
+    .bind(day, hourAgo, now - RENEWAL_GRACE_MS)
+    .first<{
+      requests: number;
+      cost: number;
+      paidCost: number;
+      unpaidCost: number;
+      paidRequests: number;
+      unpaidRequests: number;
+      noAccountCost: number;
+      newAccounts: number;
+      signIns: number;
+      shareUploads: number;
+    }>();
+  return {
+    day,
+    costUsd: toUsd(row?.cost ?? 0),
+    paidCostUsd: toUsd(row?.paidCost ?? 0),
+    unpaidCostUsd: toUsd(row?.unpaidCost ?? 0),
+    noAccountCostUsd: toUsd(row?.noAccountCost ?? 0),
+    requests: row?.requests ?? 0,
+    paidRequests: row?.paidRequests ?? 0,
+    unpaidRequests: row?.unpaidRequests ?? 0,
+    newAccounts: row?.newAccounts ?? 0,
+    signIns: row?.signIns ?? 0,
+    shareUploads: row?.shareUploads ?? 0,
+  };
 }
 
 /** True for the one caller that marks this figure for today (each email once a day). */
@@ -177,22 +243,56 @@ export async function syncWatch(env: Env, now = Date.now()): Promise<SyncFigures
   // Yesterday's marks are no use.
   await env.DB.prepare("DELETE FROM ai_state WHERE name LIKE 'sync_mark:%' AND name NOT LIKE ?").bind(`%:${f.day}`).run();
 
-  const cost = toNano(f.costUsd);
   const usd = (x: number) => `$${toUsd(x).toFixed(2)}`;
-  if (cost >= l.ceilingCost && (await claim(env, "cost ceiling", f.day, now))) {
-    await setSyncPause(env, { by: "ceiling", reason: `${usd(cost)} spent today, over the ${usd(l.ceilingCost)} ceiling`, at: now, until: nextDay(now) }, now);
+  const top = `  wrangler d1 execute brewlm-sync --remote --command "SELECT r.user_id, r.cost, r.n, u.email FROM request_days r LEFT JOIN users u ON u.id = r.user_id WHERE r.day = '${f.day}' ORDER BY r.cost DESC LIMIT 20"`;
+  const resume = `If this is real use, raise the ceiling and resume now:\n${pauseCmd(env, false)}`;
+
+  // Stage 2 first: it stops everyone, and a later stage 1 mustn't replace it.
+  const paidCost = toNano(f.paidCostUsd);
+  const stage2 =
+    paidCost >= l.ceilingPaidCost
+      ? `${usd(paidCost)} spent today by accounts with a paid plan, over the ${usd(l.ceilingPaidCost)} ceiling (SYNC_CEILING_PAID_COST_USD)`
+      : f.paidRequests >= l.ceilingRequests
+        ? `${n(f.paidRequests)} requests today from accounts with a paid plan, over the ${n(l.ceilingRequests)} ceiling (SYNC_CEILING_REQUESTS)`
+        : null;
+  if (stage2 && (await claim(env, "paid ceiling", f.day, now))) {
+    await setSyncPause(env, { by: "ceiling", scope: "all", reason: stage2, at: now, until: nextDay(now) }, now);
     out.paused = true;
     await mail(
       env,
-      `BrewLM Sync paused: ${usd(cost)} of Cloudflare usage today`,
-      `Everything the cost meter saw today (UTC) adds up to about ${usd(cost)} at Cloudflare's prices, over the ceiling of ${usd(l.ceilingCost)} (SYNC_CEILING_COST_USD), so Sync, shared links, page fetches and new sign-ins are paused until midnight UTC. Devices keep their libraries and retry on their own.\n\nWho cost the most today (pub: = views of that account's shared links; __anon__ = callers with no account; __cron__ = the cron jobs), in billionths of a dollar:\n  wrangler d1 execute brewlm-sync --remote --command "SELECT r.user_id, r.cost, r.n, u.email FROM request_days r LEFT JOIN users u ON u.id = r.user_id WHERE r.day = '${f.day}' ORDER BY r.cost DESC LIMIT 20"\n\nIf this is real use, raise SYNC_CEILING_COST_USD and resume now:\n${pauseCmd(env, false)}`
+      `BrewLM Sync paused for everyone: ${stage2.split(",")[0]}`,
+      `${stage2}, so Sync, shared links, page fetches and new sign-ins are paused for everyone until midnight UTC. Each of these accounts took a real payment, so this is real growth or a bug in the app. Devices keep their libraries and retry on their own.\n\nWho cost the most today, in billionths of a dollar:\n${top}\n\n${resume}`
     );
-  } else if (cost >= l.alertCost && cost < l.ceilingCost && (await claim(env, "cost", f.day, now))) {
+    return out;
+  }
+
+  const unpaidCost = toNano(f.unpaidCostUsd);
+  const stage1 =
+    unpaidCost >= l.ceilingCost
+      ? `${usd(unpaidCost)} spent today by accounts without a paid plan, over the ${usd(l.ceilingCost)} ceiling (SYNC_CEILING_COST_USD)`
+      : f.unpaidRequests >= l.ceilingRequests
+        ? `${n(f.unpaidRequests)} requests today from accounts without a paid plan, over the ${n(l.ceilingRequests)} ceiling (SYNC_CEILING_REQUESTS)`
+        : null;
+  if (stage1 && (await claim(env, "unpaid ceiling", f.day, now))) {
+    if ((await currentSyncPause(env, now))?.scope !== "all") {
+      await setSyncPause(env, { by: "ceiling", scope: "untrusted", reason: stage1, at: now, until: nextDay(now) }, now);
+      if (!(await signupsPaused(env, now))) await setSignupPause(env, nextDay(now), now);
+    }
+    out.paused = true;
+    await mail(
+      env,
+      `BrewLM Sync paused for trials and lapsed accounts: ${stage1.split(",")[0]}`,
+      `${stage1}, so until midnight UTC Sync and page fetches are paused for accounts without a paid plan (free trials, lapsed plans), and new sign-ups are stopped. Paying customers keep syncing. Usually this is a run of throwaway accounts; it can also be a lot of real trials.\n\nWho cost the most today, in billionths of a dollar:\n${top}\n\n${resume}`
+    );
+  }
+
+  const cost = toNano(f.costUsd);
+  if (!out.paused && cost >= l.alertCost && (await claim(env, "cost", f.day, now))) {
     out.alerted.push("cost");
     await mail(
       env,
       `BrewLM Sync: ${usd(cost)} of Cloudflare usage today`,
-      `Everything the cost meter saw today (UTC) adds up to about ${usd(cost)}, past the alert at ${usd(l.alertCost)} (SYNC_ALERT_COST_USD). Sync pauses itself at ${usd(l.ceilingCost)}.\n\nWho cost the most:\n  wrangler d1 execute brewlm-sync --remote --command "SELECT r.user_id, r.cost, u.email FROM request_days r LEFT JOIN users u ON u.id = r.user_id WHERE r.day = '${f.day}' ORDER BY r.cost DESC LIMIT 20"\n\nTo pause it now:\n${pauseCmd(env, true)}`
+      `Everything the cost meter saw today (UTC) adds up to about ${usd(cost)}, past the alert at ${usd(l.alertCost)} (SYNC_ALERT_COST_USD): ${usd(paidCost)} from paid accounts (everyone pauses at ${usd(l.ceilingPaidCost)}), ${usd(unpaidCost)} from trials and lapsed accounts (they pause at ${usd(l.ceilingCost)}), ${usd(toNano(f.noAccountCostUsd))} from callers with no account (never paused on: a flood of those is a job for a Cloudflare rate-limiting rule, and past $8 the kill switch).\n\nWho cost the most (__unauth__ and __anon__ = callers with no account, pub: = views of that account's shared links, __cron__ = the cron jobs):\n${top}\n\nTo pause it now:\n${pauseCmd(env, true)}`
     );
   }
   if (f.newAccounts >= l.pauseNewAccounts && !(await signupsPaused(env, now)) && (await claim(env, "signup pause", f.day, now))) {
@@ -204,21 +304,12 @@ export async function syncWatch(env: Env, now = Date.now()): Promise<SyncFigures
       `${n(f.newAccounts)} new accounts were made in the past hour, past SYNC_PAUSE_NEW_ACCOUNTS (${n(l.pauseNewAccounts)}), so new sign-ups are stopped until midnight UTC. Existing accounts still sign in and sync.\n\nIf this is real, let them in again:\n  curl -X POST ${base(env)}/v1/admin/sync/pause -H "authorization: Bearer $ADMIN_TOKEN" -d '{"signups":true}'`
     );
   }
-  if (out.paused) return out;
-  if (f.requests >= l.ceilingRequests && (await claim(env, "ceiling", f.day, now))) {
-    await setSyncPause(env, { by: "ceiling", reason: `${n(f.requests)} requests today, over the ${n(l.ceilingRequests)} ceiling`, at: now, until: nextDay(now) }, now);
-    out.paused = true;
-    await mail(
-      env,
-      `BrewLM Sync paused: ${n(f.requests)} requests today`,
-      `All accounts together have made about ${n(f.requests)} requests today (UTC), over the ceiling of ${n(l.ceilingRequests)} (SYNC_CEILING_REQUESTS), so Sync, shared links, page fetches and new sign-ins are paused until midnight UTC. Devices keep their libraries and retry on their own.\n\nThe accounts that made the most requests today:\n  wrangler d1 execute brewlm-sync --remote --command "SELECT r.n, u.email, u.created_at, u.trial_ends_at FROM request_days r JOIN users u ON u.id = r.user_id WHERE r.day = '${f.day}' ORDER BY r.n DESC LIMIT 20"\n\nIf this is real use, raise SYNC_CEILING_REQUESTS and resume now:\n${pauseCmd(env, false)}`
-    );
-  } else if (f.requests >= l.alertRequests && (await claim(env, "requests", f.day, now))) {
+  if (!out.paused && f.requests >= l.alertRequests && (await claim(env, "requests", f.day, now))) {
     out.alerted.push("requests");
     await mail(
       env,
       `BrewLM Sync: ${n(f.requests)} requests today`,
-      `All accounts together have made about ${n(f.requests)} requests today (UTC), past the alert at ${n(l.alertRequests)} (SYNC_ALERT_REQUESTS). Sync pauses itself at ${n(l.ceilingRequests)}.\n\nTo pause it now:\n${pauseCmd(env, true)}`
+      `All accounts together have made about ${n(f.requests)} requests today (UTC), past the alert at ${n(l.alertRequests)} (SYNC_ALERT_REQUESTS): ${n(f.paidRequests)} from paid accounts, ${n(f.unpaidRequests)} from trials and lapsed accounts. Either group reaching ${n(l.ceilingRequests)} pauses that group.\n\nTo pause it now:\n${pauseCmd(env, true)}`
     );
   }
   const alerts: [string, number, number, string][] = [
@@ -264,7 +355,7 @@ export async function syncAdminRoutes(req: Request, env: Env, path: string): Pro
   }
   if (typeof body.paused !== "boolean") return json({ error: "bad paused" }, 400);
   const reason = typeof body.reason === "string" ? body.reason.slice(0, 500) : "";
-  await setSyncPause(env, body.paused ? { by: "admin", reason: reason || "paused by the admin", at: now, until: null } : null, now);
+  await setSyncPause(env, body.paused ? { by: "admin", scope: "all", reason: reason || "paused by the admin", at: now, until: null } : null, now);
   if (env.SYNC_PAUSED && env.SYNC_PAUSED !== "0" && !body.paused)
     return json({ paused: true, note: "SYNC_PAUSED is still set; run `wrangler secret delete SYNC_PAUSED` to resume." });
   return json({ paused: body.paused });

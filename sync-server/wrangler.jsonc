@@ -82,7 +82,8 @@
     // The cost meter (src/meter.ts, src/limits.ts), US dollars at Cloudflare's
     // prices. One request at most; each account's UTC day by plan (a paid
     // plan's first week doubled); everyone viewing one account's shared links
-    // together; callers with no account together; the cron jobs together, and
+    // together; sign-in emails sent, all together (ANON: only a request that
+    // sends one is charged); the cron jobs together, and
     // one run of one job. COST_ENFORCE "0" only records (to measure real use).
     "COST_REQUEST_USD": "0.02",
     "COST_DAY_PAID_USD": "0.10",
@@ -93,10 +94,15 @@
     "COST_DAY_CRON_USD": "5",
     "COST_TASK_USD": "0.50",
     "COST_ENFORCE": "1",
-    // What everything metered may cost per UTC day, all callers together: an
-    // email at the alert, Sync paused until midnight at the ceiling (syncGuard.ts).
+    // What everything metered may cost per UTC day (syncGuard.ts): an email at
+    // the alert. CEILING: what accounts without a paid plan (trials, lapsed)
+    // may cost together before they (and new sign-ups) pause until midnight;
+    // paid accounts keep syncing. CEILING_PAID: what paid accounts may cost
+    // together before everyone pauses. Callers with no account count toward
+    // neither (the kill switch covers them).
     "SYNC_ALERT_COST_USD": "2",
     "SYNC_CEILING_COST_USD": "5",
+    "SYNC_CEILING_PAID_COST_USD": "6",
     // Cloudflare Turnstile on the sign-in confirm page (empty = off). The secret
     // is TURNSTILE_SECRET.
     "TURNSTILE_SITE_KEY": "0x4AAAAAAGwbqty8m7YbOtVX"

@@ -2,6 +2,7 @@
 
 import DOMPurify, { type DOMPurify as Purifier } from "dompurify";
 import katex from "katex";
+import { guardDrawingCss } from "./cssGuard";
 import "katex/dist/katex.min.css";
 
 function escapeHtml(s: string): string {
@@ -12,16 +13,64 @@ function escapeHtml(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
+/* ----------------------------- pictures from the web ----------------------------- */
+
+/**
+ * Web addresses the user chose to load this session: they render as pictures
+ * from then on. Everything else shows as a button naming the site, because
+ * loading a picture sends its address to that site, and a source that steers
+ * the AI could put the notebook's text in the address. One click is the
+ * user's say-so for that one address.
+ */
+const loadedImages = new Set<string>();
+
+const unescapeAttr = (s: string) =>
+  s.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+
+/** `url` and `alt` arrive HTML-escaped (the markdown pass escapes first). */
+function remoteImage(url: string, alt: string): string {
+  const address = unescapeAttr(url);
+  if (loadedImages.has(address)) return `<img src="${url}" alt="${alt}" loading="lazy" referrerpolicy="no-referrer"/>`;
+  let host = "";
+  try {
+    host = new URL(address).hostname;
+  } catch {
+    return escapeHtml(`![${unescapeAttr(alt)}](${address})`);
+  }
+  listenForImageClicks();
+  return `<button type="button" class="remote-img" data-remote-img="${url}" data-alt="${alt}" title="${alt || "Picture"} — loads from ${escapeHtml(host)}">Load image from ${escapeHtml(host)}</button>`;
+}
+
+let listening = false;
+/** One delegated listener for every picture button, wherever markdown is shown. */
+function listenForImageClicks(): void {
+  if (listening || typeof document === "undefined") return;
+  listening = true;
+  document.addEventListener("click", (e) => {
+    const btn = (e.target as Element | null)?.closest?.<HTMLButtonElement>("button[data-remote-img]");
+    if (!btn) return;
+    const address = btn.dataset.remoteImg ?? "";
+    if (!/^https?:\/\//i.test(address)) return;
+    e.preventDefault();
+    loadedImages.add(address);
+    const img = document.createElement("img");
+    img.alt = btn.dataset.alt ?? "";
+    img.loading = "lazy";
+    img.referrerPolicy = "no-referrer";
+    img.src = address;
+    btn.replaceWith(img);
+  });
+}
+
 function inline(s: string): string {
   return s
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
     // images must run before links (![alt](url) contains [alt](url))
-    .replace(
-      /!\[([^\]]*)\]\((https?:\/\/[^)\s]+|data:image\/[a-zA-Z0-9.+-]+;base64,[^)\s]+)\)/g,
-      '<img src="$2" alt="$1" loading="lazy"/>'
-    )
+    .replace(/!\[([^\]]*)\]\((data:image\/[a-zA-Z0-9.+-]+;base64,[^)\s]+)\)/g, '<img src="$2" alt="$1" loading="lazy"/>')
+    // A picture from the web loads only when the user asks (remoteImage).
+    .replace(/!\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/g, (_m, alt: string, url: string) => remoteImage(url, alt))
     // image-library references; ChatPanel hydrates src from the DB
     .replace(/!\[([^\]]*)\]\(brewimg:([a-zA-Z0-9-]+)\)/g, '<img data-brewimg="$2" alt="$1"/>')
     .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
@@ -40,11 +89,8 @@ function svgPurifier(): Purifier | null {
   if (purifier !== undefined) return purifier;
   purifier = typeof window === "undefined" ? null : DOMPurify(window);
   if (purifier && !purifier.isSupported) purifier = null;
-  // Only #refs survive (gradients, markers, <use> by id): nothing phones home.
-  purifier?.addHook("uponSanitizeAttribute", (_node, data) => {
-    if ((data.attrName === "href" || data.attrName === "xlink:href") && !data.attrValue.trim().startsWith("#"))
-      data.keepAttr = false;
-  });
+  // Only #refs survive (gradients, markers, <use> by id), and no CSS that loads anything: nothing phones home.
+  if (purifier) guardDrawingCss(purifier as unknown as Parameters<typeof guardDrawingCss>[0]);
   return purifier;
 }
 
@@ -64,6 +110,34 @@ export function sanitizeSvg(raw: string): string | null {
     // <use> repeats a shape by id; the hook above keeps it to #refs in this page.
     ADD_TAGS: ["use"],
     FORBID_TAGS: ["a", "foreignObject"],
+  });
+  return clean.trimStart().toLowerCase().startsWith("<svg") ? clean : null;
+}
+
+let diagramPurifier: Purifier | null | undefined;
+
+/**
+ * A rendered Mermaid diagram, cleaned the same way before it goes in the page.
+ * Mermaid's strict mode already escapes labels, but the diagram's source comes
+ * from the AI (and so from its sources), and its styles (`style`, `classDef`,
+ * theme settings) reach the SVG's CSS: this is the backstop. Labels are HTML
+ * inside <foreignObject>, so that stays; links, pictures and outside CSS go.
+ * Null when it can't be cleaned here: the caller shows the source instead.
+ */
+export function sanitizeDiagram(svg: string): string | null {
+  if (diagramPurifier === undefined) {
+    diagramPurifier = typeof window === "undefined" ? null : DOMPurify(window);
+    if (diagramPurifier && !diagramPurifier.isSupported) diagramPurifier = null;
+    if (diagramPurifier) guardDrawingCss(diagramPurifier as unknown as Parameters<typeof guardDrawingCss>[0]);
+  }
+  if (!diagramPurifier) return null;
+  const clean = diagramPurifier.sanitize(svg, {
+    USE_PROFILES: { svg: true, svgFilters: true, html: true },
+    ADD_TAGS: ["use", "foreignObject"],
+    // Mermaid writes its labels as HTML inside foreignObject; DOMPurify drops
+    // that unless told to (the forbidden tags and the CSS guard still apply in it).
+    HTML_INTEGRATION_POINTS: { foreignobject: true },
+    FORBID_TAGS: ["a", "img", "image", "feImage", "picture", "source", "video", "audio", "iframe", "object", "embed", "link", "form", "input", "button"],
   });
   return clean.trimStart().toLowerCase().startsWith("<svg") ? clean : null;
 }

@@ -687,6 +687,23 @@ textarea {
   font-size: 12px;
   color: var(--color-ink-3);
 }
+/* A picture from the web, waiting for a click (markdown.ts remoteImage). */
+.md .remote-img {
+  display: inline-flex;
+  align-items: center;
+  margin: 0.25em 0;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--color-edge);
+  background: var(--color-panel);
+  color: var(--color-ink-2);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.md .remote-img:hover {
+  color: var(--color-ink);
+  border-style: solid;
+}
 .md .svg-embed {
   margin: 0.5em 0 0.75em;
   padding: 10px;

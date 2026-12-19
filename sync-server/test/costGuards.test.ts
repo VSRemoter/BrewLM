@@ -9,7 +9,7 @@ import { inboxOf, MAX_SIGN_INS_PER_HOUR_ALL, sha256 } from "../src/auth";
 import worker from "../src/index";
 import { capFactor, ipKey } from "../src/limits";
 import { MAX_UPLOADS_IN_FLIGHT, sharedBytes, STALE_SHARE_UPLOAD_MS, sweepShares } from "../src/shares";
-import { currentSyncPause, setSyncPause, syncWatch } from "../src/syncGuard";
+import { currentSyncPause, setSignupPause, setSyncPause, signupsPaused, syncWatch } from "../src/syncGuard";
 import { MAX_FILES, MAX_OPEN_UPLOADS, MAX_PAYLOAD, RECORD_OVERHEAD, utf8Length, type Vault } from "../src/vault";
 
 const DEVICE = "00000000-0000-0000-0000-000000000001";
@@ -279,6 +279,43 @@ describe("accounts and sign-in", () => {
 
 describe("the sync guard", () => {
   afterAll(() => setSyncPause(env, null));
+
+  it("pauses only accounts without a paid plan at the first ceiling, and everyone only at the paid one", async () => {
+    const day = new Date().toISOString().slice(0, 10);
+    await env.DB.prepare("DELETE FROM ai_state WHERE name LIKE 'sync_mark:%'").run();
+    const trial = await account("stage-trial@example.com");
+    const paid = await account("stage-paid@example.com", "sync");
+    // Throwaway accounts burn their days: past the first ceiling.
+    for (let i = 0; i < 40; i++)
+      await env.DB.prepare("INSERT INTO request_days (user_id, day, n, cost) VALUES (?, ?, 0, ?)").bind(`throwaway-${i}`, day, 150_000_000).run();
+    const first = await syncWatch(env);
+    expect(first.paused).toBe(true);
+    expect(first.unpaidCostUsd).toBeGreaterThanOrEqual(6);
+    expect(await currentSyncPause(env)).toMatchObject({ scope: "untrusted" });
+    // The trial waits; the paying customer keeps syncing.
+    expect((await call(`/v1/vaults/${trial.vault}/pull?since=0`, { session: trial.session })).status).toBe(503);
+    expect((await call(`/v1/vaults/${paid.vault}/pull?since=0`, { session: paid.session })).status).toBe(200);
+    // New sign-ups stop; existing accounts still sign in.
+    expect((await call("/v1/auth/start", { method: "POST", body: JSON.stringify({ email: "brand-new-stage@example.com" }) })).status).toBe(503);
+    expect((await call("/v1/auth/start", { method: "POST", body: JSON.stringify({ email: "stage-trial@example.com" }) })).status).toBe(200);
+    // More throwaway spending can't reach the stage that stops everyone.
+    for (let i = 40; i < 200; i++)
+      await env.DB.prepare("INSERT INTO request_days (user_id, day, n, cost) VALUES (?, ?, 0, ?)").bind(`throwaway-${i}`, day, 150_000_000).run();
+    expect((await syncWatch(env)).paused).toBe(false);
+    expect(await currentSyncPause(env)).toMatchObject({ scope: "untrusted" });
+    // Paid accounts past their own ceiling: everyone pauses, and a later stage 1 doesn't undo it.
+    await env.DB.prepare("INSERT INTO request_days (user_id, day, n, cost) VALUES (?, ?, 0, ?) ON CONFLICT (user_id, day) DO UPDATE SET cost = excluded.cost")
+      .bind(paid.vault, day, 7_000_000_000)
+      .run();
+    expect((await syncWatch(env)).paused).toBe(true);
+    expect(await currentSyncPause(env)).toMatchObject({ scope: "all" });
+    expect((await call(`/v1/vaults/${paid.vault}/pull?since=0`, { session: paid.session })).status).toBe(503);
+
+    await env.DB.prepare("DELETE FROM request_days WHERE user_id LIKE 'throwaway-%' OR user_id = ?").bind(paid.vault).run();
+    await env.DB.prepare("DELETE FROM ai_state WHERE name LIKE 'sync_mark:%'").run();
+    await setSyncPause(env, null);
+    await setSignupPause(env, 0);
+  });
   const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
 
   it("pauses Sync by itself past the day's request ceiling, until the admin resumes it", async () => {
@@ -291,9 +328,14 @@ describe("the sync guard", () => {
     // Once a day per figure.
     expect((await syncWatch(low)).alerted).not.toContain("requests");
 
+    // 'guard-test' has no paid plan: stage 1, which pauses only accounts without one.
     const tight = { ...env, SYNC_CEILING_REQUESTS: "800" } as unknown as Env;
     expect((await syncWatch(tight)).paused).toBe(true);
-    expect((await currentSyncPause(env))?.by).toBe("ceiling");
+    expect(await currentSyncPause(env)).toMatchObject({ by: "ceiling", scope: "untrusted" });
+    expect(await signupsPaused(env)).toBe(true);
+    await setSignupPause(env, 0);
+    // The admin's pause stops everyone.
+    await setSyncPause(env, { by: "admin", scope: "all", reason: "test", at: Date.now(), until: null });
     const ask = (path: string, init?: RequestInit) => worker.fetch(new Request(`https://sync.test${path}`, init), env, ctx);
     for (const path of ["/v1/vaults/v1/pull?since=0", "/v1/auth/start", `/v1/shares/${"ab".repeat(16)}`])
       expect((await ask(path, path === "/v1/auth/start" ? { method: "POST", body: "{}" } : undefined)).status, path).toBe(503);

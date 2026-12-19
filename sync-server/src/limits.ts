@@ -92,7 +92,11 @@ export function costBudgets(env: Env) {
     none: usd(env.COST_DAY_NONE_USD, 0.1),
     /** Everyone who views one account's shared links, together (charged to `pub:<owner>`). */
     share: usd(env.COST_DAY_SHARE_USD, 0.01),
-    /** Callers with no account (sign-in, wrong tokens), all together (`__anon__`). */
+    /**
+     * Sign-in emails sent to everyone together (`__anon__`): only a request
+     * that sends one is charged here, so traffic that sends none (wrong
+     * tokens, made-up paths, sign-in polls) can't use it up.
+     */
     anon: usd(env.COST_DAY_ANON_USD, 3),
     /** The cron jobs together (`__cron__`), and one run of one job at most. */
     cron: usd(env.COST_DAY_CRON_USD, 5),
@@ -105,12 +109,21 @@ export const costEnforced = (env: Env) => String(env.COST_ENFORCE ?? "1") !== "0
 
 /** Rows of request_days that aren't accounts. */
 export const ANON = "__anon__";
+/**
+ * Everything else from callers with no account (wrong or expired tokens,
+ * made-up paths, sign-in polls and confirm pages). Recorded so the alert email
+ * shows it, but it blocks nothing and the sync guard's pauses don't count it:
+ * anyone can send it, so it mustn't be a way to switch BrewLM off.
+ */
+export const UNAUTH = "__unauth__";
 export const CRON = "__cron__";
 export const shareKey = (ownerId: string) => `pub:${ownerId}`;
 
 /** How long an isolate trusts its copy of a day's spend (plus what it spent itself since). */
 const SPENT_TTL_MS = 10_000;
 const spentCache = new Map<string, { at: number; cost: number }>();
+/** Tests: forget this isolate's copies of the day's spend. */
+export const forgetSpentCache = () => spentCache.clear();
 
 /** What `key` has cost today (nano-dollars), as far as this isolate knows. */
 export async function spentToday(env: Env, key: string, now = Date.now()): Promise<number> {
