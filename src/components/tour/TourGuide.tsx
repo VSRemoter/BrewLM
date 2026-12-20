@@ -6,6 +6,7 @@ import { finishTour, goToStop, openAiSetup, skipTour, STOPS, useTour, type TourS
 import { TOUR_SAMPLES, type TourGoal } from "../../lib/tourSamples";
 import type { Settings } from "../../lib/types";
 import { NARROW, useMediaQuery } from "../../lib/usePhone";
+import { TITLE_MAX } from "../../lib/textLimits";
 import { platform } from "../../platform";
 import { inputClass, PrimaryButton } from "../ui";
 
@@ -446,6 +447,7 @@ export default function TourGuide({ settings, onCreate }: { settings: Settings; 
               onChange={(e) => setName(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && void create()}
               placeholder="Name it, for example “Biology 101”"
+              maxLength={TITLE_MAX}
               aria-label="Notebook name"
               className={`${inputClass} mt-3`}
             />

@@ -222,28 +222,45 @@ function confirmPage(env: Env, row: { email: string; code: string }, token: stri
   );
 }
 
-/** GET shows the confirm page; POST (the button) approves. */
+/**
+ * Where the button leads. A plain page at its own address: answering the form
+ * itself made Safari ask to send the form again each time it reopened the tab.
+ */
+const seeOther = (path: string) => new Response(null, { status: 303, headers: { location: path, "cache-control": "no-store" } });
+
+export function signInDone(): Response {
+  return page("Signed in", `<h1>You're signed in</h1><p>You can close this page and return to BrewLM.</p>`);
+}
+
+/** GET shows the confirm page; POST (the button) approves and moves on. */
 export async function verifySignIn(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const form = req.method === "POST" ? await req.formData() : null;
   const token = form ? String(form.get("token") ?? "") : (url.searchParams.get("token") ?? "");
   const row = token ? await pendingByToken(env, token) : null;
+  // The button pressed twice, or after the app already picked the sign-in up.
+  if (form && row?.approved_at) return seeOther("/v1/auth/done");
   if (!row || row.expires_at <= Date.now() || row.consumed_at)
-    return page("Link expired", `<h1>This link has expired</h1><p>Start signing in again from BrewLM.</p>`);
-  if (row.approved_at)
-    return page("Signed in", `<h1>You're signed in</h1><p>You can close this page and return to BrewLM.</p>`);
+    return form && token ? seeOther(`/v1/auth/verify?token=${encodeURIComponent(token)}`) : page("Link expired", `<h1>This link has expired</h1><p>Start signing in again from BrewLM.</p>`);
+  if (row.approved_at) return signInDone();
 
-  if (!form) return confirmPage(env, row, token);
+  if (!form)
+    return confirmPage(
+      env,
+      row,
+      token,
+      url.searchParams.has("retry") ? "The check above didn't go through. Wait for it to finish, then press the button again." : ""
+    );
   if (turnstileOn(env)) {
     const answer = String(form.get("cf-turnstile-response") ?? "");
     if (!(await passesTurnstile(env, answer, req.headers.get("cf-connecting-ip") ?? "")))
-      return confirmPage(env, row, token, "The check above didn't go through. Wait for it to finish, then press the button again.");
+      return seeOther(`/v1/auth/verify?retry=1&token=${encodeURIComponent(token)}`);
   }
 
   await env.DB.prepare("UPDATE sign_ins SET approved_at = ? WHERE token_hash = ? AND approved_at IS NULL")
     .bind(Date.now(), await sha256(token))
     .run();
-  return page("Signed in", `<h1>You're signed in</h1><p>You can close this page and return to BrewLM.</p>`);
+  return seeOther("/v1/auth/done");
 }
 
 /** POST /v1/auth/poll { pendingId } → { status: "pending" | "expired" } or, once, { status: "ok", session, email, vault } */

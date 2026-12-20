@@ -9,6 +9,7 @@
  * falls back to the Studio panel's base one-click defaults.
  */
 
+import { parseResearchAsk, type ResearchOptions } from "./researchPlan";
 import {
   AUDIO_FORMAT_LABELS,
   AUDIO_LENGTH_LABELS,
@@ -51,7 +52,7 @@ export type StudioCommand =
   | ({ tool: "report"; label: string; prompt: string } & Scoped)
   | ({ tool: "document"; format: DocFormat; instructions: string } & Scoped)
   | { tool: "audio"; opts: AudioCommandOptions }
-  | { tool: "research"; title: string };
+  | { tool: "research"; title: string; options?: ResearchOptions };
 
 export interface StudioParsed {
   cmd: StudioCommand;
@@ -116,7 +117,7 @@ const USAGE: Record<string, string> = {
   mindmap: "`/mindmap [optional focus]`",
   audio: "`/audio [solo] [deep-dive|brief|debate|critique] [short|standard|long] [optional focus]`",
   report: "`/report [summary|study-guide|briefing|faq|timeline|analysis|custom <instructions>]`",
-  research: "`/research <topic>` — a topic is required",
+  research: "`/research [20 pages] [40 sources] [academic paper|literature review] <topic>` — a topic is required",
   document: "`/document [word|pdf|slides|excel|markdown] <what it should cover and do>` — say what the file is for",
 };
 
@@ -270,10 +271,11 @@ export function parseStudioCommand(raw: string, defs: StudioDefaults = {}): Stud
     }
     case "research": {
       if (!rest) return USAGE.research;
+      const { title, options } = parseResearchAsk(rest);
       return {
-        cmd: { tool, title: rest },
-        notice: `Starting deep research on “${rest}”…`,
-        title: rest.length > 40 ? rest.slice(0, 40).trimEnd() + "…" : rest,
+        cmd: { tool, title, options },
+        notice: `Starting deep research on “${title}”: about ${options.pages} ${options.pages === 1 ? "page" : "pages"} from ${options.sources} sources…`,
+        title: title.length > 40 ? title.slice(0, 40).trimEnd() + "…" : title,
       };
     }
     default:

@@ -4,7 +4,8 @@
  */
 import { Excalidraw, getSceneVersion } from "@excalidraw/excalidraw";
 import "@excalidraw/excalidraw/index.css";
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { getZoom, subscribeZoom } from "../lib/zoom";
 
 // Fonts come from public/excalidraw (copied on npm install), so drawing works
 // offline; anything missing there falls back to Excalidraw's CDN.
@@ -59,12 +60,41 @@ export default function DrawingCanvas({
   }, []);
   /** Skip onChange calls that are only selection / scroll / zoom. */
   const lastKey = useRef<string | null>(null);
+  // The app zooms the whole page (Settings → Text size), but Excalidraw takes
+  // pointer positions as page pixels, so strokes landed further off the pointer
+  // the further they were from the corner. Undo that zoom around the canvas.
+  const zoom = useSyncExternalStore(subscribeZoom, getZoom);
+  const api = useRef<DrawingApi | null>(null);
+  const [box, setBox] = useState<HTMLDivElement | null>(null);
+  // Excalidraw notices its box resizing but not moving (a panel sliding in, a
+  // message opening above it), so look again whenever the pointer arrives.
+  useEffect(() => {
+    if (!box) return;
+    let at = "";
+    const check = () => {
+      const r = box.getBoundingClientRect();
+      const now = `${r.left},${r.top}`;
+      if (now === at) return;
+      at = now;
+      api.current?.refresh();
+    };
+    box.addEventListener("pointerenter", check);
+    box.addEventListener("pointerdown", check, true);
+    return () => {
+      box.removeEventListener("pointerenter", check);
+      box.removeEventListener("pointerdown", check, true);
+    };
+  }, [box]);
 
   return (
+    <div ref={setBox} className="h-full w-full" style={zoom === 1 ? undefined : { zoom: 1 / zoom }}>
     <Excalidraw
       initialData={initialData}
       theme={dark ? "dark" : "light"}
-      excalidrawAPI={onReady}
+      excalidrawAPI={(a) => {
+        api.current = a;
+        onReady?.(a);
+      }}
       // BrewLM handles saving, downloading and theming itself.
       UIOptions={{
         canvasActions: {
@@ -91,5 +121,6 @@ export default function DrawingCanvas({
         onSceneChange(JSON.stringify(scene));
       }}
     />
+    </div>
   );
 }

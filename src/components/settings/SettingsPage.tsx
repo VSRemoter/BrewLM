@@ -27,6 +27,7 @@ import {
   type SettingHit,
 } from "../../lib/settingsIndex";
 import { loadSettings, patchSettings } from "../../lib/settings";
+import { onRemoteChanges } from "../../lib/sync";
 import { replayTour } from "../../lib/tour";
 import type { Settings } from "../../lib/types";
 import type { UpdateInfo } from "../../lib/updates";
@@ -333,6 +334,8 @@ export default function SettingsPage({
   useEffect(() => {
     loadSettings().then(setSettings);
   }, []);
+  // Changed outside this page: BrewLM AI turned on by a new plan, or another device.
+  useEffect(() => onRemoteChanges((c) => void (c.tables.has("settings") && loadSettings().then(setSettings))), []);
 
   // A button elsewhere in Settings (e.g. "See plans") moving to another section.
   useEffect(

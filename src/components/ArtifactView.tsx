@@ -20,8 +20,10 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { isMediaValue, mediaBytes, mediaExt, mediaSrc } from "../lib/blobs";
 import { addArtifact, addSource } from "../lib/db";
 import { renderMarkdown } from "../lib/markdown";
+import { onAsk } from "../lib/selectAsk";
 import { getZoom, subscribeZoom } from "../lib/zoom";
 import { artifactText, exportName } from "../lib/mentions";
+import { countWords, linkCitations } from "../lib/researchPlan";
 import { hydrateMermaid } from "../lib/mermaid";
 import {
   INTERACTIVE_ERROR_MESSAGE,
@@ -85,8 +87,23 @@ export default function ArtifactView({
   const [added, setAdded] = useState(false);
   const [copied, setCopied] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
-  /** Interactive pages: shown over the whole window instead of in the panel. */
+  /** Shown over the whole window instead of in the panel. */
   const [expanded, setExpanded] = useState(false);
+  // Interactive pages fill the window with the page alone (InteractiveView), and mind maps have their own button.
+  const full = expanded && artifact.kind !== "interactive" && artifact.kind !== "mindmap";
+  useEffect(() => {
+    if (!full) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) setExpanded(false);
+    };
+    window.addEventListener("keydown", onKey);
+    // Asking about a highlight: step aside so the chat's answer is in view.
+    const off = onAsk(() => setExpanded(false));
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      off();
+    };
+  }, [full]);
   const usage = useMemo(() => {
     const u = showDetails ? parseOutputUsage(artifact.usage) : null;
     // No call reported tokens (some local servers): nothing to count.
@@ -216,11 +233,17 @@ export default function ArtifactView({
   };
 
   return (
-    <div className="anim-fade flex h-full min-h-0 flex-col" role="region" aria-label={artifact.title}>
-      <div className="flex h-11 shrink-0 items-center gap-1 border-b border-edge-soft px-2">
-        <IconButton onClick={onClose} label="Minimize — back to Studio">
-          <Minimize2 size={15} strokeWidth={1.8} />
-        </IconButton>
+    <div
+      className={full ? "anim-fade safe-top fixed inset-0 z-50 flex flex-col bg-canvas text-ink" : "anim-fade flex h-full min-h-0 flex-col"}
+      role={full ? "dialog" : "region"}
+      aria-label={artifact.title}
+    >
+      <div className={`flex h-11 shrink-0 items-center gap-1 border-b border-edge-soft px-2 ${full ? "bg-panel" : ""}`}>
+        {!full && (
+          <IconButton onClick={onClose} label="Minimize — back to Studio">
+            <Minimize2 size={15} strokeWidth={1.8} />
+          </IconButton>
+        )}
         <span className="min-w-0 flex-1 truncate px-1 text-[13px] font-semibold tracking-tight" title={artifact.title}>
           {artifact.title}
         </span>
@@ -233,7 +256,7 @@ export default function ArtifactView({
             {running}
           </span>
         )}
-        {artifact.kind === "interactive" && (
+        {artifact.kind !== "mindmap" && !full && (
           <IconButton onClick={() => setExpanded(true)} label="Full screen">
             <Maximize2 size={15} strokeWidth={1.8} />
           </IconButton>
@@ -256,6 +279,11 @@ export default function ArtifactView({
         <IconButton onClick={download} label={artifact.kind === "document" ? "Download file…" : "Download…"}>
           <Download size={15} strokeWidth={1.8} />
         </IconButton>
+        {full && (
+          <IconButton onClick={() => setExpanded(false)} label="Exit full screen (Esc)">
+            <X size={16} strokeWidth={1.8} />
+          </IconButton>
+        )}
       </div>
       {exportError && (
         <p className="mx-3 mt-3 rounded-lg border border-danger-edge bg-danger-bg px-3 py-2 text-[12px] leading-snug text-danger">
@@ -281,7 +309,8 @@ export default function ArtifactView({
           onFix={onFixInteractive}
         />
       ) : (
-        <div ref={rootRef} data-select-ask className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+        <div ref={rootRef} data-select-ask className={`min-h-0 flex-1 overflow-y-auto ${full ? "px-5 py-8 md:px-10" : "px-4 py-4"}`}>
+          <div className={full ? `mx-auto w-full ${fullWidth(artifact)}` : "contents"}>
           {artifact.kind === "flashcards" && <FlashcardView data={artifact.data} />}
           {artifact.kind === "quiz" && <QuizView data={artifact.data} onMissedCards={missedToCards} />}
           {artifact.kind === "notes" && (
@@ -293,14 +322,15 @@ export default function ArtifactView({
               dangerouslySetInnerHTML={{ __html: renderMarkdown(artifact.data) }}
             />
           )}
-          {artifact.kind === "research" && <ResearchView data={artifact.data} />}
+          {artifact.kind === "research" && <ResearchView data={artifact.data} title={artifact.title} />}
           {artifact.kind === "audio" && <AudioView id={artifact.id} title={artifact.title} data={artifact.data} />}
-          {artifact.kind === "document" && <DocumentView data={artifact.data} title={artifact.title} onDownload={download} />}
+          {artifact.kind === "document" && <DocumentView data={artifact.data} title={artifact.title} onDownload={download} full={full} />}
+          </div>
         </div>
       )}
       {(usage || storageLine) && (
         <div className="shrink-0 border-t border-edge-soft px-3 py-1.5 text-[10.5px] text-ink-3">
-          {usage && <span title="Tokens and cost to generate this output, revisions included">{fmtUsageLine({ ...usage, servedBy: undefined })}</span>}
+          {usage && <span title="Tokens and cost to generate this output, revisions included">{fmtUsageLine({ ...usage, servedBy: undefined, ...(usage.plan ? { costUsd: undefined } : {}) })}</span>}
           {usage && storageLine && " · "}
           {storageLine && (
             <span title="Space this output takes, files included; Sync storage is what counts toward your Sync limit">
@@ -311,6 +341,13 @@ export default function ArtifactView({
       )}
     </div>
   );
+}
+
+/** Full screen: how wide the content may get, so lines of text stay readable while slides and sheets use the room. */
+function fullWidth(a: Artifact): string {
+  if (a.kind !== "document") return "max-w-[780px]";
+  const format = parseDocument(a.data)?.format;
+  return format === "xlsx" ? "max-w-none" : format === "pptx" ? "max-w-[1100px]" : format === "pdf" ? "max-w-[960px]" : "max-w-[860px]";
 }
 
 /* ------------------------------ Interactive ------------------------------ */
@@ -712,42 +749,103 @@ function ParseError() {
 
 interface ResearchData {
   md: string;
+  /** Pages read. */
   sources: { title: string; url: string }[];
+  /** The numbered sources; url "" is one of the notebook's. Older reports number the pages read. */
+  cited: { title: string; url: string }[];
+  words: number;
 }
 
-function ResearchView({ data }: { data: string }) {
+/** Headings before a contents list is worth showing. */
+const CONTENTS_MIN = 5;
+
+function ResearchView({ data, title }: { data: string; title: string }) {
+  const [saving, setSaving] = useState<"docx" | "pdf" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const body = useRef<HTMLDivElement>(null);
   const parsed = useMemo((): ResearchData | null => {
     try {
       const d = JSON.parse(data);
       if (typeof d?.md !== "string") return null;
-      return {
-        md: d.md,
-        sources: Array.isArray(d.sources)
-          ? d.sources.filter(
+      const web = (v: unknown, own = false) =>
+        Array.isArray(v)
+          ? v.filter(
               (s: unknown): s is { title: string; url: string } =>
                 !!s &&
                 typeof (s as { url?: unknown }).url === "string" &&
-                /^https?:\/\//.test((s as { url: string }).url)
+                (/^https?:\/\//.test((s as { url: string }).url) || (own && (s as { url: string }).url === ""))
             )
-          : [],
-      };
+          : [];
+      const sources = web(d.sources);
+      return { md: d.md, sources, cited: Array.isArray(d.cited) ? web(d.cited, true) : sources, words: Number(d.words) || countWords(d.md) };
     } catch {
       return null;
     }
   }, [data]);
+  // A citation opens the page it names.
+  const html = useMemo(() => (parsed ? linkCitations(renderMarkdown(parsed.md), parsed.cited) : ""), [parsed]);
+  const contents = useMemo(
+    () => (parsed ? [...parsed.md.replace(/```[\s\S]*?```/g, "").matchAll(/^##\s+(.+)$/gm)].map((m) => m[1].replace(/[*_`]/g, "").trim()) : []),
+    [parsed]
+  );
 
   if (!parsed) return <ParseError />;
 
+  const save = async (format: "docx" | "pdf") => {
+    setSaving(format);
+    setError(null);
+    try {
+      const markdown = /^#\s/m.test(parsed.md) ? parsed.md : `# ${title}\n\n${parsed.md}`;
+      const file = await documentFile({ format, prompt: "", markdown, style: { pageNumbers: true } }, title);
+      await platform.saveFile({
+        defaultName: exportName(title, file.ext),
+        filters: [{ name: file.filterName, extensions: [file.ext] }],
+        data: file.data,
+      });
+    } catch (e) {
+      setError(`Couldn't save: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setSaving(null);
+    }
+  };
+
   return (
     <div className="flex flex-col gap-4">
-      <div
-        className="md text-[13.5px] leading-relaxed"
-        dangerouslySetInnerHTML={{ __html: renderMarkdown(parsed.md) }}
-      />
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-edge-soft bg-canvas px-3 py-2.5">
+        <span className="min-w-0 grow basis-44 text-[12px] text-ink-3">
+          {parsed.words.toLocaleString()} words · {parsed.sources.length} {parsed.sources.length === 1 ? "page" : "pages"} read
+        </span>
+        {(["pdf", "docx"] as const).map((f) => (
+          <GhostButton key={f} onClick={() => void save(f)} disabled={saving !== null}>
+            {saving === f ? <Loader2 size={12} className="mr-1.5 inline animate-spin" /> : <Download size={12} className="mr-1.5 inline" />}
+            {f === "pdf" ? "PDF" : "Word"}
+          </GhostButton>
+        ))}
+      </div>
+      {error && <p className="rounded-lg border border-danger-edge bg-danger-bg px-3 py-2 text-[12px] leading-snug text-danger">{error}</p>}
+      {contents.length >= CONTENTS_MIN && (
+        <details className="rounded-xl bg-hover-soft px-3.5 py-2.5 text-[12.5px]">
+          <summary className="cursor-pointer select-none font-medium text-ink-2">Contents</summary>
+          <ol className="mt-2 flex list-decimal flex-col gap-1 pl-5 text-ink-2">
+            {contents.map((h, i) => (
+              <li key={i}>
+                <button
+                  type="button"
+                  onClick={() => body.current?.querySelectorAll("h2")[i]?.scrollIntoView({ behavior: "smooth", block: "start" })}
+                  className="text-left hover:text-ink hover:underline"
+                >
+                  {h}
+                </button>
+              </li>
+            ))}
+          </ol>
+        </details>
+      )}
+      <div ref={body} className="md text-[13.5px] leading-relaxed" dangerouslySetInnerHTML={{ __html: html }} />
       {parsed.sources.length > 0 && (
         <div className="rounded-xl border border-edge-soft bg-canvas p-3.5">
           <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-ink-3">
-            Sources read · {parsed.sources.length}
+            Pages read · {parsed.sources.length}
           </p>
           <ol className="list-decimal pl-4 text-[12px] leading-relaxed">
             {parsed.sources.map((s, i) => (
@@ -931,7 +1029,18 @@ function AudioView({ id, title, data }: { id: string; title: string; data: strin
  * styles and formulas worked out. PDFs show their real pages, typeset.
  * Markdown files show as formatted text. Download saves the real file.
  */
-function DocumentView({ data, title, onDownload }: { data: string; title: string; onDownload: () => Promise<void> }) {
+function DocumentView({
+  data,
+  title,
+  onDownload,
+  full = false,
+}: {
+  data: string;
+  title: string;
+  onDownload: () => Promise<void>;
+  /** Shown over the whole window: PDF pages are drawn larger. */
+  full?: boolean;
+}) {
   const doc = useMemo(() => parseDocument(data), [data]);
   const [saving, setSaving] = useState(false);
   if (!doc) return <ParseError />;
@@ -972,7 +1081,7 @@ function DocumentView({ data, title, onDownload }: { data: string; title: string
       ) : doc.format === "docx" ? (
         <div className="text-[13.5px] text-black" dangerouslySetInnerHTML={{ __html: docHtml(doc.markdown ?? "", doc.style) }} />
       ) : doc.format === "pdf" ? (
-        <PdfPreview doc={doc} title={title} />
+        <PdfPreview doc={doc} title={title} width={full ? 960 : 720} />
       ) : (
         <div className="md text-[13.5px] leading-relaxed" dangerouslySetInnerHTML={{ __html: renderMarkdown(doc.markdown ?? "") }} />
       )}
@@ -981,7 +1090,7 @@ function DocumentView({ data, title, onDownload }: { data: string; title: string
 }
 
 /** A PDF's pages as the file draws them: typeset here, then drawn by pdf.js. */
-function PdfPreview({ doc, title }: { doc: DocumentData; title: string }) {
+function PdfPreview({ doc, title, width }: { doc: DocumentData; title: string; width: number }) {
   const [pages, setPages] = useState<string[]>([]);
   const [count, setCount] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -1000,7 +1109,7 @@ function PdfPreview({ doc, title }: { doc: DocumentData; title: string }) {
           const { renderPdfPages } = await import("../lib/docfile/pdf/render");
           await renderPdfPages(
             file.data,
-            720,
+            width,
             (url, _i, n) => {
               urls.push(url);
               setCount(n);
@@ -1018,7 +1127,7 @@ function PdfPreview({ doc, title }: { doc: DocumentData; title: string }) {
       clearTimeout(timer);
       urls.forEach((u) => URL.revokeObjectURL(u));
     };
-  }, [doc, title]);
+  }, [doc, title, width]);
   if (error)
     return (
       <div className="flex flex-col gap-3">
@@ -1029,7 +1138,7 @@ function PdfPreview({ doc, title }: { doc: DocumentData; title: string }) {
   return (
     <div className="flex flex-col items-center gap-4">
       {pages.map((url, i) => (
-        <img key={url} src={url} alt={`Page ${i + 1} of ${count}`} className="w-full max-w-[720px] rounded-sm bg-white shadow-[0_1px_4px_rgba(0,0,0,0.18)]" />
+        <img key={url} src={url} alt={`Page ${i + 1} of ${count}`} style={{ maxWidth: width }} className="w-full rounded-sm bg-white shadow-[0_1px_4px_rgba(0,0,0,0.18)]" />
       ))}
       {(!count || pages.length < count) && (
         <span className="flex items-center gap-2 py-6 text-[12px] text-ink-3">

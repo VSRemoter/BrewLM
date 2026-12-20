@@ -235,13 +235,43 @@ export async function imageTurn(opts: {
   }
   const cost = result.usage.costUsd;
   const label = { new: null, edit: "edit", remix: "remix", more: "more like this" }[mode];
-  const caption = [label, model, local ? "on this computer" : null, result.aspectRatio, cost != null ? `$${cost.toFixed(3)}` : null]
+  const note = imageNote({
+    label,
+    model,
+    via: local ? "local" : brewlm ? "brewlm" : "openrouter",
+    aspectRatio: result.aspectRatio,
+    cost,
+    missedRatio: ratio && !result.aspectRatio && rm ? ratio : null,
+  });
+  const hint = followUp ? " — edited the picture above; start with `/image` for a fresh one" : "";
+  return `${refs.join("\n\n")}${note ? `\n\n*${note}*` : ""}${hint}`;
+}
+
+/**
+ * The small line under a picture. BrewLM AI is part of the plan, so which model
+ * drew it and what it cost aren't shown.
+ */
+export function imageNote(o: {
+  label: string | null;
+  model: string;
+  via: "local" | "brewlm" | "openrouter";
+  aspectRatio?: string | null;
+  cost?: number;
+  /** A shape that was asked for and the model couldn't do. */
+  missedRatio?: string | null;
+}): string {
+  const plan = o.via === "brewlm";
+  const caption = [
+    o.label,
+    plan ? null : o.model,
+    o.via === "local" ? "on this computer" : null,
+    o.aspectRatio,
+    o.cost != null && !plan ? `$${o.cost.toFixed(3)}` : null,
+  ]
     .filter(Boolean)
     .join(" · ");
-  const unsupported =
-    ratio && !result.aspectRatio && rm ? ` — ${ratio} isn't available on this model, so it used its default shape` : "";
-  const hint = followUp ? " — edited the picture above; start with `/image` for a fresh one" : "";
-  return `${refs.join("\n\n")}\n\n*${caption}${unsupported}*${hint}`;
+  const missed = o.missedRatio ? `${o.missedRatio} isn't available on this model, so it used its default shape` : null;
+  return [caption, missed].filter(Boolean).join(" — ");
 }
 
 /* --------------------------------- /fetch --------------------------------- */

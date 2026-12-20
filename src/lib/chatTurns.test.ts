@@ -12,7 +12,7 @@ vi.mock("./localImage", () => ({}));
 vi.mock("./settings", () => ({}));
 vi.mock("./brewlmAi", () => ({ aiConfigNow: () => ({ roles: { image: "img/brewlm" } }) }));
 
-const { cloneReply, constitutionTurn, groundReply, isImageTurn, parseClone, starReply, stripOuterQuotes } = await import(
+const { cloneReply, constitutionTurn, groundReply, imageNote, isImageTurn, parseClone, starReply, stripOuterQuotes } = await import(
   "./chatTurns"
 );
 
@@ -46,6 +46,15 @@ describe("shared chat commands", () => {
     // On an image model, plain messages draw; commands still don't.
     expect(await isImageTurn("a fox", s("openrouter", "img/flux"))).toBe(true);
     expect(await isImageTurn("/search foxes", s("openrouter", "img/flux"))).toBe(false);
+  });
+
+  it("names a picture's model and cost only when the user pays for it", () => {
+    const o = { label: null, model: "recraft/recraft-v4.1-flash", cost: 0.007 };
+    expect(imageNote({ ...o, via: "brewlm" })).toBe("");
+    expect(imageNote({ ...o, via: "brewlm", label: "edit", aspectRatio: "16:9" })).toBe("edit · 16:9");
+    expect(imageNote({ ...o, via: "brewlm", missedRatio: "21:9" })).toBe("21:9 isn't available on this model, so it used its default shape");
+    expect(imageNote({ ...o, via: "openrouter", aspectRatio: "1:1" })).toBe("recraft/recraft-v4.1-flash · 1:1 · $0.007");
+    expect(imageNote({ ...o, via: "local", cost: undefined })).toBe("recraft/recraft-v4.1-flash · on this computer");
   });
 
   it("/clone needs a quoted title; yes opens the copy", () => {

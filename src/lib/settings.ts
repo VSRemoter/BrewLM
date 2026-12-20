@@ -26,8 +26,8 @@ import type {
 } from "./types";
 import { loadOpenRouterCatalog } from "./modelLimits";
 import { parseRouting, serializeRouting } from "./routing";
-import { aiConfigNow, brewlmChatModels, brewlmSession, currentBrewlmModel } from "./brewlmAi";
-import { getSyncStatus } from "./sync";
+import { aiConfigNow, brewlmChatModels, brewlmSession, currentBrewlmModel, tierOf } from "./brewlmAi";
+import { getSyncStatus, isAiPlan } from "./sync";
 import { DEFAULT_LIVE_MODEL, DEFAULT_LIVE_VOICE, LIVE_MODELS, LIVE_VOICES } from "./liveConfig";
 
 const DEFAULT_MODELS: Record<Provider, string> = {
@@ -327,7 +327,10 @@ const SERIALIZERS: { [K in keyof Settings]: (s: Settings) => string } = {
 
 export async function loadSettings(): Promise<Settings> {
   const rawProvider = await getSetting("provider");
-  const provider = (Object.prototype.hasOwnProperty.call(PROVIDER_LABELS, rawProvider) ? rawProvider : "openrouter") as Provider;
+  const picked = Object.prototype.hasOwnProperty.call(PROVIDER_LABELS, rawProvider);
+  // Never picked one, and nothing else to use: a plan with BrewLM AI just works (aiPlan.ts).
+  const planAi = !picked && isAiPlan(getSyncStatus().account?.plan) && !(await getSetting("openrouterKey"));
+  const provider = (picked ? rawProvider : planAi ? "brewlm" : "openrouter") as Provider;
   const [
     openrouterKey, openaiKey, anthropicKey, model, theme, font,
     ttsProvider, openaiTtsKey, openrouterTtsKey, elevenlabsKey, ttsModel, ttsVoiceAlex, ttsVoiceSam, ttsInstructions,
@@ -431,11 +434,14 @@ export async function loadSettings(): Promise<Settings> {
     : // Default: if an OpenAI key exists, keep the old auto-mp3 behavior via OpenAI TTS.
       openaiKey
       ? "openai"
-      : DEFAULT_TTS.ttsProvider;
+      : // Nothing picked: BrewLM AI brings its own voices with the plan.
+        provider === "brewlm" && isAiPlan(getSyncStatus().account?.plan)
+        ? "brewlm"
+        : DEFAULT_TTS.ttsProvider;
   // A fresh install starts on the provider's default model; one the user left
   // empty (after switching providers) stays empty until they pick one. Also
   // repairs a key a broken build once saved as the model.
-  const safeModel = model.startsWith("sk-") || (!model && !(await hasSetting("model"))) ? defaultModelFor(provider) : model;
+  const safeModel = model.startsWith("sk-") || (!model && !(await hasSetting("model"))) || (planAi && !tierOf(model)) ? defaultModelFor(provider) : model;
   const themeIds = new Set(THEMES.map((t) => t.id));
   const themeId = RETIRED_THEMES[theme] ?? theme;
   const safeTheme = themeId && themeIds.has(themeId) ? themeId : DEFAULT_THEME;

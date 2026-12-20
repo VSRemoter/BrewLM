@@ -57,4 +57,12 @@ describe("ingestFiles", () => {
     expect(res.errors[1]).toMatch(/^huge\.docx is 500 MB\. Documents can be up to 100 MB/);
     expect(addSource).not.toHaveBeenCalled();
   });
+
+  it("still has the files when the picker is reset straight after", async () => {
+    // What a browser does to <input>.files once its value is cleared.
+    const live = [bigFile("huge.pdf", "application/pdf", 900 * MB)];
+    const adding = ingestFiles("nb", live);
+    live.length = 0;
+    expect((await adding).errors).toHaveLength(1);
+  });
 });

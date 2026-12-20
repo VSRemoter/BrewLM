@@ -177,10 +177,14 @@ describe("sign-up protection", () => {
     expect(page).toContain("challenges.cloudflare.com/turnstile/v0/api.js");
 
     for (const answer of [undefined, "", "nope", "wrong-action", "wrong-host"]) {
-      expect(await (await post(answer)).text()).toContain("go through");
+      const res = await post(answer);
+      expect(res.status).toBe(303);
+      const again = new URL(res.headers.get("location")!, url);
+      expect(again.searchParams.get("token")).toBe(token);
+      expect(await (await verifySignIn(new Request(again), on)).text()).toContain("go through");
       expect(await approved()).toBeNull();
     }
-    expect(await (await post("pass")).text()).toContain("You're signed in");
+    expect((await post("pass")).headers.get("location")).toBe("/v1/auth/done");
     expect(await approved()).toBeGreaterThan(0);
   });
 

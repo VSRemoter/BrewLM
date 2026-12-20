@@ -68,6 +68,7 @@ import { confirmAction } from "./ConfirmDialog";
 import ShareDialog from "./ShareDialog";
 import SharedBanner from "./SharedBanner";
 import SourcesPanel from "./SourcesPanel";
+import PanelDivider from "./PanelDivider";
 import StudioPanel, { type StudioPanelHandle } from "./StudioPanel";
 import { IconButton, Modal } from "./ui";
 import { onRemoteChanges } from "../lib/sync";
@@ -75,11 +76,13 @@ import { panelFor, useTour } from "../lib/tour";
 import { NARROW, useMediaQuery } from "../lib/usePhone";
 import { LocalOnlyBadge, toggleLocalOnly, useLocalOnly } from "./LocalOnly";
 import { notebookTintStyle } from "../lib/notebookColors";
+import { TITLE_MAX } from "../lib/textLimits";
 
 const clamp = (min: number, max: number, v: number) => Math.min(max, Math.max(min, v));
 const LS = {
   left: "om.panel.left",
   right: "om.panel.right",
+  reading: "om.panel.reading",
   split: "om.split.left",
   hideSources: "om.panel.hideSources",
   hideStudio: "om.panel.hideStudio",
@@ -166,8 +169,13 @@ const loadSaved = (notebookId: string): { panes: Pane[]; layout: LayoutNode | nu
 const PANE_MIN = { row: 260, col: 170 };
 const pct = (f: number) => `${f * 100}%`;
 
-/** Minimum Studio width while reading an output (reports, quizzes, mind maps…). */
-const STUDIO_READING_W = 460;
+/** Usual panel widths, and the narrowest each can be dragged to. */
+const PANEL_W = { left: 264, right: 288, reading: 460 };
+const PANEL_MIN = { left: 190, right: 230 };
+/** The widest a side panel can be dragged to, while the chat keeps CHAT_ROOM. */
+const PANEL_MAX = 1200;
+const CHAT_ROOM = 320;
+const SPLIT = 0.62;
 
 export default function NotebookView({
   notebook,
@@ -245,9 +253,9 @@ export default function NotebookView({
     if (panes.length) localStorage.setItem(layoutKey(notebook.id), JSON.stringify({ panes: panes.map(savable), layout: layoutNow }));
   }, [panes, layoutNow, notebook.id]);
   const [titleDraft, setTitleDraft] = useState(notebook.title);
-  const [leftW, setLeftW] = useState(() => clamp(200, 560, num(LS.left, 264)));
-  const [rightW, setRightW] = useState(() => clamp(240, 620, num(LS.right, 288)));
-  const [split, setSplit] = useState(() => clamp(0.25, 0.8, num(LS.split, 0.62)));
+  const [leftW, setLeftW] = useState(() => clamp(PANEL_MIN.left, PANEL_MAX, num(LS.left, PANEL_W.left)));
+  const [rightW, setRightW] = useState(() => clamp(PANEL_MIN.right, PANEL_MAX, num(LS.right, PANEL_W.right)));
+  const [split, setSplit] = useState(() => clamp(0.25, 0.8, num(LS.split, SPLIT)));
   const [panelFlags, togglePanel] = usePanelFlags();
   const { swapped } = panelFlags;
   const leftColRef = useRef<HTMLDivElement>(null);
@@ -279,29 +287,31 @@ export default function NotebookView({
   // persist layout preferences
   useEffect(() => { localStorage.setItem(LS.left, String(leftW)); }, [leftW]);
   useEffect(() => { localStorage.setItem(LS.right, String(rightW)); }, [rightW]);
-  /** While a Studio output is open, the panel is at least this wide for reading. */
+  /** While a Studio output is open the panel has a width of its own, wider for reading until it's dragged. */
   const [studioReading, setStudioReading] = useState(false);
-  const studioW = studioReading ? Math.max(rightW, STUDIO_READING_W) : rightW;
+  const [readW, setReadW] = useState(() => num(LS.reading, 0));
+  useEffect(() => {
+    if (readW) localStorage.setItem(LS.reading, String(readW));
+    else localStorage.removeItem(LS.reading);
+  }, [readW]);
+  /** The row the three panels share; its width caps the side ones, so the chat never disappears. */
+  const [row, setRow] = useState<HTMLDivElement | null>(null);
+  const [rowW, setRowW] = useState(0);
+  useEffect(() => {
+    if (!row) return;
+    const measure = () => row.clientWidth && setRowW(row.clientWidth);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(row);
+    return () => ro.disconnect();
+  }, [row]);
+  const roomBeside = (other: number) => Math.min(PANEL_MAX, (rowW || 1280) - other - CHAT_ROOM);
+  const wantStudioW = studioReading ? readW || Math.max(rightW, PANEL_W.reading) : rightW;
+  const studioW = Math.max(PANEL_MIN.right, Math.min(wantStudioW, roomBeside(panelFlags.hideSources ? 0 : PANEL_MIN.left)));
+  const sourcesW = Math.max(PANEL_MIN.left, Math.min(leftW, roomBeside(panelFlags.hideStudio ? 0 : studioW)));
+  const setStudioW = (w: number) =>
+    (studioReading ? setReadW : setRightW)(clamp(PANEL_MIN.right, Math.max(PANEL_MIN.right, roomBeside(panelFlags.hideSources ? 0 : sourcesW)), w));
   useEffect(() => { localStorage.setItem(LS.split, String(split)); }, [split]);
-
-  /** Pointer-drag helper: tracks deltas, disables selection while dragging. */
-  const startDrag = useCallback(
-    (e: RPointerEvent, onMove: (dx: number, dy: number) => void) => {
-      e.preventDefault();
-      const startX = e.clientX;
-      const startY = e.clientY;
-      document.body.classList.add("select-none");
-      const move = (ev: PointerEvent) => onMove(ev.clientX - startX, ev.clientY - startY);
-      const up = () => {
-        window.removeEventListener("pointermove", move);
-        window.removeEventListener("pointerup", up);
-        document.body.classList.remove("select-none");
-      };
-      window.addEventListener("pointermove", move);
-      window.addEventListener("pointerup", up);
-    },
-    []
-  );
 
   const refreshSources = useCallback(async () => {
     setSources(await listSources(notebook.id));
@@ -662,6 +672,7 @@ export default function NotebookView({
       </IconButton>
       <input
         value={titleDraft}
+        maxLength={TITLE_MAX}
         onChange={(e) => setTitleDraft(e.target.value)}
         onBlur={commitTitle}
         onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
@@ -785,13 +796,13 @@ export default function NotebookView({
   };
 
   /** Drag a divider between chats. */
-  const startResize = (e: RPointerEvent, d: Divider) => {
-    const box = chatAreaRef.current?.getBoundingClientRect();
-    if (!box || !layoutNow) return;
+  const startResize = (d: Divider) => {
+    const box = chatAreaRef.current;
+    if (!box || !layoutNow) return null;
     const start = layoutNow;
-    const extent = d.dir === "row" ? d.span.w * box.width : d.span.h * box.height;
+    const extent = d.dir === "row" ? d.span.w * box.offsetWidth : d.span.h * box.offsetHeight;
     const min = Math.min(0.45, PANE_MIN[d.dir] / extent);
-    startDrag(e, (dx, dy) => setLayout(resizeAt(start, d.path, d.index, (d.dir === "row" ? dx : dy) / extent, min)));
+    return (delta: number) => setLayout(resizeAt(start, d.path, d.index, delta / extent, min));
   };
 
   const preset = presetOf(layoutNow);
@@ -1049,39 +1060,40 @@ export default function NotebookView({
       {selectAsk}
 
       {/* three panels; swapped, Sources and chats sit on the right and Studio on the left */}
-      <div className={`flex min-h-0 flex-1 ${swapped ? "flex-row-reverse" : ""}`}>
+      <div ref={setRow} className={`flex min-h-0 flex-1 ${swapped ? "flex-row-reverse" : ""}`}>
         <div
           ref={leftColRef}
           className={`${swapped ? "anim-panel-right border-l" : "anim-panel-left border-r"} h-full shrink-0 flex-col border-edge-soft bg-panel ${
             panelFlags.hideSources ? "hidden" : "flex"
           }`}
-          style={{ width: leftW }}
+          style={{ width: sourcesW }}
         >
           <div className="flex min-h-0 flex-col" style={{ flex: `${split} 1 0%`, minHeight: 110 }}>
             {sourcesPanel}
           </div>
-          <div
-            role="separator"
-            aria-label="Resize sources and chats"
-            onPointerDown={(e) => {
-              const start = split;
-              const h = leftColRef.current?.clientHeight ?? 800;
-              startDrag(e, (_dx, dy) => setSplit(clamp(0.25, 0.8, start + dy / h)));
+          <PanelDivider
+            dir="row"
+            label="Resize sources and chats"
+            onStart={() => {
+              const h = leftColRef.current?.clientHeight || 800;
+              return (d) => setSplit(clamp(0.15, 0.85, split + d / h));
             }}
-            className="h-[5px] shrink-0 cursor-row-resize border-t border-edge-soft transition-colors hover:bg-hover"
+            onReset={() => setSplit(SPLIT)}
+            className="h-[5px] border-t border-edge-soft"
           />
           <div className="flex min-h-0 flex-col" style={{ flex: `${1 - split} 1 0%`, minHeight: 90 }}>
             {chatsPanel}
           </div>
         </div>
-        <div
-          role="separator"
-          aria-label="Resize sources panel"
-          onPointerDown={(e) => {
-            const start = leftW;
-            startDrag(e, (dx) => setLeftW(clamp(200, 560, swapped ? start - dx : start + dx)));
+        <PanelDivider
+          dir="col"
+          label="Resize sources panel"
+          onStart={() => {
+            const max = Math.max(PANEL_MIN.left, roomBeside(panelFlags.hideStudio ? 0 : studioW));
+            return (d) => setLeftW(clamp(PANEL_MIN.left, max, sourcesW + (swapped ? -d : d)));
           }}
-          className={`w-[5px] shrink-0 cursor-col-resize transition-colors hover:bg-hover ${panelFlags.hideSources ? "hidden" : ""}`}
+          onReset={() => setLeftW(PANEL_W.left)}
+          className={`w-[5px] ${panelFlags.hideSources ? "hidden" : ""}`}
         />
         {/* chats, placed by the layout; their DOM order never changes, so a move never remounts one */}
         <div ref={chatAreaRef} className="relative h-full min-w-0 flex-1">
@@ -1102,13 +1114,12 @@ export default function NotebookView({
           {placed.dividers.map((d) => {
             const row = d.dir === "row";
             return (
-              <div
+              <PanelDivider
                 key={`${d.path.join(".")}:${d.index}`}
-                role="separator"
-                aria-orientation={row ? "vertical" : "horizontal"}
-                aria-label="Resize chats"
-                onPointerDown={(e) => startResize(e, d)}
-                className={`absolute z-[2] transition-colors hover:bg-hover ${row ? "cursor-col-resize" : "cursor-row-resize"}`}
+                dir={row ? "col" : "row"}
+                label="Resize chats"
+                onStart={() => startResize(d)}
+                className={`absolute ${drag ? "pointer-events-none" : ""}`}
                 style={
                   row
                     ? { left: `calc(${pct(d.at)} - 3px)`, width: 6, top: pct(d.span.y), height: pct(d.span.h) }
@@ -1137,14 +1148,12 @@ export default function NotebookView({
             </div>
           )}
         </div>
-        <div
-          role="separator"
-          aria-label="Resize studio panel"
-          onPointerDown={(e) => {
-            const start = studioW;
-            startDrag(e, (dx) => setRightW(clamp(240, 620, swapped ? start + dx : start - dx)));
-          }}
-          className={`w-[5px] shrink-0 cursor-col-resize transition-colors hover:bg-hover ${panelFlags.hideStudio ? "hidden" : ""}`}
+        <PanelDivider
+          dir="col"
+          label="Resize studio panel"
+          onStart={() => (d) => setStudioW(studioW + (swapped ? d : -d))}
+          onReset={() => (studioReading ? setReadW(0) : setRightW(PANEL_W.right))}
+          className={`w-[5px] ${panelFlags.hideStudio ? "hidden" : ""}`}
         />
         {studioPanel}
       </div>

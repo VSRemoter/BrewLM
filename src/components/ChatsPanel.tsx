@@ -2,6 +2,7 @@ import { Check, MessageSquare, Pencil, Pin, Plus, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { formatTime } from "../lib/source";
 import type { Chat } from "../lib/types";
+import { TITLE_MAX } from "../lib/textLimits";
 import { IconButton } from "./ui";
 import { LocalOnlyToggle, useLocalOnly } from "./LocalOnly";
 
@@ -80,6 +81,7 @@ export default function ChatsPanel({
                     <input
                       autoFocus
                       value={draft}
+                      maxLength={TITLE_MAX}
                       onChange={(e) => setDraft(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") commitRename(chat.id);

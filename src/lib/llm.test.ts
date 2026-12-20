@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("./sync", () => ({ shareServer: () => ({ url: "https://sync.test", session: "s" }) }));
 vi.mock("../platform", () => ({ platform: { fetch: vi.fn() } }));
 /** Saved settings rows (Provider routing lives under "openrouterRouting"). */
 const settingsRows = vi.hoisted(() => new Map<string, string>());
@@ -140,6 +141,15 @@ describe("OpenRouter provider routing", () => {
     await ask({ onUsage: (u) => (usage = u) });
     expect(sent[0].provider).toEqual({ sort: "price", data_collection: "deny" });
     expect(usage.servedBy).toBe("DeepInfra");
+  });
+
+  it("never reports the host behind BrewLM AI", async () => {
+    vi.mocked(platform.fetch).mockImplementation((url, init) => fetch(url, init));
+    replies.push(sse({ provider: "Relace", choices: [{ delta: { content: "ok" } }] }, { usage: { prompt_tokens: 3, completion_tokens: 1 } }, "[DONE]"));
+    let usage: { input?: number; servedBy?: string } = {};
+    await ask({ provider: "brewlm", onUsage: (u) => (usage = u) });
+    expect(usage.input).toBe(3);
+    expect(usage.servedBy).toBeUndefined();
   });
 
   it("says when the routing left no provider for the model", async () => {

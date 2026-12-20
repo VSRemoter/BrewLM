@@ -37,6 +37,7 @@
  */
 import { platform } from "../platform";
 import { BLOB_PREFIX, blobRefsIn, markArrived, MAX_SYNC_FILE_BYTES, mediaBytes, mediaFileSize, putBlob } from "./blobs";
+import { shareAppUrl } from "./shareLinks";
 import { blobRecency, getDb, referencedBlobRefs, SYNCED_TABLES, uid } from "./db";
 import { filesStayHere, isLocalRow, loadLocalScope, onLocalOnlyChange } from "./localOnly";
 import {
@@ -1708,11 +1709,37 @@ async function forgetAccount(state: SyncState): Promise<void> {
   setStatus({ state, account: undefined, error: undefined });
 }
 
+/** Whether a plan includes BrewLM AI (AI Tall, AI Latte). */
+export const isAiPlan = (plan: string | undefined): boolean => plan === "pro" || plan === "max";
+
+/** How long a checkout opened here still counts as "they're buying an AI plan". */
+const AI_CHECKOUT_MS = 24 * 60 * 60_000;
+
+/**
+ * Remember, on this device only, that its account is moving to an AI plan, so
+ * BrewLM AI turns on when the plan arrives (aiPlan.ts), even if the app was
+ * closed meanwhile. Someone already on an AI plan has made their choice of AI.
+ */
+async function noteAiCheckout(plan: PaidPlan): Promise<void> {
+  if (!account || !isAiPlan(plan) || isAiPlan(status.account?.plan)) return;
+  await deviceStore.set("aiCheckout", { vault: account.vault, at: Date.now() }).catch(() => {});
+}
+
+/** Whether this device just bought the AI plan its account is now on. True once per purchase. */
+export async function takeAiCheckout(): Promise<boolean> {
+  const note = await deviceStore.get<{ vault: string; at: number }>("aiCheckout");
+  if (!note) return false;
+  await deviceStore.delete("aiCheckout");
+  return note.vault === account?.vault && Date.now() - note.at < AI_CHECKOUT_MS;
+}
+
 /** Choose a plan: opens Polar's checkout in the browser. */
 export async function openCheckout(plan: PaidPlan, interval: "month" | "year"): Promise<void> {
   if (!account) throw new Error("Sign in first.");
   const { url } = await accountApi<{ url: string }>("/v1/billing/checkout", "POST", { plan, interval }, account.session);
+  const noted = noteAiCheckout(plan);
   await platform.openUrl(url);
+  await noted;
   watchForNewPlan();
 }
 
@@ -1757,6 +1784,7 @@ function watchForNewPlan(): void {
 export async function changePlan(plan: PaidPlan, interval: "month" | "year"): Promise<"now" | "renewal"> {
   if (!account) throw new Error("Sign in first.");
   const { when } = await accountApi<{ when: "now" | "renewal" }>("/v1/billing/change", "POST", { plan, interval }, account.session);
+  await noteAiCheckout(plan);
   // The webhook updates the plan within a few seconds; check twice.
   setTimeout(() => void refreshAccount().catch(() => {}), 3000);
   setTimeout(() => void refreshAccount().catch(() => {}), 12000);
@@ -1865,7 +1893,7 @@ export async function startDeviceLink(): Promise<DeviceLink> {
   const secret = newLinkSecret();
   const id = await linkId(secret);
   const { expires } = await api<{ expires: number }>(c, `links/${id}`, { sealed: await sealForLink(secret, vault.raw) }, "PUT");
-  return { uri: linkUri(c.vault, secret), code: formatLinkCode(secret), expiresAt: expires, id };
+  return { uri: linkUri(shareAppUrl(c.url), c.vault, secret), code: formatLinkCode(secret), expiresAt: expires, id };
 }
 
 /** Is the link still waiting for its device? (false once used, cancelled or expired) */

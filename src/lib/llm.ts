@@ -1,7 +1,7 @@
 import { platform } from "../platform";
 import { effectiveContext, ensureServerContext, loadLocalServer, localHeaders, replyCap } from "./local";
 import { modelLimits, STANDARD_EFFORTS, type ModelLimits } from "./modelLimits";
-import { noteServedBy, openRouterPrefs, routingError } from "./routing";
+import { cheapestPrefs, noteServedBy, openRouterPrefs, routingError } from "./routing";
 import { openRouterApi, speaksOpenRouter } from "./brewlmAi";
 import type { Provider, Thinking } from "./types";
 
@@ -75,6 +75,8 @@ export interface StreamOptions {
    * larger than what Low maps to on OpenRouter). Has no effect when thinking is Off.
    */
   thinkingBudget?: number;
+  /** OpenRouter: the cheapest provider the user's routing rules allow, for long jobs where speed matters less. */
+  cheapest?: boolean;
   /** Settings → Max output, in tokens. null or undefined = automatic. */
   maxOutput?: number | null;
   /** Abort mid-request to cancel generation; fetch + stream stop promptly. */
@@ -754,7 +756,7 @@ async function openAICompatibleRequest(opts: StreamOptions) {
   if (or) body.usage = { include: true };
   if (opts.provider === "openrouter") {
     // Settings → AI Model → Provider routing: who may serve this model, in what order.
-    const prefs = await openRouterPrefs(opts.model);
+    const prefs = await (opts.cheapest ? cheapestPrefs : openRouterPrefs)(opts.model);
     if (prefs) body.provider = prefs;
   }
   // Image-generation models (e.g. gemini-*-image) need both modalities requested.
@@ -926,7 +928,8 @@ async function* streamOpenAICompatible(opts: StreamOptions): AsyncGenerator<stri
       try {
         const json = JSON.parse(payload);
         if (json.error) streamError = errorText(json.error);
-        if (speaksOpenRouter(opts.provider) && typeof json.provider === "string") servedBy = json.provider;
+        // Your own OpenRouter key only: on BrewLM AI who runs the model isn't yours to pick, so it isn't shown.
+        if (opts.provider === "openrouter" && typeof json.provider === "string") servedBy = json.provider;
         const choice = json.choices?.[0];
         if (typeof choice?.finish_reason === "string") finishReason = choice.finish_reason;
         const separate = reasoningOf(choice?.delta ?? choice?.message);

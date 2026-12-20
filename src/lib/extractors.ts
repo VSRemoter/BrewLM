@@ -8,6 +8,7 @@
  */
 
 import { unzipSync } from "fflate";
+import { MAX_SOURCE_CHARS, TRUNCATED_NOTE } from "./textLimits";
 
 /** What an office file or eBook may unpack to, in all: more is a "zip bomb". */
 const MAX_UNZIPPED = 300 * 1024 * 1024;
@@ -36,14 +37,7 @@ function unzipText(bytes: Uint8Array, onSkipped?: (name: string, size: number) =
   });
 }
 
-/**
- * Sanity guard only (~2,500 pages). Chat never sends a whole source — it
- * retrieves the relevant chunks — so full books are stored and searchable
- * end-to-end; embedding even this much costs about a cent.
- */
-export const MAX_SOURCE_CHARS = 5_000_000;
 const MAX_EXTRACT_CHARS = MAX_SOURCE_CHARS;
-const TRUNCATED_NOTE = "\n\n[Truncated — the file is too large to embed in full.]";
 
 export interface ExtractedText {
   text: string;

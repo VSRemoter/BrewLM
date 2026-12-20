@@ -10,6 +10,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { getArtifact, renameArtifact, updateArtifact } from "../lib/db";
 import { platform } from "../platform";
 import type { Artifact } from "../lib/types";
+import { TITLE_MAX } from "../lib/textLimits";
 import type { DrawingApi } from "./DrawingCanvas";
 import { IconButton } from "./ui";
 
@@ -138,6 +139,7 @@ export default function DrawingView({
         )}
         <input
           value={title}
+          maxLength={TITLE_MAX}
           onChange={(e) => {
             setTitle(e.target.value);
             queue({ title: e.target.value });

@@ -4,6 +4,7 @@
  * The desktop's Studio panel and Revise from a paired phone (jobRunner.ts)
  * both run this.
  */
+import { countWords } from "./researchPlan";
 import { complete, isAbortError } from "./llm";
 import { cleanItems, readItems } from "./studyDeck";
 import { INTERACTIVE_PATCH_FORMAT, INTERACTIVE_REVISE_FORMAT, editPage, parseInteractive, writePage } from "./interactive";
@@ -55,7 +56,7 @@ export const REVISE_FORMAT: Record<ArtifactKind, string> = {
   report:
     "Return ONLY the revised markdown report — no preface, no commentary.",
   research:
-    "Return ONLY the revised markdown report — no preface, no commentary. Keep the existing citation style (sources by title/url).",
+    "Return ONLY the revised markdown report — no preface, no commentary. Keep each claim's citation numbers, like [3], and the numbered source list at the end exactly as they are.",
   drawing: "", // drawings aren't revised by the AI
   interactive: INTERACTIVE_REVISE_FORMAT,
   document: "", // per file type: documentReviseFormat
@@ -173,13 +174,13 @@ export async function reviseOutput(opts: {
   } else if (a.kind === "research") {
     const md = raw.trim();
     if (md.length < 30) throw new Error("The revision came back empty — try again.");
-    let readSources: { title: string; url: string }[] = [];
+    let was: { sources?: unknown; cited?: unknown } = {};
     try {
-      readSources = JSON.parse(a.data).sources ?? [];
+      was = JSON.parse(a.data) ?? {};
     } catch {
       /* keep empty */
     }
-    data = JSON.stringify({ md, sources: readSources });
+    data = JSON.stringify({ md, sources: was.sources ?? [], ...(Array.isArray(was.cited) ? { cited: was.cited, words: countWords(md) } : {}) });
   } else {
     // notes, report
     const doc = raw.trim();

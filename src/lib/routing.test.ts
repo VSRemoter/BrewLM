@@ -4,6 +4,7 @@ const stored = vi.hoisted(() => ({ value: "" }));
 vi.mock("./db", () => ({ getSetting: async () => stored.value }));
 
 import {
+  cheapestPrefs,
   DEFAULT_ROUTING,
   matchEndpoint,
   type ModelEndpoint,
@@ -66,6 +67,18 @@ describe("providerPrefs", () => {
     const r = withPin(DEFAULT_ROUTING, "a/b", { order: ["groq"], only: false });
     expect(providerPrefs(r, "a/b:nitro")).toEqual({ order: ["groq"] });
     expect(providerPrefs(r, "a/b:free")).toBeUndefined();
+  });
+});
+
+describe("cheapestPrefs", () => {
+  it("asks for the cheapest provider, keeping the user's own rules", async () => {
+    const before = stored.value;
+    const prefs = async (r: object) => ((stored.value = JSON.stringify(r)), cheapestPrefs("m/x"));
+    expect(await prefs({})).toEqual({ sort: "price" });
+    expect(await prefs({ noTraining: true })).toEqual({ data_collection: "deny", sort: "price" });
+    expect(await prefs({ sort: "throughput" })).toEqual({ sort: "throughput" });
+    expect(await prefs({ pins: { "m/x": { order: ["crusoe"] } } })).toEqual({ order: ["crusoe"] });
+    stored.value = before;
   });
 });
 

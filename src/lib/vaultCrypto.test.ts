@@ -127,7 +127,12 @@ describe("device links", () => {
 
   it("reads a scanned link or a typed code", () => {
     const secret = newLinkSecret();
-    expect(parseLink(linkUri("my-vault", secret))).toEqual({ vault: "my-vault", secret });
+    const uri = linkUri("https://app.brewlm.com", "my-vault", secret);
+    expect(uri).toMatch(/^https:\/\/app\.brewlm\.com\/#link=my-vault:[0-9A-Z-]{62}$/); // a phone's camera opens it
+    expect(parseLink(uri)).toEqual({ vault: "my-vault", secret });
+    expect(parseLink(`brewlm-link:1:my-vault:${formatLinkCode(secret)}`)).toEqual({ vault: "my-vault", secret }); // 1.2.4 and older
+    expect(parseLink("https://app.brewlm.com/")).toBeNull();
+    expect(parseLink("https://app.brewlm.com/#link=v:TOOSHORT")).toBeNull();
     const typed = formatLinkCode(secret).toLowerCase().replace(/-/g, " ");
     expect(parseLink(typed)).toEqual({ vault: null, secret });
     expect(formatLinkCode(secret)).toHaveLength(52 + 10); // 52 characters + dashes

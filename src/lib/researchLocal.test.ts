@@ -37,16 +37,13 @@ vi.mock("./llm", () => ({
     const text = o.messages[o.messages.length - 1].content;
     const system = o.messages.find((m) => m.role === "system")?.content;
     calls.prompts.push({ provider: o.provider, model: o.model, text, system });
-    if (text.startsWith("Turn this research request")) return '["local tts", "kokoro voices"]';
-    if (text.includes("write notes on everything relevant")) return "- a note";
     if (text.includes("From the search results below, pick"))
       return '[{"title":"One","url":"https://one.org","kind":"docs","why":"w"},{"title":"Made up","url":"https://fake.org","kind":"docs","why":"w"}]';
-    if (text.includes("Write a thorough, well-structured research report")) return "## Report\n\nText [1].\n\n## Sources\n1. [One](https://one.org)";
     return "Answer citing [1].";
   },
 }));
 
-import { deepResearch, fetchSources, searchUnavailable, webAnswer } from "./research";
+import { fetchSources, searchUnavailable, webAnswer } from "./research";
 import type { Settings } from "./types";
 
 const settings = (over: Partial<Settings> = {}) =>
@@ -78,26 +75,6 @@ describe("search with a local model", () => {
     expect(searchUnavailable(settings({ provider: "openai", searchService: "auto" }))).toBeNull();
   });
 
-  it("deep research: plans, searches SearXNG, takes notes to fit 8K, and writes on the local model", async () => {
-    const phases: string[] = [];
-    const out = await deepResearch({ settings: settings(), title: "Local TTS", description: "", onPhase: (p) => phases.push(p) });
-    expect(out.markdown).toMatch(/## Report/);
-    expect(out.pages.map((p) => p.url)).toEqual(["https://one.org/", "https://two.org/"]);
-    expect(net.requests.filter((u) => u.startsWith("http://localhost:8888/search"))).toHaveLength(2);
-    expect(calls.prompts.every((c) => c.provider === "local" && c.model === "llama3.1:8b")).toBe(true);
-    expect(phases.some((p) => p.startsWith("Taking notes"))).toBe(true);
-    // The report prompt carries the notes, not the 8,000-character pages.
-    const report = calls.prompts.find((c) => c.text.includes("Write a thorough"))!;
-    expect(report.text).toContain("- a note");
-    expect(report.text.length).toBeLessThan(6000);
-  });
-
-  it("deep research on a cloud model doesn't take notes (pages fit)", async () => {
-    const phases: string[] = [];
-    await deepResearch({ settings: settings({ provider: "openai" }), title: "T", description: "", onPhase: (p) => phases.push(p) });
-    expect(phases.some((p) => p.startsWith("Taking notes"))).toBe(false);
-  });
-
   it("/search answers on the local model from the pages, numbered like the sources list", async () => {
     const out = await webAnswer({ query: "what is kokoro", settings: settings(), system: "persona" });
     expect(out.text).toBe("Answer citing [1].");
@@ -115,7 +92,6 @@ describe("search with a local model", () => {
 
   it("refuses with the setup message when no service is chosen", async () => {
     await expect(webAnswer({ query: "q", settings: settings({ searchService: "auto" }) })).rejects.toThrow(/needs a search service/);
-    await expect(deepResearch({ settings: settings({ searchService: "auto" }), title: "T", description: "" })).rejects.toThrow(/needs a search service/);
     expect(net.requests).toEqual([]);
   });
 });

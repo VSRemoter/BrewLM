@@ -67,12 +67,19 @@ describe("email sign-in", () => {
     expect(html).toContain("1234");
     expect((await poll()).status).toBe("pending");
 
-    await call("/v1/auth/verify", {
-      method: "POST",
-      body: `token=${encodeURIComponent(token)}`,
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-    });
+    // The button answers with a redirect to a plain page, so a reopened tab has no form to send again.
+    const press = () =>
+      call("/v1/auth/verify", {
+        method: "POST",
+        body: `token=${encodeURIComponent(token)}`,
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        redirect: "manual",
+      });
+    const pressed = await press();
+    expect([pressed.status, pressed.headers.get("location")]).toEqual([303, "/v1/auth/done"]);
+    expect(await (await call("/v1/auth/done")).text()).toContain("You're signed in");
     const ok = await poll();
+    expect((await press()).headers.get("location")).toBe("/v1/auth/done"); // pressed again
     expect(ok.status).toBe("ok");
     expect(ok.email).toBe("ana@example.com");
     expect(ok.vault).toMatch(/^[0-9a-f-]{36}$/);

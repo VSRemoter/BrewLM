@@ -44,7 +44,8 @@ export function detailsModels(u: OutputUsage): DetailValue {
   return {
     text: u.models!.map((m) => modelLabel(m.provider, m.model)).join("\n"),
     note: [
-      u.servedBy?.length ? `Served by ${u.servedBy.join(", ")} through OpenRouter.` : "",
+      // Outputs made on BrewLM AI before its host stopped being recorded still have one saved.
+      u.servedBy?.length && u.models!.some((m) => m.provider === "openrouter") ? `Served by ${u.servedBy.join(", ")} through OpenRouter.` : "",
       u.partial ? "Revised from an output made before models were recorded: earlier ones aren't listed." : "",
     ]
       .filter(Boolean)

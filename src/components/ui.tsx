@@ -17,14 +17,15 @@ export function Modal({
   children: ReactNode;
   /** Shorthand for size="xl". */
   wide?: boolean;
-  /** md (default) fits short forms; lg fits settings laid out as rows; xl fits reading. */
-  size?: "md" | "lg" | "xl";
+  /** md (default) fits short forms; lg fits settings laid out as rows; xl fits reading; full is nearly the whole window. */
+  size?: "md" | "lg" | "xl" | "full";
   /** Extra icon buttons rendered in the header, left of the close button. */
   actions?: ReactNode;
   /** Buttons pinned under the scrolling body, so the main action is always in view. */
   footer?: ReactNode;
 }) {
-  const width = { md: "md:max-w-md", lg: "md:max-w-lg", xl: "md:max-w-2xl" }[size ?? (wide ? "xl" : "md")];
+  const width = { md: "md:max-w-md", lg: "md:max-w-lg", xl: "md:max-w-2xl", full: "md:max-w-none" }[size ?? (wide ? "xl" : "md")];
+  const tall = size === "full" ? "h-[96dvh] md:h-[calc(94vh/var(--om-zoom,1))]" : "max-h-[90dvh] md:max-h-[calc(85vh/var(--om-zoom,1))]";
   return (
     // On a phone the dialog is a sheet along the bottom edge, clear of the home indicator.
     <div
@@ -32,7 +33,7 @@ export function Modal({
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <div
-        className={`anim-pop safe-bottom flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-t-2xl border border-edge bg-panel shadow-[0_24px_64px_-12px_rgb(0_0_0/0.35),0_0_0_1px_rgb(0_0_0/0.02)] md:mx-4 md:max-h-[calc(85vh/var(--om-zoom,1))] md:rounded-xl md:pb-0 ${width}`}
+        className={`anim-pop safe-bottom flex ${tall} w-full flex-col overflow-hidden rounded-t-2xl border border-edge bg-panel shadow-[0_24px_64px_-12px_rgb(0_0_0/0.35),0_0_0_1px_rgb(0_0_0/0.02)] md:mx-4 md:rounded-xl md:pb-0 ${width}`}
         role="dialog"
         aria-label={title}
       >

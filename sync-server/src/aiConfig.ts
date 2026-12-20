@@ -106,7 +106,7 @@ export const AI_ROUTING = {
 
 /**
  * Rough cost of one of each thing, in US dollars of OpenRouter credit, for the
- * "≈ N left" estimates (prices checked 2026-11-07, transcription 2026-12-11, research 2026-12-14; cheapest providers first,
+ * "≈ N left" estimates (prices checked 2026-11-07, transcription 2026-12-11, research estimated 2026-12-20; cheapest providers first,
  * rounded up to stay on the safe side). Never sent to the app: it shows
  * counts and a percentage, not dollars.
  */
@@ -115,7 +115,9 @@ export const AI_ESTIMATES = {
   // ~10 minutes: ~9,000 characters of HeyGen voice ($4/M) plus the script. English ones cost about
   // $0.02 on apps that use tts.english; lower this once most do.
   audioOverviews: 0.05,
-  researchRuns: 0.02, // up to 6 searches (~$0.0015 each with the reader model) plus planning and the report
+  // The usual 5 pages from 15 sources: ~8 searches (~$0.0015 each), notes on each page, 6 sections.
+  // Not measured yet; a 20-page paper from 40 sources works out at about $0.10.
+  researchRuns: 0.04,
   // Whisper Large V3 Turbo: $0.012/hour on DeepInfra, tried first; Groq and Prime Intellect
   // ($0.04/hour) take over only when it's down. (5.11 and older still use Gemini, ~$0.065/hour.)
   transcriptionHours: 0.015,

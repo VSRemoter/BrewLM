@@ -28,6 +28,7 @@ import {
   requestRefund,
   setSyncApiKeys,
   setUpSync,
+  signOutOfSync,
   type SignIn,
   startDeviceLink,
   startSignIn,
@@ -42,7 +43,8 @@ import { Card, Footnote, Row, SectionTitle, Toggle } from "./controls";
 import { platform } from "../../platform";
 import { confirmAction } from "../ConfirmDialog";
 import { BrewLmAiStatusRow } from "./BrewLmAi";
-import { takePlanPicker } from "../../lib/settingsNav";
+import { scannedLink, setScannedLink, takePlanPicker } from "../../lib/settingsNav";
+import { formatLinkCode, parseLink } from "../../lib/vaultCrypto";
 import SyncFitDialog from "../SyncFitDialog";
 import SignOutDialog from "./SignOutDialog";
 
@@ -206,8 +208,9 @@ function AddDeviceModal({ onClose }: { onClose: () => void }) {
         ) : (
           <>
             <p className="text-center text-[13px] leading-relaxed text-ink-2">
-              On the new device, open Settings → Sync and choose “Use a code from your other device”. Scan this, or
-              type the code below. It works once, for the next {clock}.
+              On a phone or tablet, point the camera at this: BrewLM opens in its browser, and you sign in with the same
+              email. On a computer, sign in under Settings → Sync, choose “Use a code from your other device” and enter
+              the code below. It works once, for the next {clock}.
             </p>
             <div className="rounded-xl bg-white p-3">
               <QRCodeSVG value={link.uri} size={180} />
@@ -300,7 +303,11 @@ function SignInCard() {
               <Row
                 setting="sync-signin"
                 label="Sign in or sign up"
-                desc="Already use BrewLM on another device? Use the same email to bring your library and plan here. New? Sync is free for 14 days, no card needed. We'll email you a link, so there's no account password."
+                desc={
+                  scannedLink()
+                    ? "To link this device, sign in with the same email as on your other one. We'll email you a link, so there's no account password."
+                    : "Already use BrewLM on another device? Use the same email to bring your library and plan here. New? Sync is free for 14 days, no card needed. We'll email you a link, so there's no account password."
+                }
                 alignTop
               >
                 <div className="w-72">
@@ -480,15 +487,13 @@ function LeaveChoice({ title, text, button, onClick, disabled }: { title: string
   );
 }
 
-/**
- * Leaving the plan: cancel at the period's end or, for a first payment under
- * 14 days old, a full refund now. Refunds are offered here and not beside the
- * plan, so people who are leaving find them and nobody else is nudged.
- */
+/** Leaving the plan: cancel at the period's end, or ask for a refund (the link our terms point to). */
 function LeaveModal({ account, onClose }: { account: AccountInfo; onClose: () => void }) {
   const [busy, setBusy] = useState<"cancel" | "refund" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<"cancelled" | "refunded" | "asked" | null>(null);
+  /** The "Need a refund?" link was clicked. */
+  const [wantsRefund, setWantsRefund] = useState(false);
   // As it was when this opened: the account changes under it once a choice goes through.
   const [{ name, ai, ends, refund, cancelled }] = useState(() => ({
     name: PLAN_LABEL[account.plan],
@@ -531,16 +536,16 @@ function LeaveModal({ account, onClose }: { account: AccountInfo; onClose: () =>
 
   return (
     <Modal
-      title={cancelled ? "Get a refund" : `Cancel ${name}?`}
+      title={wantsRefund || cancelled ? "Need a refund?" : `Cancel ${name}?`}
       onClose={onClose}
       footer={
         <GhostButton onClick={onClose} disabled={busy !== null}>
-          {cancelled ? "Close" : "Keep plan"}
+          {wantsRefund || cancelled ? "Close" : "Keep plan"}
         </GhostButton>
       }
     >
       <div className="flex flex-col gap-3">
-        {!cancelled && (
+        {!cancelled && !wantsRefund && (
           <LeaveChoice
             title="Cancel at the end"
             text={`Keep ${name}${ai ? " and BrewLM AI" : ""} until ${ends}. You won't be charged again.`}
@@ -549,11 +554,15 @@ function LeaveModal({ account, onClose }: { account: AccountInfo; onClose: () =>
             disabled={busy !== null}
           />
         )}
-        {refund === "full" && (
+        {(wantsRefund || cancelled) && (refund === "full" || refund === "ask") && (
           <LeaveChoice
-            title="Refund and end now"
-            text={`Get back everything you paid. ${name}${ai ? " and BrewLM AI stop" : " stops"} right away.`}
-            button={busy === "refund" ? "Refunding…" : "Refund"}
+            title={refund === "full" ? `Refund and end ${name}` : "Ask for a refund"}
+            text={
+              refund === "full"
+                ? `Refunds your first payment, once per customer. ${name}${ai ? " and BrewLM AI stop" : " stops"} right away.`
+                : `We'll look at your last payment and reply to ${account.email}. Your plan carries on until then.`
+            }
+            button={busy === "refund" ? "Sending…" : refund === "full" ? "Refund and end" : "Ask for a refund"}
             onClick={askRefund}
             disabled={busy !== null}
           />
@@ -561,17 +570,16 @@ function LeaveModal({ account, onClose }: { account: AccountInfo; onClose: () =>
         {error && <p className="text-[12px] text-danger">{error}</p>}
         <p className="text-[12px] leading-relaxed text-ink-3">
           Your notebooks stay on this {HERE} either way.
-          {refund === "ask" && (
+          {!cancelled && !wantsRefund && (refund === "full" || refund === "ask") && (
             <>
               {" "}
-              Something wrong with your last payment?{" "}
               <button
                 type="button"
-                onClick={askRefund}
+                onClick={() => setWantsRefund(true)}
                 disabled={busy !== null}
-                className="text-ink-2 underline underline-offset-2 hover:text-ink disabled:opacity-40"
+                className="underline underline-offset-2 hover:text-ink disabled:opacity-40"
               >
-                {busy === "refund" ? "Sending…" : "Ask for a refund"}
+                Need a refund?
               </button>
             </>
           )}
@@ -603,28 +611,26 @@ function LeaveRow({ account, onError, onLeave }: { account: AccountInfo; onError
   const about = account.cancelAtPeriodEnd
     ? `${name} ends${ends ? ` on ${ends}` : " soon"}. You won't be charged again.`
     : `Cancel any time and keep ${name} until ${ends ?? "the end of the period"}.`;
-  const money =
-    refund?.kind === "full" && refund.until
-      ? ` Full refund available until ${longDay(refund.until)}${
-          account.plan === "pro" || account.plan === "max" ? ", as long as you've used less than half of a month's AI" : ""
-        }.`
-      : refund?.kind === "asked"
-        ? " We have your refund request and will reply by email."
-        : "";
+  const money = refund?.kind === "asked" ? " We have your refund request and will reply by email." : "";
   return (
     <Row setting="sync-cancel" label="Cancel plan" desc={about + money}>
-      <div className="flex gap-1.5">
+      <div className="flex items-center gap-3">
         {account.cancelAtPeriodEnd ? (
           <>
+            {/* Already leaving, so the refund has no other way in. */}
+            {(refund?.kind === "full" || refund?.kind === "ask") && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onLeave}
+                className="text-[12px] text-ink-3 underline underline-offset-2 hover:text-ink disabled:opacity-40"
+              >
+                Need a refund?
+              </button>
+            )}
             <GhostButton disabled={busy} onClick={() => void keep()}>
               {busy ? "Saving…" : "Keep my plan"}
             </GhostButton>
-            {/* Already leaving, so the refund has no other way in. */}
-            {(refund?.kind === "full" || refund?.kind === "ask") && (
-              <GhostButton disabled={busy} onClick={onLeave}>
-                Refund…
-              </GhostButton>
-            )}
           </>
         ) : (
           <GhostButton onClick={onLeave}>Cancel plan…</GhostButton>
@@ -761,10 +767,17 @@ function SetUpCard() {
   );
 }
 
+/** The code in a scanned QR link, as the other device shows it. */
+function parseScanned(link: string | null): string {
+  const parsed = link ? parseLink(link) : null;
+  return parsed ? formatLinkCode(parsed.secret) : "";
+}
+
 function UnlockCard() {
-  const [mode, setMode] = useState<"password" | "recovery" | "link">("password");
+  // Arrived by scanning the other device's QR code: its code is filled in, one press links this one.
+  const [mode, setMode] = useState<"password" | "recovery" | "link">(scannedLink() ? "link" : "password");
   const [pw, setPw] = useState("");
-  const [code, setCode] = useState("");
+  const [code, setCode] = useState(() => parseScanned(scannedLink()));
   const [recovery, setRecovery] = useState("");
   const [newPw, setNewPw] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -783,6 +796,7 @@ function UnlockCard() {
       if (mode === "password") await unlockSync(pw);
       else if (mode === "link") await linkThisDevice(code);
       else await recoverSync(recovery, newPw);
+      setScannedLink(null);
     } catch (err) {
       setError(message(err));
     } finally {
@@ -1046,6 +1060,16 @@ export default function SyncSection() {
       {status.account && <AccountCard account={status.account} />}
       {status.state === "setup" && <SetUpCard />}
       {status.state === "locked" && <UnlockCard />}
+      {/* The wrong account: a way out before this device's notebooks join it. */}
+      {status.account && (status.state === "setup" || status.state === "locked") && (
+        <button
+          type="button"
+          onClick={() => void signOutOfSync()}
+          className="mb-2 ml-1 text-[12px] text-ink-3 underline-offset-2 hover:text-ink hover:underline"
+        >
+          Not the right account? Sign out
+        </button>
+      )}
       {status.state === "on" && <OnCard status={status} onSignOut={() => setSigningOut(true)} />}
       {signingOut && <SignOutDialog here={HERE} onClose={() => setSigningOut(false)} />}
       {status.state !== "on" && status.error && <Footnote>{status.error}</Footnote>}

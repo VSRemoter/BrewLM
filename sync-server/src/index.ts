@@ -3,7 +3,7 @@
  *
  * Accounts (auth.ts, billing.ts — D1):
  *   POST   /v1/auth/start            { email } → { pendingId, code, expiresAt }   (emails a link)
- *   GET    /v1/auth/verify?token=    confirm page;  POST (its button) approves
+ *   GET    /v1/auth/verify?token=    confirm page;  POST (its button) approves → /v1/auth/done
  *   POST   /v1/auth/poll             { pendingId } → { status, session?, email?, vault? }
  *   DELETE /v1/auth/session          sign this device out
  *   GET    /v1/me                    → { email, vault, plan, canSync, limitBytes, usedBytes, aiForSale, … }
@@ -50,7 +50,7 @@
  */
 import { aiRoutes, reconcileAll } from "./ai";
 import { aiAdminRoutes, dailySummary, spendWatch } from "./aiGuard";
-import { pollSignIn, signOut, startSignIn, userForSession, verifySignIn, type User } from "./auth";
+import { pollSignIn, signOut, signInDone, startSignIn, userForSession, verifySignIn, type User } from "./auth";
 import { aiForSale, billingAdminRoutes, billingDone, changePlan, checkout, entitlement, polarWebhook, portal } from "./billing";
 import { fetchFail, pageFetch } from "./fetch";
 import { capFactor, costBudgets, costEnforced, CRON, DAILY_LIMIT, ipKey, overLimit, recordSpend, SLOW_DOWN, spentToday, sweepRequestDays, type Tier, UNAUTH } from "./limits";
@@ -176,6 +176,7 @@ function validChanges(v: unknown): v is Change[] {
 async function accountRoutes(req: Request, env: Env, path: string): Promise<Response | null> {
   if (path === "/v1/auth/start" && req.method === "POST") return startSignIn(req, env);
   if (path === "/v1/auth/verify" && (req.method === "GET" || req.method === "POST")) return verifySignIn(req, env);
+  if (path === "/v1/auth/done" && req.method === "GET") return signInDone();
   if (path === "/v1/auth/poll" && req.method === "POST") return pollSignIn(req, env);
   if (path === "/v1/billing/done" && req.method === "GET") return billingDone();
   if (path === "/v1/webhooks/polar" && req.method === "POST") return polarWebhook(req, env);

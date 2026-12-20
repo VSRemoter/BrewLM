@@ -48,13 +48,64 @@ export function decompressed(res: Response): Response {
   return out;
 }
 
+/** The most a link may hold, downloaded or unpacked: the same as an uploaded PDF (ingest.ts MAX_READ_BYTES). */
+export const MAX_PAGE_BYTES = 200 * 1024 * 1024;
+export class PageTooBig extends Error {
+  constructor() {
+    super("That link is a file over 200 MB, so BrewLM didn't load it.");
+  }
+}
+
+/** A stream's bytes, given up as soon as they pass `max`. */
+async function collect(stream: ReadableStream<Uint8Array>, max: number): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      void reader.cancel().catch(() => {});
+      throw new PageTooBig();
+    }
+    parts.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.byteLength;
+  }
+  return out;
+}
+
+/** A page's bytes. One that's too big stops there, rather than filling the computer's memory. */
+export async function readBody(res: Response, max = MAX_PAGE_BYTES): Promise<Uint8Array> {
+  if (Number(res.headers.get("content-length") ?? 0) > max) {
+    void res.body?.cancel().catch(() => {});
+    throw new PageTooBig();
+  }
+  return res.body ? collect(res.body, max) : new Uint8Array(await res.arrayBuffer());
+}
+
+/** Compressed bytes are unpacked this many at a time, so a "zip bomb" is caught before it grows. */
+const GZIP_PIECE = 16 * 1024;
+
 /** Bytes that are still gzip-compressed (a site that compressed without saying so) → unpacked; anything else as is. */
-export async function gunzipIfCompressed(bytes: Uint8Array): Promise<Uint8Array> {
+export async function gunzipIfCompressed(bytes: Uint8Array, max = MAX_PAGE_BYTES): Promise<Uint8Array> {
   if (bytes.length < 3 || bytes[0] !== 0x1f || bytes[1] !== 0x8b || bytes[2] !== 0x08) return bytes;
+  let at = 0;
+  const pieces = new ReadableStream<BufferSource>({
+    pull(c) {
+      if (at >= bytes.length) return c.close();
+      c.enqueue(bytes.slice(at, (at += GZIP_PIECE)) as BufferSource);
+    },
+  });
   try {
-    const stream = new Blob([bytes as BlobPart]).stream().pipeThrough(new DecompressionStream("gzip"));
-    return new Uint8Array(await new Response(stream).arrayBuffer());
-  } catch {
+    return await collect(pieces.pipeThrough(new DecompressionStream("gzip")), max);
+  } catch (e) {
+    if (e instanceof PageTooBig) throw e;
     return bytes;
   }
 }

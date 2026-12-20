@@ -3,6 +3,7 @@
  * with "Remove everything". What has synced stays in the account.
  */
 import { clearAllData, getDb } from "./db";
+import { clearLinks } from "./linkQueue";
 import { FILES_HERE } from "./localOnly";
 import { haltSync, hasUnsynced, signOutOfSync } from "./sync";
 
@@ -58,6 +59,7 @@ export async function eraseDevice({ signOut }: { signOut: boolean }): Promise<vo
   try {
     if (signOut) await signOutOfSync();
     await clearAllData();
+    clearLinks();
     const { forgetAllRecordings } = await import("./lectureRecorder");
     await forgetAllRecordings();
   } catch (e) {

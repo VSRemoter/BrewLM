@@ -30,6 +30,7 @@ import {
 } from "../lib/lectureRecorder";
 import { confirmAction } from "./ConfirmDialog";
 import { loadSettings } from "../lib/settings";
+import { TITLE_MAX } from "../lib/textLimits";
 
 /** "1:02:09" / "12:09" */
 function clock(ms: number): string {
@@ -192,6 +193,7 @@ export function RecorderPanel({ notebookId, onAdded }: { notebookId: string; onA
           )}
           <input
             value={s.name}
+            maxLength={TITLE_MAX}
             onChange={(e) => renameRecording(e.target.value)}
             className="mt-2 w-full rounded-md border border-edge bg-panel px-2 py-1 text-[12px] outline-none focus:border-ink-3"
             aria-label="Recording name"

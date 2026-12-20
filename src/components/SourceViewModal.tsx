@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, Highlighter, Landmark, Link2, Trash2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, Highlighter, Landmark, Link2, Maximize2, Minimize2, Trash2 } from "lucide-react";
 import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isMediaValue, mediaSrc } from "../lib/blobs";
 import { MEDIA_NOT_SHARED } from "../lib/share";
@@ -9,10 +9,11 @@ import type { Source } from "../lib/types";
 import { sectionFor, textSections } from "../lib/textSections";
 import type { CiteTarget } from "../lib/citations";
 import { locateCitation, timeBefore, type CiteLocation } from "../lib/citeMatch";
-import { GhostButton, Modal, PrimaryButton } from "./ui";
+import { GhostButton, IconButton, Modal, PrimaryButton } from "./ui";
 import { SpeedPill } from "./AudioPlayer";
 import { usePlaybackSpeed } from "../lib/playbackSpeed";
 import { onAsk } from "../lib/selectAsk";
+import { MAX_SOURCE_CHARS, TITLE_MAX } from "../lib/textLimits";
 
 /** Words in `text`, counted without splitting it (a textbook is a million characters). */
 function countWords(text: string): number {
@@ -37,7 +38,7 @@ function countWords(text: string): number {
  */
 const PAGED_VIEW_CHARS = 200_000;
 /** Read-only, one section at a time, with a box to jump to any section. */
-function PagedText({ text, tall = false, target, loc }: { text: string; tall?: boolean; target?: CiteTarget; loc?: CiteLocation | null }) {
+function PagedText({ text, tall = false, full = false, target, loc }: { text: string; tall?: boolean; full?: boolean; target?: CiteTarget; loc?: CiteLocation | null }) {
   const sections = useMemo(() => textSections(text), [text]);
   // A cited page, slide or time opens on its section (on the cited passage, when it was found).
   const [at, setAt] = useState(() => (loc ? loc.section : target ? sectionFor(text, sections, target) : 0));
@@ -106,7 +107,7 @@ function PagedText({ text, tall = false, target, loc }: { text: string; tall?: b
       </div>
       <div
         ref={box}
-        className={`${tall ? "h-[340px]" : loc ? "h-56" : "max-h-56"} relative overflow-y-auto whitespace-pre-wrap rounded-lg border border-edge bg-canvas px-3 py-2 font-mono text-[12px] leading-relaxed text-ink-2`}
+        className={`${full ? FULL_TEXT : tall ? "h-[340px]" : loc ? "h-56" : "max-h-56"} relative overflow-y-auto whitespace-pre-wrap rounded-lg border border-edge bg-canvas px-3 py-2 font-mono ${full ? "text-[13.5px]" : "text-[12px]"} leading-relaxed text-ink-2`}
       >
         {hit ? (
           <>
@@ -123,6 +124,9 @@ function PagedText({ text, tall = false, target, loc }: { text: string; tall?: b
     </div>
   );
 }
+
+/** Full screen: the text box takes the window's height, less the title, buttons and notes around it. */
+const FULL_TEXT = "h-[max(240px,calc(94vh/var(--om-zoom,1)-260px))]";
 
 /** "page 12" / "slide 4" / "1:05:00" — the place a citation names. */
 function placeName(t: CiteTarget): string {
@@ -182,6 +186,7 @@ export default function SourceViewModal({
   const [title, setTitle] = useState(source.title);
   const [content, setContent] = useState(source.content);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [full, setFull] = useState(false);
   // Counted from a deferred copy, and only when the text changes: typing in a
   // big source (or in the title) stays responsive.
   const deferredContent = useDeferredValue(content);
@@ -245,8 +250,17 @@ export default function SourceViewModal({
   };
 
   return (
-    <Modal title={isConstitution ? "Notebook constitution" : "Source"} onClose={onClose} wide>
-      <div data-select-ask className="flex flex-col gap-3">
+    <Modal
+      title={isConstitution ? "Notebook constitution" : "Source"}
+      onClose={onClose}
+      size={full ? "full" : "xl"}
+      actions={
+        <IconButton onClick={() => setFull((v) => !v)} label={full ? "Exit full screen" : "Full screen"}>
+          {full ? <Minimize2 size={15} strokeWidth={1.8} /> : <Maximize2 size={15} strokeWidth={1.8} />}
+        </IconButton>
+      }
+    >
+      <div data-select-ask className={`flex flex-col gap-3 ${full ? "mx-auto max-w-[1000px]" : ""}`}>
         {isConstitution && (
           <div className="flex items-start gap-2 rounded-lg border border-edge bg-canvas px-3 py-2 text-[12px] leading-relaxed text-ink-2">
             <Landmark size={14} strokeWidth={1.8} className="mt-0.5 shrink-0" />
@@ -261,6 +275,7 @@ export default function SourceViewModal({
         {/* title */}
         <input
           value={title}
+          maxLength={TITLE_MAX}
           onChange={(e) => setTitle(e.target.value)}
           className="w-full rounded-lg border border-edge bg-panel px-3 py-2 text-[13px] font-medium outline-none focus:border-ink-3"
           aria-label="Source title"
@@ -305,7 +320,7 @@ export default function SourceViewModal({
           <img
             src={mediaSrc(source.content)}
             alt={source.title}
-            className="max-h-64 w-auto self-center rounded-lg border border-edge object-contain"
+            className={`${full ? "max-h-[calc(68vh/var(--om-zoom,1))]" : "max-h-64"} w-auto self-center rounded-lg border border-edge object-contain`}
           />
         ) : isAudio ? (
           <div className="flex items-center gap-2">
@@ -337,9 +352,11 @@ export default function SourceViewModal({
               What the AI sees
             </span>
             {source.text && (source.text.length > PAGED_VIEW_CHARS || target) ? (
-              <PagedText text={source.text} target={target} loc={loc} />
+              <PagedText text={source.text} full={full && !isImage} target={target} loc={loc} />
             ) : source.text ? (
-              <div className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-lg border border-edge bg-canvas px-3 py-2 text-[12px] leading-relaxed text-ink-2">
+              <div
+                className={`${full ? (isImage ? "" : FULL_TEXT) + " text-[13.5px]" : "max-h-56 text-[12px]"} overflow-y-auto whitespace-pre-wrap rounded-lg border border-edge bg-canvas px-3 py-2 leading-relaxed text-ink-2`}
+              >
                 {source.text}
               </div>
             ) : source.content === MEDIA_NOT_SHARED ? null : source.content === RECORDING_PENDING ? (
@@ -365,7 +382,7 @@ export default function SourceViewModal({
 
         {paged && (
           <>
-            <PagedText text={source.content} tall target={target} loc={loc} />
+            <PagedText text={source.content} tall full={full} target={target} loc={loc} />
             <p className="text-[11px] text-ink-3">
               {source.content.length > PAGED_VIEW_CHARS
                 ? "Too long to edit here, so it opens read-only. You can still rename it."
@@ -377,10 +394,11 @@ export default function SourceViewModal({
         {isTextLike && !isMedia && !paged && (
           <textarea
             value={content}
+            maxLength={MAX_SOURCE_CHARS}
             onChange={(e) => setContent(e.target.value)}
             rows={14}
             spellCheck={false}
-            className="w-full resize-none rounded-lg border border-edge bg-panel px-3 py-2 font-mono text-[12px] leading-relaxed outline-none focus:border-ink-3"
+            className={`w-full resize-none rounded-lg border border-edge bg-panel px-3 py-2 font-mono leading-relaxed outline-none focus:border-ink-3 ${full ? `${FULL_TEXT} text-[13.5px]` : "text-[12px]"}`}
             aria-label="Source content"
           />
         )}

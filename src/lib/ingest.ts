@@ -43,6 +43,25 @@ export function tooLargeToRead(type: Source["type"], name: string, size: number)
   return `${name} is ${Math.round(size / MB).toLocaleString()} MB. ${READ_KIND[type]} can be up to ${limit / MB} MB, so it wasn't added.`;
 }
 
+/** Above the biggest phone cameras (200 megapixels). A few kilobytes can claim far more, and drawing it would use up memory. */
+const MAX_PIXELS = 250_000_000;
+
+/** An image's size is known once its header is read, before it's drawn. One that can't be opened is left to the image reader. */
+async function tooManyPixels(file: File): Promise<boolean> {
+  if (typeof Image === "undefined" || typeof URL.createObjectURL !== "function") return false;
+  const url = URL.createObjectURL(file);
+  try {
+    return await new Promise<boolean>((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve(img.naturalWidth * img.naturalHeight > MAX_PIXELS);
+      img.onerror = () => resolve(false);
+      img.src = url;
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 /** "5 h 12 min" */
 function hoursMinutes(seconds: number): string {
   const h = Math.floor(seconds / 3600);
@@ -196,13 +215,16 @@ export async function ingestFiles(
   /** Settings that differ for these files (the recorder's "Save the raw audio file"). */
   overrides?: Partial<Settings>
 ): Promise<IngestResult> {
+  // Copied before anything waits: a file picker's own list is emptied as soon
+  // as the picker is reset, which would leave nothing to add.
+  const picked = Array.from(files);
   const added: Source[] = [];
   const errors: string[] = [];
   const recordings: Promise<string[]>[] = [];
   /** Scanned pages, figures and slide pictures being read in the background (visualRead.ts). */
   const visualJobs: Promise<string[]>[] = [];
   const settings = { ...(await loadSettings()), ...overrides };
-  for (const file of Array.from(files)) {
+  for (const file of picked) {
     const type = classifyFile(file);
     const refused = tooLargeToRead(type, file.name, file.size);
     if (refused) {
@@ -246,6 +268,10 @@ export async function ingestFiles(
         added.push(src);
         if (pictures.length) visualJobs.push(queueVisuals(src, pictures));
       } else if (type === "image") {
+        if (await tooManyPixels(file)) {
+          errors.push(`${file.name} has too many pixels to open safely, so it wasn't added. Save a smaller copy and add that.`);
+          continue;
+        }
         // The image is kept for preview, and described + OCR'd so the model can read it.
         const media = await describeImage(file);
         if (media.warning) errors.push(`${file.name}: added, but the AI can't read it yet — ${media.warning}`);

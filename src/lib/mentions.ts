@@ -110,7 +110,8 @@ export function artifactText(a: Artifact): string | null {
       case "research": {
         const d = JSON.parse(a.data);
         const md = typeof d?.md === "string" ? d.md.trim() : "";
-        const refs = Array.isArray(d?.sources)
+        // Papers with a "cited" list already end with their own numbered sources.
+        const refs = Array.isArray(d?.sources) && !Array.isArray(d?.cited)
           ? (d.sources as { title?: string; url?: string }[])
               .filter((s) => s?.url)
               .map((s) => `- ${s.title ?? s.url} (${s.url})`)

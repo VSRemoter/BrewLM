@@ -1,11 +1,12 @@
-import { fetchWebPage, gunzipIfCompressed } from "./webFetch";
+import { fetchWebPage, gunzipIfCompressed, readBody } from "./webFetch";
 // WKWebView (and older Safari) may lack ES2024 APIs the modern pdf.js build
 // uses (Promise.withResolvers, async helpers) — the legacy build is transpiled
 // for exactly these environments.
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 import type { SourceType } from "./types";
 import { layoutPageText } from "./pdfLayout";
-import { extractFileText, MAX_SOURCE_CHARS } from "./extractors";
+import { extractFileText } from "./extractors";
+import { MAX_SOURCE_CHARS, TRUNCATED_NOTE } from "./textLimits";
 import { fetchVimeoTranscript, pageVideoTranscripts, vimeoRef } from "./captions";
 import { fetchYouTubeTranscript, isYouTubeUrl } from "./youtube";
 
@@ -81,6 +82,12 @@ async function extractPdfBytes(data: Uint8Array): Promise<string> {
   return (await readPdfBytes(data)).text;
 }
 
+/**
+ * Pages read from one PDF: several times the longest textbook. A PDF can claim
+ * millions of them in a few kilobytes, and each would be gone through.
+ */
+const MAX_PDF_PAGES = 10_000;
+
 /** Which PDFs get their figures and diagrams described (Settings → Local Models → Image reading). */
 export type FigureMode = "slides" | "all" | "off";
 
@@ -137,7 +144,9 @@ async function readPdfBytes(data: Uint8Array, opts: { figures?: FigureMode } = {
   try {
     const pdf = await task.promise;
     const pages: { n: number; text: string; landscape: boolean; scan: boolean }[] = [];
-    for (let i = 1; i <= pdf.numPages; i++) {
+    const count = Math.min(pdf.numPages, MAX_PDF_PAGES);
+    let chars = 0;
+    for (let i = 1; i <= count && chars <= MAX_SOURCE_CHARS; i++) {
       const page = await pdf.getPage(i);
       try {
         const tc = await page.getTextContent();
@@ -162,6 +171,7 @@ async function readPdfBytes(data: Uint8Array, opts: { figures?: FigureMode } = {
           const g = await pageGraphics(page);
           scan = g.images > 0 || g.paths >= FIGURE_PATHS;
         }
+        chars += text.length;
         pages.push({ n: i, text, landscape: vp.width > vp.height * 1.1, scan });
       } finally {
         page.cleanup();
@@ -189,7 +199,8 @@ async function readPdfBytes(data: Uint8Array, opts: { figures?: FigureMode } = {
       .filter((p) => p.text || wanted.has(p.n))
       .map((p) => (p.text ? `[Page ${p.n}]\n${p.text}` : `[Page ${p.n}]`))
       .join("\n\n");
-    return { text, visuals, pages: pdf.numPages, deck };
+    const whole = pages.length === pdf.numPages;
+    return { text: whole ? text : text + TRUNCATED_NOTE, visuals, pages: pdf.numPages, deck };
   } finally {
     await task.destroy().catch(() => {});
   }
@@ -331,7 +342,7 @@ export async function fetchLinkContent(url: string): Promise<{ title: string; te
   const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
   const fileName = decodeURIComponent(parsed.pathname.split("/").pop() || "") || parsed.hostname;
   // The body, unpacked if the site gzipped it without saying so in its headers.
-  const body = async () => gunzipIfCompressed(new Uint8Array(await res.arrayBuffer()));
+  const body = async () => gunzipIfCompressed(await readBody(res));
 
   // Linked PDFs: extract their text like an uploaded PDF, not as raw bytes.
   if (contentType.includes("pdf") || /\.pdf$/i.test(parsed.pathname)) {

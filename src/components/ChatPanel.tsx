@@ -601,8 +601,8 @@ const COMMANDS: ChatCommand[] = [
   },
   {
     cmd: "/research",
-    usage: "/research <topic>",
-    desc: "Web-powered cited report — saved to Studio",
+    usage: "/research [20 pages] <topic>",
+    desc: "Cited paper from the web, up to 40 pages — saved to Studio",
     icon: Telescope,
     takesArgs: true,
   },
@@ -673,7 +673,7 @@ One click turns your sources into study materials. Every result is saved as an *
 | Mind map | Interactive map of the key ideas, with definitions — zoom, expand and edit it |
 | Report | Summary, Study guide, FAQ, Timeline, Briefing doc, or your own prompt |
 | Audio overview | Two hosts (Host & Co-Host) discuss your sources — Deep dive / Brief / Debate / Critique, then voiced via OpenAI, OpenRouter or ElevenLabs |
-| Deep research | Plans search queries, browses the web, writes a cited report |
+| Deep research | Searches the web in rounds, reads up to 80 pages, writes a cited paper of up to 40 pages |
 
 ## 6. Chat commands
 Type \`/\` in the composer to browse them (arrow keys + Enter).
@@ -715,7 +715,7 @@ Type \`/\` in the composer to browse them (arrow keys + Enter).
 - \`/mindmap [focus]\` — interactive map of the key ideas.
 - \`/audio [deep-dive|brief|debate|critique] [short|standard|long] [focus]\` — two-host podcast, e.g. \`/audio debate short\`. Short ≈ 5 minutes, Standard ≈ 10, Long ≈ 20; longer episodes are planned first and written part by part, so they take a little longer to make.
 - \`/report [summary|study-guide|briefing|faq|timeline|analysis|custom <instructions>]\` — grounded markdown documents.
-- \`/research <topic>\` — plans searches, reads the web, writes a cited report (imported pages become sources).
+- \`/research [pages] [sources] [academic paper|literature review] <topic>\` — searches the web in rounds, reads the pages, and writes a cited paper, e.g. \`/research 20 pages 40 sources academic paper grid-scale batteries\`. Up to 40 pages from 80 sources; 5 pages from 15 when you don't say (imported pages become sources).
 - \`/document [word|pdf|slides|excel|markdown] <what it should cover and do>\` — writes a file you can download: a Word document, a PDF (typeset like LaTeX, with real math), PowerPoint slides, an Excel spreadsheet (with working formulas) or a Markdown file, e.g. \`/document slides a Christmas-themed red and green talk on why sleep matters, 12 slides\`. Describe the length, coverage and look you want and it follows them. Word when you don't name a type. You can also just ask in your own words ("make me a slide deck on…") and confirm the card.
 - \`/fetch <what you want to learn>\` — searches the web for sources to learn from and lists them as cards, e.g. \`/fetch "Attention Is All You Need"\`. Click a title to open it in your browser, **Add** to save it to Sources (or **Add all**); anything you don't add is ignored. Uses your Research model's web search, billed per query.
 - \`/search <query>\` — one-shot web answer, right here in chat, with numbered source links. Your provider bills web searches per query, so this only runs when you ask; for a deep multi-source dossier use \`/research\` instead.
@@ -3334,7 +3334,8 @@ export default function ChatPanel({
         const cost = replyCostUsd(settings.provider, settings.model, u);
         setUsageByMsg((prev) => ({
           ...prev,
-          [assistantMsg.id]: { ...u, costUsd: cost?.usd, estimated: cost?.estimated },
+          // A BrewLM AI plan is a flat price: its replies have no cost of their own to show.
+          [assistantMsg.id]: settings.provider === "brewlm" ? u : { ...u, costUsd: cost?.usd, estimated: cost?.estimated },
         }));
       }
       setMsgs((prev) => [...prev, assistantMsg]);
@@ -4235,8 +4236,10 @@ export default function ChatPanel({
               accept={ACCEPT_STRING}
               className="hidden"
               onChange={(e) => {
-                if (e.target.files?.length) handleFiles(e.target.files);
+                // Copied first: resetting the picker empties its own list.
+                const picked = Array.from(e.target.files ?? []);
                 e.target.value = "";
+                if (picked.length) void handleFiles(picked);
               }}
             />
             <button

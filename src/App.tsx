@@ -40,6 +40,7 @@ import {
   updateNotebookDetails,
 } from "./lib/db";
 import { activeKey, loadSettings } from "./lib/settings";
+import { followAiPlan } from "./lib/aiPlan";
 import { applyAppearance } from "./lib/look";
 import { applyAppIcon } from "./lib/appIcon";
 import { setSmoothScroll } from "./lib/smoothScroll";
@@ -49,7 +50,8 @@ import type { Folder, Notebook, Settings } from "./lib/types";
 import { AudioPlayerProvider, MiniPlayerDock } from "./components/AudioPlayer";
 import { confirmAction, ConfirmHost } from "./components/ConfirmDialog";
 import SyncFitDialog, { useSyncFitPrompt } from "./components/SyncFitDialog";
-import { openSettingsAt, requestPlanPicker } from "./lib/settingsNav";
+import { openSettingsAt, requestPlanPicker, setScannedLink } from "./lib/settingsNav";
+import { parseLink } from "./lib/vaultCrypto";
 import { RecorderChip } from "./components/LectureRecorder";
 import { bootDone, bootStep } from "./lib/boot";
 import { beginStops, closeAiSetup, ensureSample, getTour, skipTour, startTourAtLaunch, useTour } from "./lib/tour";
@@ -155,6 +157,9 @@ export default function App() {
     [refresh]
   );
 
+  // A new AI plan turns BrewLM AI on (before startSync, so no plan is missed).
+  useEffect(() => followAiPlan(), []);
+
   const reloadSettings = useCallback(async () => {
     setSettings(await loadSettings());
   }, []);
@@ -183,9 +188,11 @@ export default function App() {
         // Arrived through a shared link (web app: /s/<id>#<key>): open it, and
         // take the key out of the address bar and history.
         const link = parseShareUrl(window.location.href);
+        // Arrived by scanning another device's "Add a device" code (web app: /#link=…).
+        const scanned = platform.kind === "web" && parseLink(window.location.href) ? window.location.href : null;
         // Someone new: the welcome, unless they came for a shared notebook.
         const library = await Promise.all([listNotebooks(), listTrashedNotebooks(), listFolders()]);
-        await startTourAtLaunch({ empty: library.every((l) => l.length === 0) && !activeKey(s), hold: !!link }).catch((e) =>
+        await startTourAtLaunch({ empty: library.every((l) => l.length === 0) && !activeKey(s), hold: !!link || !!scanned }).catch((e) =>
           console.warn("tour:", e)
         );
         setReady(true);
@@ -193,6 +200,12 @@ export default function App() {
         if (link) {
           window.history.replaceState(null, "", "/");
           setLinkDialog({ initial: link });
+        }
+        if (scanned) {
+          window.history.replaceState(null, "", "/");
+          setScannedLink(scanned);
+          openSettingsAt("sync");
+          setSettingsOpen(true);
         }
         // Background maintenance: repair garbage file sources left by old
         // versions, then move inline media into files (one-time; resumes if

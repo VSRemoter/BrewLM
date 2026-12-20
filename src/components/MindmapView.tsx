@@ -25,6 +25,7 @@ import {
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { updateArtifact } from "../lib/db";
+import { DESCRIPTION_MAX, TITLE_MAX } from "../lib/textLimits";
 import {
   countNodes,
   findNode,
@@ -943,6 +944,7 @@ function EditForm({
         onChange={(e) => setLabel(e.target.value)}
         onKeyDown={keys}
         placeholder="Label"
+        maxLength={TITLE_MAX}
         aria-label="Node label"
         className="rounded-md border border-edge bg-canvas px-2 py-1.5 text-[13px] font-semibold outline-none focus:border-ink-3"
       />
@@ -952,6 +954,7 @@ function EditForm({
         onKeyDown={keys}
         rows={2}
         placeholder="Definition (optional)"
+        maxLength={DESCRIPTION_MAX}
         aria-label="Node definition"
         className="resize-none rounded-md border border-edge bg-canvas px-2 py-1.5 text-[12.5px] leading-snug outline-none focus:border-ink-3"
       />

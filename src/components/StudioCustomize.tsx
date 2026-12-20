@@ -35,6 +35,7 @@ import {
   type ReportOptions,
   type ReportType,
 } from "../lib/studio";
+import { INSTRUCTIONS_MAX } from "../lib/textLimits";
 import type { InteractiveOptions } from "../lib/interactive";
 import { DOC_FORMAT_INFO, DOC_FORMATS, DOC_PROMPT_MAX, type DocFormat } from "../lib/document";
 import { documentTitle } from "../lib/studioCommands";
@@ -270,6 +271,7 @@ function DescriptionField({
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
+        maxLength={INSTRUCTIONS_MAX}
         rows={2}
         className={textareaClass}
       />
@@ -657,6 +659,7 @@ export function ReportModal({
         <FormField label="Instructions">
           <textarea
             value={customPrompt}
+            maxLength={INSTRUCTIONS_MAX}
             onChange={(e) => setCustomPrompt(e.target.value)}
             placeholder="Describe the report you want — sections, focus, audience…"
             rows={4}
@@ -699,6 +702,7 @@ export function InteractiveModal({
       <FormField label="What do you want to make?" note="Optional">
         <textarea
           value={topic}
+          maxLength={INSTRUCTIONS_MAX}
           onChange={(e) => setTopic(e.target.value)}
           rows={3}
           placeholder="A web app, animation, game or simulation. Leave blank and the AI picks."

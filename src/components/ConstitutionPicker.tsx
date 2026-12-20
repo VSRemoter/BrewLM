@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { CONSTITUTION_TEMPLATES } from "../lib/constitution";
+import { CONSTITUTION_MAX } from "../lib/textLimits";
 import { Modal, PrimaryButton } from "./ui";
 
 /** Picker id for the user's own pasted-in constitution (starts empty). */
@@ -90,6 +91,7 @@ export function ConstitutionPickerModal({
           </div>
           <textarea
             value={body}
+            maxLength={CONSTITUTION_MAX}
             onChange={(e) => setDrafts((d) => ({ ...d, [selected]: e.target.value }))}
             rows={14}
             spellCheck={false}

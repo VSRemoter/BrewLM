@@ -1,5 +1,5 @@
 import { complete, extractJson, type StreamUsage } from "./llm";
-import { openRouterPrefs, routingError } from "./routing";
+import { cheapestPrefs, openRouterPrefs, routingError } from "./routing";
 import { aiConfigNow, openRouterApi } from "./brewlmAi";
 import { activeKey, noKeyMessage, researchModelFor } from "./settings";
 import { buildFetchItems, FETCH_MAX, type FetchItem } from "./fetchList";
@@ -7,7 +7,7 @@ import { contextBudget, ensureServerContext } from "./local";
 import { fetchLinkContent } from "./source";
 import type { Provider, Settings } from "./types";
 import { recordUsage, type UsageSink } from "./usage";
-import { configuredService, searchWithService, serviceSetupProblem } from "./webSearch";
+import { searchWithService, serviceSetupProblem } from "./webSearch";
 
 /** Parse token usage out of a non-streaming provider response, when present. */
 function usageFromJson(provider: Provider, json: unknown): StreamUsage {
@@ -36,7 +36,7 @@ function noteUsage(provider: Provider, model: string, u: StreamUsage, sink?: Usa
 }
 
 /** Throws a recognisable AbortError so the caller can tell cancel from failure. */
-function throwIfAborted(signal?: AbortSignal) {
+export function throwIfAborted(signal?: AbortSignal) {
   if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
 }
 
@@ -52,18 +52,6 @@ export interface ReadPage {
   url: string;
   text: string;
 }
-
-export interface ResearchOutcome {
-  markdown: string;
-  /** Pages actually read (may be empty if every fetch failed) */
-  pages: ReadPage[];
-  /** All discovered links (fallback citation pool) */
-  hits: WebHit[];
-}
-
-const MAX_QUERIES = 6;
-const MAX_PAGES = 6;
-const PAGE_CHAR_CAP = 8000;
 
 /* ------------------------- provider-native web search ------------------------- */
 
@@ -81,6 +69,13 @@ async function openRouterSearchError(res: Response, model: string): Promise<Erro
 /** The OpenRouter-format providers: the user's own OpenRouter key, or BrewLM AI. */
 type OrProvider = "openrouter" | "brewlm";
 
+/**
+ * The search engine a paper's many searches use: $0.001 each, against $0.007
+ * for OpenRouter's default. The same choice BrewLM AI makes (AI_ROUTING.web in
+ * sync-server/src/aiConfig.ts, where it was compared).
+ */
+const CHEAP_SEARCH = { engine: "parallel", mode: "fast" };
+
 /** OpenRouter "web" plugin: annotations on the assistant message. */
 async function searchOpenRouter(
   query: string,
@@ -90,7 +85,7 @@ async function searchOpenRouter(
   signal?: AbortSignal,
   onUsage?: UsageSink
 ): Promise<WebHit[]> {
-  const provider = via === "openrouter" ? await openRouterPrefs(model) : null;
+  const provider = via === "openrouter" ? await cheapestPrefs(model) : null;
   const api = openRouterApi(via, apiKey);
   const res = await api.fetch(`${api.base}/chat/completions`, {
     method: "POST",
@@ -102,7 +97,7 @@ async function searchOpenRouter(
     body: JSON.stringify({
       model,
       ...(provider ? { provider } : {}),
-      plugins: [{ id: "web", max_results: 5 }],
+      plugins: [{ id: "web", max_results: 5, ...CHEAP_SEARCH }],
       messages: [
         {
           role: "user",
@@ -245,7 +240,7 @@ function usesService(settings: Settings): boolean {
   return settings.searchService !== "auto";
 }
 
-async function searchWeb(
+export async function searchWeb(
   query: string,
   settings: Settings,
   signal?: AbortSignal,
@@ -420,21 +415,32 @@ async function answerOpenRouter(
 }
 
 /** One call to the research model (the chat provider, local or cloud). */
-function askModel(
+export function askModel(
   settings: Settings,
   prompt: string,
-  opts: { system?: string; signal?: AbortSignal; onUsage?: UsageSink } = {}
+  opts: {
+    system?: string;
+    signal?: AbortSignal;
+    onUsage?: UsageSink;
+    /** Another model of the same provider (notes on pages take a cheaper one). */
+    model?: string;
+    thinkingBudget?: number;
+    /** See StreamOptions. */
+    cheapest?: boolean;
+  } = {}
 ): Promise<string> {
   const key = activeKey(settings);
   if (!key) throw new Error(noKeyMessage(settings));
-  const model = researchModelFor(settings);
+  const model = opts.model ?? researchModelFor(settings);
   return complete({
     provider: settings.provider,
     apiKey: key,
     model,
     thinking: settings.thinking,
+    thinkingBudget: opts.thinkingBudget,
     maxOutput: settings.maxOutput,
     temperature: settings.temperature ?? undefined,
+    cheapest: opts.cheapest,
     signal: opts.signal,
     onUsage: (u) => noteUsage(settings.provider, model, u, opts.onUsage),
     messages: [
@@ -574,9 +580,10 @@ Use only URLs that appeared in your search results, exactly as they appeared.`;
   return buildFetchItems(picked, out.hits);
 }
 
-/* ------------------------------- pipeline ------------------------------- */
+/* --------------------------------- links --------------------------------- */
 
-function normalizeUrl(url: string): string | null {
+/** A web address without its #fragment, or null when it isn't one. */
+export function normalizeUrl(url: string): string | null {
   try {
     const u = new URL(url);
     if (u.protocol !== "http:" && u.protocol !== "https:") return null;
@@ -585,156 +592,4 @@ function normalizeUrl(url: string): string | null {
   } catch {
     return null;
   }
-}
-
-export async function deepResearch(opts: {
-  settings: Settings;
-  title: string;
-  description: string;
-  onPhase?: (phase: string) => void;
-  /** Cancel mid-pipeline — an AbortError propagates to the caller. */
-  signal?: AbortSignal;
-  /** Every model call's usage, for the report's own cost total. */
-  onUsage?: UsageSink;
-}): Promise<ResearchOutcome> {
-  const { settings, title, description, signal, onPhase = () => {}, onUsage } = opts;
-  const blocked = searchUnavailable(settings);
-  if (blocked) throw new Error(blocked);
-  if (!activeKey(settings)) throw new Error(noKeyMessage(settings));
-  await ensureServerContext(settings, { load: true });
-  const budget = contextBudget(settings);
-
-  const ask = (prompt: string, system?: string): Promise<string> => askModel(settings, prompt, { system, signal, onUsage });
-
-  // 1. plan searches
-  onPhase("Planning searches…");
-  let queries: string[] = [];
-  try {
-    const raw = await ask(
-      `Turn this research request into 3–${MAX_QUERIES} focused web search queries covering different angles (overview, key details, recent developments, criticisms/limitations).
-
-Research topic: ${title}
-${description ? `Details: ${description}` : ""}
-
-Return ONLY a JSON array of query strings, e.g. ["query one", "query two"].`
-    );
-    const parsed = JSON.parse(extractJson(raw));
-    if (Array.isArray(parsed)) {
-      queries = parsed
-        .filter((q): q is string => typeof q === "string" && q.trim().length > 0)
-        .map((q) => q.trim())
-        .slice(0, MAX_QUERIES);
-    }
-  } catch (e) {
-    /* planning fell through — fall back to the topic itself; a cancel must propagate */
-    if (e instanceof Error && e.name === "AbortError") throw e;
-  }
-  if (queries.length === 0) queries = [title];
-
-  // 2. search the web (dedupe by URL)
-  const seen = new Set<string>();
-  const hits: WebHit[] = [];
-  for (let i = 0; i < queries.length; i++) {
-    throwIfAborted(signal);
-    onPhase(`Searching ${i + 1}/${queries.length}: ${queries[i]}`);
-    try {
-      for (const h of await searchWeb(queries[i], settings, signal, onUsage)) {
-        const u = normalizeUrl(h.url);
-        if (!u || seen.has(u)) continue;
-        seen.add(u);
-        hits.push({ title: h.title || u, url: u });
-      }
-    } catch (e) {
-      /* one failing query shouldn't sink the run — but a cancel should */
-      if (e instanceof Error && e.name === "AbortError") throw e;
-    }
-  }
-  if (hits.length === 0)
-    throw new Error(
-      configuredService(settings)
-        ? "Web search returned no results — try rephrasing the topic."
-        : "Web search returned no results. This provider's search access may be unavailable — try rephrasing the topic or another provider."
-    );
-
-  // 3. read top pages directly (no CORS via the Tauri HTTP plugin)
-  const pages: ReadPage[] = [];
-  const targets = hits.slice(0, MAX_PAGES);
-  for (let i = 0; i < targets.length; i++) {
-    throwIfAborted(signal);
-    onPhase(`Reading ${i + 1}/${targets.length}: ${targets[i].title}`);
-    try {
-      const { title: t, text } = await fetchLinkContent(targets[i].url);
-      if (text.trim().length > 200) {
-        pages.push({
-          title: t || targets[i].title,
-          url: targets[i].url,
-          text: text.slice(0, PAGE_CHAR_CAP),
-        });
-      }
-    } catch {
-      /* unreadable page — skip */
-    }
-  }
-
-  // 3b. small context windows (local models): notes on each page instead of the page.
-  const perPage = Math.max(1500, Math.floor(budget.sources / Math.max(1, pages.length)));
-  for (let i = 0; i < pages.length; i++) {
-    const p = pages[i];
-    if (p.text.length <= perPage) continue;
-    throwIfAborted(signal);
-    onPhase(`Taking notes ${i + 1}/${pages.length}: ${p.title}`);
-    try {
-      const notes = await ask(
-        `Research topic: ${title}${description ? `\nDetails: ${description}` : ""}
-
-From the web page below, write notes on everything relevant to the topic: facts, figures, dates, names, claims and caveats. At most ${Math.round(perPage / 6)} words, as plain bullet points, no preface.
-
-# ${p.title}
-${p.text.slice(0, budget.condenseGroup)}`
-      );
-      p.text = (notes.trim() || p.text).slice(0, perPage);
-    } catch (e) {
-      if (e instanceof Error && e.name === "AbortError") throw e;
-      p.text = p.text.slice(0, perPage);
-    }
-  }
-
-  // 4. synthesize
-  const readingMaterial =
-    pages.length > 0
-      ? pages
-          .map((p, i) => `### [${i + 1}] ${p.title}\nURL: ${p.url}\n\n${p.text}`)
-          .join("\n\n---\n\n")
-      : hits
-          .slice(0, 12)
-          .map((h, i) => `### [${i + 1}] ${h.title}\nURL: ${h.url}`)
-          .join("\n\n---\n\n");
-
-  throwIfAborted(signal);
-  onPhase("Writing report…");
-  const markdown = (
-    await ask(
-      `Research request: ${title}
-${description ? `Details: ${description}` : ""}
-
-Below is material gathered from the web. Write a thorough, well-structured research report in GitHub-flavored markdown.
-
-Requirements:
-- 600–1200 words, organized with ## section headings by theme.
-- Base every concrete claim on the material below; when sources disagree, say so.
-- Cite claims inline with bracketed numbers like [1], [2] matching the material's numbering.
-- End with a "## Sources" section: a numbered markdown list "N. [title](url)" for every source you cited.
-- No preface, no "here is the report", no trailing questions.${
-        pages.length === 0
-          ? "\n- NOTE: only link-level information was available (pages could not be fetched); state this caveat in one sentence at the top."
-          : ""
-      }
-
-# Web material
-${readingMaterial}`
-    )
-  ).trim();
-
-  if (markdown.length < 50) throw new Error("The report came back empty — try again.");
-  return { markdown, pages, hits };
 }

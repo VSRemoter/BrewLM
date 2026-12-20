@@ -8,6 +8,7 @@ import { useRef, useState } from "react";
 import { COVER_STYLES, coverPreview, makeCover, type CoverStyle } from "../lib/covers";
 import { NOTEBOOK_COLORS, notebookTintStyle } from "../lib/notebookColors";
 import type { Folder } from "../lib/types";
+import { DESCRIPTION_MAX, TITLE_MAX } from "../lib/textLimits";
 import { ChatBackdrop } from "./ChatBackdrop";
 import { GhostButton, Modal, PrimaryButton, PropertyRow, SelectMenu } from "./ui";
 
@@ -181,6 +182,7 @@ export default function NotebookFormDialog({
         <input
           autoFocus
           value={name}
+          maxLength={TITLE_MAX}
           onChange={(e) => onNameChange(e.target.value)}
           placeholder={kind === "folder" ? "Untitled folder" : "Untitled notebook"}
           aria-label={kind === "folder" ? "Name" : "Title"}
@@ -188,12 +190,19 @@ export default function NotebookFormDialog({
         />
         <textarea
           value={description}
+          maxLength={DESCRIPTION_MAX}
           onChange={(e) => onDescriptionChange(e.target.value)}
           placeholder={kind === "folder" ? "Add a description of what belongs here…" : "Add a description…"}
           aria-label="Description"
           rows={2}
           className="mt-2 w-full resize-none rounded-lg border border-edge bg-canvas/50 px-3 py-2 text-[13.5px] leading-relaxed text-ink-2 outline-none transition-[border-color,box-shadow] placeholder:text-ink-3/70 hover:border-ink-3/40 focus:border-accent/70 focus:ring-3 focus:ring-accent/15"
         />
+
+        {description.length > DESCRIPTION_MAX * 0.8 && (
+          <p className="mt-1 text-right text-[11.5px] text-ink-3">
+            {description.length.toLocaleString()} of {DESCRIPTION_MAX.toLocaleString()} characters
+          </p>
+        )}
 
         {(folder || color) && <div className="mt-3 border-t border-edge-soft" />}
         {color && (

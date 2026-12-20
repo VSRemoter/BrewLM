@@ -139,6 +139,12 @@ export async function openRouterPrefs(model: string): Promise<Record<string, unk
   return providerPrefs(await loadRouting(), model);
 }
 
+/** The same for long background jobs, where price matters more than speed: the cheapest provider the user's rules allow. */
+export async function cheapestPrefs(model: string): Promise<Record<string, unknown>> {
+  const prefs = await openRouterPrefs(model);
+  return prefs?.order || prefs?.sort ? prefs : { ...prefs, sort: "price" };
+}
+
 /** The rules that can leave a model with no provider at all, in words. */
 export function restrictions(r: OpenRouterRouting, model: string): string[] {
   const out: string[] = [];

@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { mediaExt } from "../lib/blobs";
+import { INSTRUCTIONS_MAX } from "../lib/textLimits";
 import { ARTIFACT_KIND_ICON } from "./sourceIcons";
 import { addArtifact, addSource, deleteArtifact, renameArtifact, setArtifactPinned, sourceText, updateArtifact } from "../lib/db";
 import { complete, isAbortError, type StreamUsage } from "../lib/llm";
@@ -37,7 +38,9 @@ import {
 } from "../lib/studioJobs";
 import { reviseOutput, revoiced } from "../lib/revise";
 import { writeInParts } from "../lib/longWrite";
-import { deepResearch } from "../lib/research";
+import { deepResearch, ownMaterial } from "../lib/deepResearch";
+import { DEFAULT_RESEARCH } from "../lib/researchPlan";
+import ResearchModal, { type ResearchRequest } from "./ResearchModal";
 import { activeKey, noKeyMessage } from "../lib/settings";
 import { askForAi } from "../lib/tour";
 import { aiBlock } from "../lib/brewlmAi";
@@ -764,26 +767,34 @@ const StudioPanel = forwardRef<
   };
 
   /**
-   * Deep research: the LLM plans web searches, the provider's search access
-   * finds pages, the app reads them directly, and a cited report is written.
-   * Read pages are also imported as notebook sources for grounding.
+   * Deep research (deepResearch.ts): searches the web in rounds, reads and
+   * takes notes on the pages, then writes a cited paper of the chosen length.
+   * Read pages can also be imported as notebook sources for grounding.
    */
-  const genResearch = async (title: string, description: string): Promise<string> => {
+  const genResearch = async ({ title, description, options, useNotebook, keepPages }: ResearchRequest): Promise<string> => {
     setResearchOpen(false);
     setError(null);
     if (!activeKey(settings)) {
       askForAi(settings.provider, onOpenSettings);
       return noKeyMessage(settings, true);
     }
-    const job = startStudioJob(notebookId, "research", title, "Planning searches…");
+    const job = startStudioJob(notebookId, "research", title, "Planning the research…");
     const meter = newUsageMeter();
     // Research asks many times (planning, searching, writing); the details keep the request.
-    meterPrompt(meter, "Your request", description.trim() ? `${title}\n\n${description}` : title);
+    meterPrompt(meter, "Your request", description ? `${title}\n\n${description}` : title);
     try {
+      const own = useNotebook
+        ? ownMaterial(
+            sources.filter(isRetrievable).map((s) => ({ title: s.title, text: sourceText(s) })),
+            `${title} ${description}`
+          )
+        : [];
       const outcome = await deepResearch({
         settings,
         title,
         description,
+        options,
+        own,
         signal: job.signal,
         onPhase: job.setPhase,
         onUsage: (provider, model, u) => meterUsage(meter, provider, model, u),
@@ -799,17 +810,24 @@ const StudioPanel = forwardRef<
           sources: (outcome.pages.length > 0 ? outcome.pages : outcome.hits.slice(0, 12)).map(
             (s) => ({ title: s.title, url: s.url })
           ),
+          cited: outcome.cited,
+          words: outcome.words,
         }),
         meterTotal(meter)
       );
 
-      // ground future chats: import the read pages as link sources
-      job.setPhase("Saving sources…");
-      for (const p of outcome.pages) {
-        const src = await addSource(notebookId, "link", p.title, p.text, p.url);
-        void indexSource(src, settings);
+      if (keepPages && outcome.pages.length) {
+        // ground future chats: import the read pages as link sources
+        job.setPhase("Saving sources…");
+        const have = new Set(sources.map((s) => s.mime));
+        for (const p of outcome.pages) {
+          if (have.has(p.url)) continue;
+          const src = await addSource(notebookId, "link", p.title, p.text, p.url);
+          void indexSource(src, settings);
+        }
       }
-      return `Saved research “${title}” to Studio — ${outcome.pages.length} pages read & imported as sources.`;
+      const gap = outcome.missing ? ` ${outcome.missing} of its sections couldn't be written; the paper says why.` : "";
+      return `Saved research “${title}” to Studio — ${outcome.words.toLocaleString()} words, ${outcome.pages.length} pages read${keepPages ? " & imported as sources" : ""}.${gap}`;
     } catch (e) {
       return failMsg(e, "Deep research", job.signal);
     } finally {
@@ -981,7 +999,13 @@ const StudioPanel = forwardRef<
                 : oneClickAudio()
             );
           case "research":
-            return genResearch(cmd.title, "");
+            return genResearch({
+              title: cmd.title,
+              description: "",
+              options: cmd.options ?? DEFAULT_RESEARCH,
+              useNotebook: false,
+              keepPages: true,
+            });
           case "document":
             return genDocument({
               format: cmd.format,
@@ -1088,7 +1112,7 @@ const StudioPanel = forwardRef<
                   { key: "drawing", icon: PenLine, label: "Drawings", desc: "Sketch, write and work problems", open: () => setNaming({ defaultTitle: "Drawing", run: (title) => void newDrawing(title) }) },
                 ]],
                 ["Explore", [
-                  { key: "research", icon: Telescope, label: "Research", desc: "Deep research: web-powered analysis with cited sources", spin: "research", open: () => setResearchOpen(true) },
+                  { key: "research", icon: Telescope, label: "Research", desc: "Deep research: reads dozens of web pages and writes a cited paper, up to 40 pages", spin: "research", open: () => setResearchOpen(true) },
                   liveOpen
                     ? {
                         key: "live",
@@ -1231,7 +1255,7 @@ const StudioPanel = forwardRef<
                       subtitle = `${d.script?.length ?? 0} turns${d.audio ? ` · ${mediaExt(d.audio)}` : ""}`;
                     } else if (a.kind === "research") {
                       const d = JSON.parse(a.data);
-                      subtitle = `${d.sources?.length ?? 0} sources read`;
+                      subtitle = `${d.words ? `${Number(d.words).toLocaleString()} words · ` : ""}${d.sources?.length ?? 0} sources read`;
                     } else if (a.kind === "drawing") subtitle = `Drawing · ${formatTime(a.created_at)}`;
                     else if (a.kind === "interactive") subtitle = `Interactive · ${formatTime(a.created_at)}`;
                     else if (a.kind === "document") {
@@ -1370,6 +1394,7 @@ const StudioPanel = forwardRef<
 
       {researchOpen && (
         <ResearchModal
+          hasSources={sources.some(isRetrievable)}
           onClose={() => setResearchOpen(false)}
           onStart={genResearch}
         />
@@ -1480,59 +1505,6 @@ const StudioPanel = forwardRef<
 
 export default StudioPanel;
 
-/* ----------------------------- Research modal ----------------------------- */
-
-function ResearchModal({
-  onClose,
-  onStart,
-}: {
-  onClose: () => void;
-  onStart: (title: string, description: string) => void;
-}) {
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-
-  return (
-    <Modal
-      title="Deep research"
-      onClose={onClose}
-      footer={
-        <>
-          <span className="mr-auto text-[12px] text-ink-3">Uses your provider's web search, which may cost a little extra.</span>
-          <PrimaryButton onClick={() => onStart(title.trim(), description.trim())} disabled={!title.trim()}>
-            Start research
-          </PrimaryButton>
-        </>
-      }
-    >
-      <div className="flex flex-col gap-4">
-        <p className="-mt-1 text-[13px] leading-relaxed text-ink-3">
-          The model plans web searches, reads the most relevant pages, and writes a
-          cited report. Read pages are added as notebook sources.
-        </p>
-        <FormField label="Topic">
-          <input
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="e.g. Grid-scale battery storage"
-            autoFocus
-            className={inputClass}
-          />
-        </FormField>
-        <FormField label="Focus" note="Optional">
-          <textarea
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            placeholder="Angle, depth, or specific questions to cover…"
-            rows={3}
-            className={textareaClass}
-          />
-        </FormField>
-      </div>
-    </Modal>
-  );
-}
-
 /* ------------------------------ Revise modal ------------------------------ */
 
 /** Pencil-icon editor: describe a fix, then save as a copy or replace the original. */
@@ -1613,6 +1585,7 @@ function ReviseModal({
         <FormField label="What should change?">
           <textarea
             value={note}
+            maxLength={INSTRUCTIONS_MAX}
             onChange={(e) => onNoteChange(e.target.value)}
             placeholder={placeholder[a.kind] ?? "Describe the change"}
             rows={3}

@@ -46,6 +46,14 @@ export function onSettingsSection(fn: (id: SettingsSectionId) => void): () => vo
   return () => window.removeEventListener(SECTION_EVENT, handler);
 }
 
+let scanned: string | null = null;
+
+/** This device opened another one's "Add a device" QR code: Settings → Sync fills it in after sign-in. */
+export function setScannedLink(link: string | null): void {
+  scanned = link;
+}
+export const scannedLink = (): string | null => scanned;
+
 /** Why the plan picker was asked for: "ai" = to get BrewLM AI, so an account that already has it skips it. */
 let planPicker: "ai" | "any" | null = null;
 

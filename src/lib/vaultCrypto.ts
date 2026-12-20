@@ -295,6 +295,7 @@ export function parseRecoveryKey(text: string): Uint8Array | null {
 
 /* ------------------------------ device links ------------------------------ */
 
+/** What QR codes held up to 1.2.4 (phone cameras couldn't open it). */
 const LINK_PREFIX = "brewlm-link:1:";
 const LINK_AAD = enc.encode("brewlm/v1/link");
 
@@ -302,9 +303,12 @@ export function newLinkSecret(): Uint8Array {
   return randomBytes(32);
 }
 
-/** What the QR code holds: `brewlm-link:1:<vault>:<code>`. */
-export function linkUri(vault: string, secret: Uint8Array): string {
-  return `${LINK_PREFIX}${vault}:${encodeB32(secret)}`;
+/**
+ * What the QR code holds: the web app's address, so a phone's camera opens it,
+ * with `#link=<vault>:<code>`. Browsers never send what follows the # to a server.
+ */
+export function linkUri(appUrl: string, vault: string, secret: Uint8Array): string {
+  return `${appUrl}/#link=${vault}:${encodeB32(secret)}`;
 }
 
 /** The typed form: 52 characters in groups of five. */
@@ -315,8 +319,9 @@ export function formatLinkCode(secret: Uint8Array): string {
 /** A scanned link or a typed code (vault is null for a bare code). */
 export function parseLink(text: string): { vault: string | null; secret: Uint8Array } | null {
   const t = text.trim();
-  if (t.startsWith(LINK_PREFIX)) {
-    const rest = t.slice(LINK_PREFIX.length);
+  const hash = /^https?:\/\/[^#]+#link=/.exec(t);
+  if (hash || t.startsWith(LINK_PREFIX)) {
+    const rest = t.slice(hash ? hash[0].length : LINK_PREFIX.length);
     const cut = rest.lastIndexOf(":");
     const secret = decodeB32(rest.slice(cut + 1), 32);
     return secret && cut > 0 ? { vault: rest.slice(0, cut), secret } : null;

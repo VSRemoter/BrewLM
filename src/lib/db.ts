@@ -2,6 +2,7 @@ import { platform, type SqlDb } from "../platform";
 import { SYNCED_TABLES } from "./syncTables";
 import { blobRefsIn, gcBlobs, isBlobRef, isMediaValue, storeArtifactMedia, storeMedia } from "./blobs";
 import type { Artifact, ArtifactKind, Chat, ChatMessage, Folder, Notebook, Source, SourceChunk, SourceType } from "./types";
+import { clipSource, clipTitle } from "./textLimits";
 import type { OutputUsage } from "./usage";
 import { isTempId, newTempId } from "./tempChat";
 
@@ -512,6 +513,7 @@ export async function createNotebook(
   localOnly = false
 ): Promise<Notebook> {
   const d = await getDb();
+  title = clipTitle(title);
   const now = Date.now();
   const id = uid();
   // Marked before the row exists, so no sync cycle can catch it in between.
@@ -540,10 +542,15 @@ export async function createNotebook(
   return nb;
 }
 
+export async function notebookExists(id: string): Promise<boolean> {
+  const d = await getDb();
+  return (await d.select<unknown[]>("SELECT 1 FROM notebooks WHERE id = $1", [id])).length > 0;
+}
+
 export async function renameNotebook(id: string, title: string): Promise<void> {
   const d = await getDb();
   await d.execute("UPDATE notebooks SET title = $1, updated_at = $2 WHERE id = $3", [
-    title,
+    clipTitle(title),
     Date.now(),
     id,
   ]);
@@ -558,7 +565,7 @@ export async function updateNotebookDetails(
   const d = await getDb();
   await d.execute(
     "UPDATE notebooks SET title = $1, description = $2, updated_at = $3 WHERE id = $4",
-    [title, description, Date.now(), id]
+    [clipTitle(title), description, Date.now(), id]
   );
 }
 
@@ -678,7 +685,7 @@ export async function listFolders(): Promise<Folder[]> {
 
 export async function createFolder(name: string, description = ""): Promise<Folder> {
   const d = await getDb();
-  const folder: Folder = { id: uid(), name, description, cover: "", created_at: Date.now() };
+  const folder: Folder = { id: uid(), name: clipTitle(name), description, cover: "", created_at: Date.now() };
   await d.execute(
     "INSERT INTO folders (id, name, description, cover, created_at) VALUES ($1, $2, $3, $4, $5)",
     [folder.id, folder.name, folder.description, folder.cover, folder.created_at]
@@ -694,7 +701,7 @@ export async function updateFolderDetails(
 ): Promise<void> {
   const d = await getDb();
   await d.execute("UPDATE folders SET name = $1, description = $2 WHERE id = $3", [
-    name,
+    clipTitle(name),
     description,
     id,
   ]);
@@ -754,11 +761,11 @@ export async function addSource(
     id: uid(),
     notebook_id: notebookId,
     type,
-    title,
+    title: clipTitle(title),
     // Image/audio uploads go to the media store; the row keeps a reference.
-    content: await storeMedia(content),
+    content: isMediaValue(content) ? await storeMedia(content) : clipSource(content),
     mime,
-    text,
+    text: clipSource(text),
     pinned: 0,
     created_at: Date.now(),
   };
@@ -777,8 +784,8 @@ export async function updateSource(
 ): Promise<void> {
   const d = await getDb();
   await d.execute("UPDATE sources SET title = $1, content = $2 WHERE id = $3", [
-    title,
-    await storeMedia(content),
+    clipTitle(title),
+    isMediaValue(content) ? await storeMedia(content) : clipSource(content),
     id,
   ]);
   // Edited content invalidates its retrieval chunks (re-indexed lazily).
@@ -1251,7 +1258,7 @@ export async function createChat(notebookId: string, title = "New chat"): Promis
   const chat: Chat = {
     id: uid(),
     notebook_id: notebookId,
-    title,
+    title: clipTitle(title),
     created_at: now,
     updated_at: now,
     pinned: 0,
@@ -1287,7 +1294,7 @@ export async function ensureChat(notebookId: string): Promise<Chat> {
 export async function renameChat(id: string, title: string): Promise<void> {
   if (isTempId(id)) return;
   const d = await getDb();
-  await d.execute("UPDATE chats SET title = $1 WHERE id = $2", [title, id]);
+  await d.execute("UPDATE chats SET title = $1 WHERE id = $2", [clipTitle(title), id]);
 }
 
 /** Pinning is organizational — like starring, it must not bump updated_at. */
@@ -1354,7 +1361,7 @@ export async function addArtifact(
     id: uid(),
     notebook_id: notebookId,
     kind,
-    title,
+    title: clipTitle(title),
     // Audio overviews: the sound file goes to the media store.
     data: await storeArtifactMedia(data),
     pinned: 0,
@@ -1403,7 +1410,7 @@ export async function updateArtifact(id: string, data: string, usage?: OutputUsa
 /** Rename an artifact in place (Studio "Revise" modal title field — saved on the fly). */
 export async function renameArtifact(id: string, title: string): Promise<void> {
   const d = await getDb();
-  await d.execute("UPDATE artifacts SET title = $1 WHERE id = $2", [title, id]);
+  await d.execute("UPDATE artifacts SET title = $1 WHERE id = $2", [clipTitle(title), id]);
 }
 
 /* ------------------------------ Bulk delete (/remove) ------------------------------ */
