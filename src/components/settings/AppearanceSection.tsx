@@ -1,4 +1,4 @@
-import { ArrowLeftRight, Check, Download, Save } from "lucide-react";
+import { ArrowLeftRight, Check } from "lucide-react";
 import { useState } from "react";
 import { FONTS } from "../../lib/fonts";
 import { DEFAULT_THEME, isDarkTheme, THEMES } from "../../lib/themes";
@@ -8,35 +8,28 @@ import { getZoom, setZoom } from "../../lib/zoom";
 import {
   activeThemeFor,
   applyAppearance,
-  BUILT_IN_LOOKS,
   CHAT_SIDES,
   CHAT_STYLES,
   CODE_FONTS,
   CODE_THEMES,
   CSS_MAX,
   DENSITIES,
-  encodeLook,
   FEEL_STOPS,
   feelIndex,
   nearestFeel,
   LEADINGS,
-  lookFromSettings,
-  settingsForLook,
   SHAPES,
-  wearing,
   WIDTHS,
-  type Look,
   type LookPrefs,
 } from "../../lib/look";
 import { APP_ICONS, chooseAppIcon, iconDataUrl } from "../../lib/appIcon";
-import { confirmAction } from "../ConfirmDialog";
 import { platform } from "../../platform";
 import type { Settings } from "../../lib/types";
 import { SelectMenu } from "../ui";
 import ChatQuotesCard from "./ChatQuotesCard";
 import ColorField from "./ColorField";
 import { Card, Disclosure, Row, SectionTitle, Slider, Toggle } from "./controls";
-import { ImportLookDialog, LookCard, SaveLookDialog, Segmented } from "./LookParts";
+import Segmented from "./Segmented";
 
 const CUSTOM_LABELS: Record<keyof CustomColors, string> = { bg: "Background", text: "Text", accent: "Accent" };
 
@@ -94,53 +87,6 @@ export default function AppearanceSection({
   const saveCustom = (next: Required<CustomColors>) => {
     setCustom(next);
     update({ customBg: next.bg, customText: next.text, customAccent: next.accent });
-  };
-
-  /* ---------------------------------- looks --------------------------------- */
-
-  const [saving, setSaving] = useState(false);
-  const [importing, setImporting] = useState(false);
-  const [notice, setNotice] = useState("");
-  const flash = (text: string) => {
-    setNotice(text);
-    setTimeout(() => setNotice((n) => (n === text ? "" : n)), 2500);
-  };
-  const allLooks = [...BUILT_IN_LOOKS, ...settings.myLooks];
-  const worn = allLooks.find((l) => wearing(l, settings));
-  const baseLook = allLooks.find((l) => l.id === look.lookId);
-
-  const wear = (l: Look) => {
-    const p = settingsForLook(l, settings);
-    if (l.custom) setCustom(l.custom);
-    update(p);
-  };
-  const saveLook = (name: string) => {
-    const l = lookFromSettings(settings, name);
-    update({ myLooks: [...settings.myLooks, l], look: { ...look, lookId: l.id } });
-    setSaving(false);
-    flash(`Saved “${l.name}”`);
-  };
-  const importLook = (l: Look) => {
-    const myLooks = [...settings.myLooks, l];
-    if (l.custom) setCustom(l.custom);
-    update({ ...settingsForLook(l, settings), myLooks });
-    setImporting(false);
-    flash(`Added “${l.name}”`);
-  };
-  const shareLook = async (l: Look) => {
-    try {
-      await navigator.clipboard.writeText(encodeLook(l));
-      flash("Share code copied. Anyone can paste it into Import a Look.");
-    } catch {
-      flash("Couldn't copy the code.");
-    }
-  };
-  const deleteLook = async (l: Look) => {
-    const ok = await confirmAction({
-      title: `Delete “${l.name}”?`,
-      message: "The Look goes from your list. What's on screen now stays as it is.",
-    });
-    if (ok) update({ myLooks: settings.myLooks.filter((x) => x.id !== l.id) });
   };
 
   /* ---------------------------------- feel ---------------------------------- */
@@ -221,50 +167,6 @@ export default function AppearanceSection({
           <Toggle label="Match system light and dark" checked={look.matchSystem} onChange={setMatchSystem} />
         </Row>
       </Card>
-
-      {/* Looks */}
-      <SectionTitle
-        setting="look"
-        title="Look"
-        desc="A complete style in one pick: colors, fonts, corners, spacing and chat style."
-      />
-      <div className="mb-2 grid grid-cols-4 gap-2">
-        {allLooks.map((l) => {
-          const mine = settings.myLooks.some((m) => m.id === l.id);
-          return (
-            <LookCard
-              key={l.id}
-              look={l}
-              active={worn?.id === l.id}
-              onPick={() => wear(l)}
-              onShare={mine ? () => void shareLook(l) : undefined}
-              onDelete={mine ? () => void deleteLook(l) : undefined}
-            />
-          );
-        })}
-      </div>
-      <div className="mb-6 flex flex-wrap items-center gap-2">
-        {!worn && (
-          <span className="mr-auto text-[12px] text-ink-3">
-            {baseLook ? `Your own take on ${baseLook.name}` : "Your own mix"}
-          </span>
-        )}
-        {notice && <span className="mr-auto text-[12px] text-ok">{notice}</span>}
-        <button
-          onClick={() => setSaving(true)}
-          disabled={!!worn}
-          title={worn ? "Change something first: this is already a Look" : undefined}
-          className="ml-auto flex items-center gap-1.5 rounded-lg border border-edge px-2.5 py-1.5 text-[12px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink disabled:opacity-50 disabled:hover:bg-transparent"
-        >
-          <Save size={13} /> Save as a Look
-        </button>
-        <button
-          onClick={() => setImporting(true)}
-          className="flex items-center gap-1.5 rounded-lg border border-edge px-2.5 py-1.5 text-[12px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
-        >
-          <Download size={13} /> Import a Look
-        </button>
-      </div>
 
       {/* Theme */}
       <SectionTitle
@@ -367,11 +269,8 @@ export default function AppearanceSection({
         </>
       )}
 
-      {/* Customize: every detail a Look sets, one by one */}
-      <SectionTitle
-        title="Customize"
-        desc="Fine-tune any detail. Save the result as a Look to keep it, or share it."
-      />
+      {/* Customize: everything besides the theme, one detail at a time */}
+      <SectionTitle title="Customize" desc="Fine-tune any detail." />
       <div className="mb-6 border-b border-edge-soft">
         <Disclosure
           id="look.fonts"
@@ -475,7 +374,7 @@ export default function AppearanceSection({
             <p className="mb-2 text-[12px] leading-relaxed text-ink-3">
               For tinkerers: your own CSS on top of everything else, using the same color variables as the themes
               (like <code className="font-mono">--color-accent</code>). Anything that would load from the internet
-              (url(), @import) is left out. Your own CSS stays out of shared Looks.
+              (url(), @import) is left out.
             </p>
             <textarea
               value={cssDraft}
@@ -594,8 +493,6 @@ export default function AppearanceSection({
 
       <ChatQuotesCard settings={settings} patch={patch} />
 
-      {saving && <SaveLookDialog onSave={saveLook} onClose={() => setSaving(false)} />}
-      {importing && <ImportLookDialog onImport={importLook} onClose={() => setImporting(false)} />}
     </div>
   );
 }

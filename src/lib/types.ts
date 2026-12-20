@@ -1,5 +1,5 @@
 import type { OpenRouterRouting } from "./routing";
-import type { Look, LookPrefs } from "./look";
+import type { LookPrefs } from "./look";
 import type { ChatQuote } from "./quotes";
 
 export interface Notebook {
@@ -327,8 +327,6 @@ export interface Settings {
   animateBackgrounds: boolean;
   /** Look-and-feel beyond theme and font: shape, density, chat style, accessibility… (look.ts). */
   look: LookPrefs;
-  /** Looks the user saved or imported (look.ts). */
-  myLooks: Look[];
   /** App icon variant id (appIcon.ts). Per device (sync.ts LOCAL_SETTINGS). */
   appIcon: string;
   /** Quotes a new, empty chat picks from (quotes.ts); the built-in list until edited. */

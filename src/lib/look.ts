@@ -1,21 +1,15 @@
 /**
- * Looks: BrewLM's look-and-feel beyond colors.
+ * BrewLM's look-and-feel beyond colors: corner shape, density, line spacing,
+ * reading width, reading and code fonts, chat style and code block colors.
  *
- * A Look is a complete style in one pick: a theme (with Custom Blend's colors
- * when it uses that), the interface font, and the style details below (corner
- * shape, density, line spacing, reading width, reading and code fonts, chat
- * style, code block colors). Built-in Looks ship with the app; people save
- * their own and pass them around as short share codes.
- *
- * The style details and the personal extras (match system light/dark,
- * accessibility, custom CSS) live in one JSON setting, `look` (LookPrefs).
- * They take effect as data attributes and CSS variables on <html>, so nothing
- * re-renders: index.css does the rest.
+ * They live with the personal extras (match system light/dark, accessibility,
+ * custom CSS) in one JSON setting, `look` (LookPrefs). They take effect as
+ * data attributes and CSS variables on <html>, so nothing re-renders:
+ * index.css does the rest.
  */
-import { applyCustomColors, type CustomColors } from "./customTheme";
-import { normalizeHex } from "./color";
+import { applyCustomColors } from "./customTheme";
 import { applyFont, FONTS } from "./fonts";
-import { applyTheme, isDarkTheme, THEMES } from "./themes";
+import { applyTheme, THEMES } from "./themes";
 
 export type Shape = "sharp" | "soft" | "round";
 export type Density = "compact" | "cozy" | "roomy";
@@ -25,7 +19,7 @@ export type ChatStyle = "bubbles" | "tinted" | "transcript";
 export type ChatSide = "right" | "left";
 export type CodeTheme = "theme" | "dark" | "light" | "sepia";
 
-/** The parts of a Look besides its theme and interface font. */
+/** The style details: everything besides the theme and interface font. */
 export interface LookStyle {
   shape: Shape;
   density: Density;
@@ -42,8 +36,6 @@ export interface LookStyle {
 
 /** Everything in the `look` setting. */
 export interface LookPrefs extends LookStyle {
-  /** The Look last picked ("" = none); shown as the base of a customized one. */
-  lookId: string;
   /** Follow the system's light/dark appearance: `theme` in light, darkTheme in dark. */
   matchSystem: boolean;
   darkTheme: string;
@@ -56,30 +48,6 @@ export interface LookPrefs extends LookStyle {
   /** Power users' own CSS, applied last (sanitized: nothing it says can load from the network). */
   customCss: string;
 }
-
-/** A complete style: built in, or saved by the user. */
-export interface Look extends LookStyle {
-  id: string;
-  name: string;
-  blurb?: string;
-  theme: string;
-  /** Custom Blend's colors, when theme is "custom". */
-  custom?: Required<CustomColors>;
-  /** Interface font id from fonts.ts. */
-  font: string;
-}
-
-export const STYLE_KEYS = [
-  "shape",
-  "density",
-  "leading",
-  "width",
-  "readFont",
-  "codeFont",
-  "chatStyle",
-  "chatSide",
-  "codeTheme",
-] as const satisfies readonly (keyof LookStyle)[];
 
 export const SHAPES: { id: Shape; name: string }[] = [
   { id: "sharp", name: "Sharp" },
@@ -152,7 +120,7 @@ export function nearestFeel(s: Pick<LookStyle, "shape" | "density" | "leading" |
   return best;
 }
 
-/** Today's BrewLM: what everyone had before Looks. */
+/** What a fresh install gets. */
 export const DEFAULT_STYLE: LookStyle = {
   shape: "soft",
   density: "cozy",
@@ -167,7 +135,6 @@ export const DEFAULT_STYLE: LookStyle = {
 
 export const DEFAULT_LOOK_PREFS: LookPrefs = {
   ...DEFAULT_STYLE,
-  lookId: "house",
   matchSystem: false,
   darkTheme: "copper",
   contrast: false,
@@ -175,114 +142,6 @@ export const DEFAULT_LOOK_PREFS: LookPrefs = {
   reduceMotion: false,
   customCss: "",
 };
-
-export const BUILT_IN_LOOKS: Look[] = [
-  {
-    id: "house",
-    name: "House Blend",
-    blurb: "Classic BrewLM, just as it ships",
-    theme: "brew",
-    font: "system",
-    ...DEFAULT_STYLE,
-  },
-  {
-    id: "morning",
-    name: "Morning Pour",
-    blurb: "Light and airy, with a serif for reading",
-    theme: "original",
-    font: "avenir",
-    ...DEFAULT_STYLE,
-    shape: "round",
-    density: "roomy",
-    leading: "airy",
-    width: "narrow",
-    readFont: "serif",
-    chatStyle: "tinted",
-    codeTheme: "light",
-  },
-  {
-    id: "espresso",
-    name: "Espresso Bar",
-    blurb: "Dark, tight and sharp-edged",
-    theme: "copper",
-    font: "avenir",
-    ...DEFAULT_STYLE,
-    shape: "sharp",
-    density: "compact",
-    width: "wide",
-    codeFont: "menlo",
-    codeTheme: "dark",
-  },
-  {
-    id: "nightshift",
-    name: "Night Shift",
-    blurb: "True dark with a plain transcript",
-    theme: "midnight",
-    font: "system",
-    ...DEFAULT_STYLE,
-    density: "compact",
-    leading: "tight",
-    width: "wide",
-    chatStyle: "transcript",
-    chatSide: "left",
-  },
-  {
-    id: "study",
-    name: "Study Hall",
-    blurb: "Matcha green, serif and sepia code",
-    theme: "forest",
-    font: "system",
-    ...DEFAULT_STYLE,
-    leading: "airy",
-    width: "narrow",
-    readFont: "serif",
-    chatStyle: "transcript",
-    chatSide: "left",
-    codeTheme: "sepia",
-  },
-  {
-    id: "typewriter",
-    name: "Typewriter",
-    blurb: "Cream paper and typed text",
-    theme: "original",
-    font: "system",
-    ...DEFAULT_STYLE,
-    shape: "sharp",
-    leading: "airy",
-    width: "narrow",
-    readFont: "typewriter",
-    codeFont: "courier",
-    chatStyle: "transcript",
-    chatSide: "left",
-    codeTheme: "light",
-  },
-  {
-    id: "lavender",
-    name: "Lavender Notes",
-    blurb: "Soft violet, rounded everything",
-    theme: "lilac",
-    font: "rounded",
-    ...DEFAULT_STYLE,
-    shape: "round",
-    density: "roomy",
-    readFont: "rounded",
-    chatStyle: "tinted",
-  },
-  {
-    id: "coldbrew",
-    name: "Cold Brew Lab",
-    blurb: "Navy, compact and full width",
-    theme: "ocean",
-    font: "system",
-    ...DEFAULT_STYLE,
-    shape: "sharp",
-    density: "compact",
-    leading: "tight",
-    width: "full",
-    codeFont: "monaco",
-    codeTheme: "dark",
-  },
-];
 
 /* ------------------------------ validation ------------------------------ */
 
@@ -295,7 +154,7 @@ const fontId = (raw: unknown, fallback: string) =>
 const themeId = (raw: unknown, fallback: string) =>
   typeof raw === "string" && THEMES.some((t) => t.id === raw) ? raw : fallback;
 
-/** A style read from anywhere (the settings table, a share code): unknown values fall back to the default. */
+/** A style read from the settings table: unknown values fall back to the default. */
 export function parseStyle(o: Record<string, unknown>): LookStyle {
   return {
     shape: oneOf(o.shape, SHAPES, DEFAULT_STYLE.shape),
@@ -327,7 +186,6 @@ export function parseLookPrefs(raw: unknown): LookPrefs {
   if (!o) return { ...DEFAULT_LOOK_PREFS };
   return {
     ...parseStyle(o),
-    lookId: typeof o.lookId === "string" ? o.lookId.slice(0, 64) : DEFAULT_LOOK_PREFS.lookId,
     matchSystem: o.matchSystem === true,
     darkTheme: themeId(o.darkTheme, DEFAULT_LOOK_PREFS.darkTheme),
     contrast: o.contrast === true,
@@ -337,52 +195,6 @@ export function parseLookPrefs(raw: unknown): LookPrefs {
   };
 }
 
-const NAME_MAX = 40;
-
-/** One saved or shared Look; null when it isn't one. */
-export function parseLook(raw: unknown): Look | null {
-  const o = asObject(raw);
-  if (!o) return null;
-  const name = typeof o.name === "string" ? o.name.trim().slice(0, NAME_MAX) : "";
-  if (!name) return null;
-  const theme = themeId(o.theme, "");
-  if (!theme) return null;
-  let custom: Required<CustomColors> | undefined;
-  if (theme === "custom") {
-    const c = asObject(o.custom);
-    const bg = normalizeHex(String(c?.bg ?? ""));
-    const text = normalizeHex(String(c?.text ?? ""));
-    if (!bg || !text) return null;
-    custom = { bg, text, accent: normalizeHex(String(c?.accent ?? "")) ?? "" };
-  }
-  const id = typeof o.id === "string" && /^[\w-]{1,64}$/.test(o.id) ? o.id : newLookId();
-  return { id, name, theme, ...(custom ? { custom } : {}), font: fontId(o.font, "system"), ...parseStyle(o) };
-}
-
-export function parseMyLooks(raw: unknown): Look[] {
-  let list: unknown = raw;
-  if (typeof raw === "string") {
-    try {
-      list = JSON.parse(raw || "[]");
-    } catch {
-      return [];
-    }
-  }
-  if (!Array.isArray(list)) return [];
-  const out: Look[] = [];
-  for (const item of list.slice(0, 48)) {
-    const l = parseLook(item);
-    if (l && !out.some((x) => x.id === l.id)) out.push(l);
-  }
-  return out;
-}
-
-export function newLookId(): string {
-  return `my-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-/* ------------------------------ looks ↔ settings ------------------------------ */
-
 /** The appearance parts of Settings this module reads and writes. */
 export interface AppearanceSettings {
   theme: string;
@@ -391,98 +203,6 @@ export interface AppearanceSettings {
   customText: string;
   customAccent: string;
   look: LookPrefs;
-}
-
-export function styleOf(p: LookStyle): LookStyle {
-  const out = {} as Record<string, unknown>;
-  for (const k of STYLE_KEYS) out[k] = p[k];
-  return out as unknown as LookStyle;
-}
-
-/** Whether the app looks exactly like this Look right now. */
-export function wearing(look: Look, s: AppearanceSettings): boolean {
-  if (look.font !== s.font) return false;
-  if (look.theme !== s.theme && !(s.look.matchSystem && look.theme === s.look.darkTheme)) return false;
-  if (look.theme === "custom" && look.custom) {
-    const c = look.custom;
-    if (c.bg !== s.customBg || c.text !== s.customText || (c.accent || "") !== (s.customAccent || "")) return false;
-  }
-  return STYLE_KEYS.every((k) => look[k] === s.look[k]);
-}
-
-/** A snapshot of the current appearance as a Look to save. */
-export function lookFromSettings(s: AppearanceSettings, name: string): Look {
-  const theme = activeThemeFor(s);
-  return {
-    id: newLookId(),
-    name: name.trim().slice(0, NAME_MAX) || "My Look",
-    theme,
-    ...(theme === "custom" ? { custom: { bg: s.customBg, text: s.customText, accent: s.customAccent } } : {}),
-    font: s.font,
-    ...styleOf(s.look),
-  };
-}
-
-/**
- * The settings that put a Look on. With Match system on, its theme takes the
- * light or the dark slot, whichever it is; the other slot stays.
- */
-export function settingsForLook(look: Look, s: AppearanceSettings): Partial<AppearanceSettings> {
-  const out: Partial<AppearanceSettings> = { font: look.font };
-  const look2: LookPrefs = { ...s.look, ...styleOf(look), lookId: look.id };
-  if (look.custom) {
-    out.customBg = look.custom.bg;
-    out.customText = look.custom.text;
-    out.customAccent = look.custom.accent;
-  }
-  if (s.look.matchSystem && isDarkFor(look.theme, look.custom)) look2.darkTheme = look.theme;
-  else out.theme = look.theme;
-  out.look = look2;
-  return out;
-}
-
-function isDarkFor(theme: string, custom?: CustomColors): boolean {
-  if (theme === "custom" && custom) {
-    const hex = custom.bg.replace("#", "");
-    const [r, g, b] = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
-    return 0.299 * r + 0.587 * g + 0.114 * b < 128;
-  }
-  return isDarkTheme(theme);
-}
-
-/* ------------------------------ share codes ------------------------------ */
-
-const CODE_PREFIX = "BREWLOOK1.";
-
-function toBase64Url(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function fromBase64Url(s: string): string {
-  const b64 = s.replace(/-/g, "+").replace(/_/g, "/");
-  const bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
-  return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
-}
-
-/** A short code anyone can paste into Import a Look. Holds only the Look itself. */
-export function encodeLook(look: Look): string {
-  const { id: _id, blurb: _blurb, ...rest } = look;
-  return CODE_PREFIX + toBase64Url(JSON.stringify(rest));
-}
-
-/** The Look in a pasted share code (whitespace and surrounding text tolerated), or null. */
-export function decodeLook(code: string): Look | null {
-  const m = code.match(/BREWLOOK1\.([A-Za-z0-9_-]+)/);
-  if (!m) return null;
-  try {
-    const look = parseLook(JSON.parse(fromBase64Url(m[1])));
-    return look ? { ...look, id: newLookId() } : null;
-  } catch {
-    return null;
-  }
 }
 
 /* ------------------------------ custom CSS ------------------------------ */
@@ -578,7 +298,7 @@ export function activeThemeFor(s: Pick<AppearanceSettings, "theme" | "look">): s
 let current: AppearanceSettings | null = null;
 let listening = false;
 
-/** Applies every appearance setting at once (launch, Settings, Sync, Looks). */
+/** Applies every appearance setting at once (launch, Settings, Sync). */
 export function applyAppearance(s: AppearanceSettings): void {
   current = s;
   applyCustomColors({ bg: s.customBg, text: s.customText, accent: s.customAccent });

@@ -316,7 +316,7 @@
   box-shadow: 0 0 16px color-mix(in srgb, var(--color-accent) 35%, transparent);
 }
 
-/* ================================ Looks ===================================
+/* ============================ Look and feel ===============================
    look.ts puts the style details on <html> as data attributes and CSS
    variables; these rules turn them into the look. Unlayered, so they win over
    Tailwind's utilities. */

@@ -44,7 +44,6 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   { id: "text-size", section: "appearance", label: "Text size", help: "Make everything in BrewLM bigger or smaller.", keywords: "zoom font size scale larger bigger smaller" },
   { id: "feel", section: "appearance", label: "Feel", help: "Corners, spacing, line spacing and reading width in one slider.", keywords: "compact roomy density" },
   { id: "match-system", section: "appearance", label: "Match system light and dark", help: "Switch between a light and a dark theme with your computer's appearance.", keywords: "dark mode light mode night automatic auto appearance" },
-  { id: "look", section: "appearance", label: "Look", help: "A complete style in one pick: colors, fonts, corners, spacing and chat style.", keywords: "preset style save import share" },
   { id: "theme", section: "appearance", label: "Theme", help: "The app's colors, light or dark.", keywords: "dark mode light mode night colors colour scheme palette" },
   { id: "custom-colors", section: "appearance", label: "Custom colors", help: "Background, text and accent colors for the Custom theme.", keywords: "colour hex accent background", fallback: "theme" },
   { id: "font", section: "appearance", label: "Interface font", help: "The font for menus, buttons and lists.", keywords: "typeface fonts", within: "look.fonts" },

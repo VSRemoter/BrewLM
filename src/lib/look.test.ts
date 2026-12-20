@@ -4,36 +4,16 @@ vi.mock("./db", () => ({ setSetting: vi.fn() }));
 vi.mock("../platform", () => ({ platform: { kind: "desktop", setAppIcon: vi.fn() } }));
 
 import {
-  BUILT_IN_LOOKS,
   DEFAULT_LOOK_PREFS,
   DEFAULT_STYLE,
-  decodeLook,
-  encodeLook,
   FEEL_STOPS,
   feelIndex,
-  lookFromSettings,
-  parseLook,
   parseLookPrefs,
-  parseMyLooks,
   sanitizeCss,
-  settingsForLook,
-  wearing,
-  type AppearanceSettings,
 } from "./look";
 import { APP_ICONS, iconSvgFor, parseAppIcon } from "./appIcon";
 import { isNotebookColor, notebookTintStyle } from "./notebookColors";
 import { COVER_STYLES } from "./covers";
-import { THEMES } from "./themes";
-import { FONTS } from "./fonts";
-
-const base: AppearanceSettings = {
-  theme: "brew",
-  font: "system",
-  customBg: "#0c0306",
-  customText: "#ff6b8f",
-  customAccent: "",
-  look: { ...DEFAULT_LOOK_PREFS },
-};
 
 describe("look prefs", () => {
   it("a fresh install looks like it always did", () => {
@@ -57,77 +37,16 @@ describe("look prefs", () => {
   it("survives garbage", () => {
     expect(parseLookPrefs("{not json")).toEqual(DEFAULT_LOOK_PREFS);
     expect(parseLookPrefs("[1,2]")).toEqual(DEFAULT_LOOK_PREFS);
-    expect(parseMyLooks("{oops")).toEqual([]);
   });
 });
 
-describe("built-in looks", () => {
-  it("use themes and fonts that exist, with unique ids", () => {
-    const ids = new Set<string>();
-    for (const l of BUILT_IN_LOOKS) {
-      expect(ids.has(l.id)).toBe(false);
-      ids.add(l.id);
-      expect(THEMES.some((t) => t.id === l.theme)).toBe(true);
-      expect(FONTS.some((f) => f.id === l.font)).toBe(true);
-      expect(parseLook(l)).toMatchObject({ theme: l.theme, font: l.font, shape: l.shape, chatStyle: l.chatStyle });
-    }
-  });
-
-  it("House Blend is what a fresh install wears", () => {
-    expect(wearing(BUILT_IN_LOOKS[0], base)).toBe(true);
-    expect(BUILT_IN_LOOKS.slice(1).some((l) => wearing(l, base))).toBe(false);
-  });
-});
-
-describe("wearing a look", () => {
-  it("puts every detail on", () => {
-    const espresso = BUILT_IN_LOOKS.find((l) => l.id === "espresso")!;
-    const next = { ...base, ...settingsForLook(espresso, base) } as AppearanceSettings;
-    expect(next.theme).toBe("copper");
-    expect(next.look.lookId).toBe("espresso");
-    expect(wearing(espresso, next)).toBe(true);
-  });
-
-  it("fills the dark slot when matching the system", () => {
-    const s = { ...base, look: { ...base.look, matchSystem: true, darkTheme: "copper" } };
-    const night = BUILT_IN_LOOKS.find((l) => l.id === "nightshift")!;
-    const p = settingsForLook(night, s);
-    expect(p.theme).toBeUndefined();
-    expect(p.look?.darkTheme).toBe("midnight");
-  });
-
-  it("brings Custom Blend's colors along", () => {
-    const s = { ...base, theme: "custom", customBg: "#101820", customText: "#fee715" };
-    const mine = lookFromSettings(s, "  Bumblebee  ");
-    expect(mine.name).toBe("Bumblebee");
-    expect(mine.custom).toEqual({ bg: "#101820", text: "#fee715", accent: "" });
-    const p = settingsForLook(mine, base);
-    expect(p).toMatchObject({ theme: "custom", customBg: "#101820", customText: "#fee715" });
-  });
-});
-
-describe("share codes", () => {
-  it("round-trip a look", () => {
-    const mine = lookFromSettings({ ...base, look: { ...base.look, shape: "round", chatStyle: "transcript" } }, "Mine ☕");
-    const code = encodeLook(mine);
-    expect(code.startsWith("BREWLOOK1.")).toBe(true);
-    const back = decodeLook(`Here you go: ${code} enjoy`);
-    expect(back).toMatchObject({ name: "Mine ☕", theme: "brew", shape: "round", chatStyle: "transcript" });
-    expect(back?.id).not.toBe(mine.id);
-  });
-
-  it("never carries custom CSS or accessibility choices", () => {
-    const code = encodeLook(lookFromSettings({ ...base, look: { ...base.look, customCss: "body{}", contrast: true } }, "x"));
-    const json = atob(code.slice("BREWLOOK1.".length).replace(/-/g, "+").replace(/_/g, "/"));
-    expect(json).not.toContain("customCss");
-    expect(json).not.toContain("contrast");
-  });
-
-  it("refuses codes that aren't looks", () => {
-    expect(decodeLook("hello")).toBeNull();
-    expect(decodeLook("BREWLOOK1.!!!")).toBeNull();
-    expect(decodeLook(`BREWLOOK1.${btoa(JSON.stringify({ name: "x", theme: "nope" }))}`)).toBeNull();
-    expect(decodeLook(`BREWLOOK1.${btoa(JSON.stringify({ name: "x", theme: "custom", custom: { bg: "red" } }))}`)).toBeNull();
+describe("settings from versions with Looks", () => {
+  it("keep every detail the picked Look set", () => {
+    const p = parseLookPrefs(
+      JSON.stringify({ ...DEFAULT_STYLE, lookId: "study", leading: "airy", readFont: "serif", chatStyle: "transcript", codeTheme: "sepia" })
+    );
+    expect(p).toMatchObject({ leading: "airy", readFont: "serif", chatStyle: "transcript", codeTheme: "sepia" });
+    expect(p).not.toHaveProperty("lookId");
   });
 });
 

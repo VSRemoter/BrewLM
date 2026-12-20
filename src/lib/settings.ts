@@ -6,7 +6,7 @@ import { isEmbeddingModel, listLocalModels, LOCAL_TTS_VOICES, parseLocalContext 
 import { DEFAULT_THEME, RETIRED_THEMES, THEMES } from "./themes";
 import { normalizeHex } from "./color";
 import { DEFAULT_CUSTOM_BG, DEFAULT_CUSTOM_TEXT } from "./customTheme";
-import { parseLookPrefs, parseMyLooks } from "./look";
+import { parseLookPrefs } from "./look";
 import { parseAppIcon } from "./appIcon";
 import { parseQuotes, serializeQuotes } from "./quotes";
 import type {
@@ -319,7 +319,6 @@ const SERIALIZERS: { [K in keyof Settings]: (s: Settings) => string } = {
   agentStudio: (s) => (s.agentStudio ? "1" : "0"),
   animateBackgrounds: (s) => (s.animateBackgrounds ? "1" : "0"),
   look: (s) => JSON.stringify(s.look),
-  myLooks: (s) => JSON.stringify(s.myLooks ?? []),
   appIcon: (s) => s.appIcon,
   chatQuotes: (s) => serializeQuotes(s.chatQuotes),
   showChatQuotes: (s) => (s.showChatQuotes ? "1" : "0"),
@@ -342,7 +341,7 @@ export async function loadSettings(): Promise<Settings> {
     localSttBaseUrl, localSttKey, localSttModel, searchService, searxngUrl, braveKey, tavilyKey,
     imageRunsOn, localImageBaseUrl, localImageKey, localImageModel, localImageApi,
     localSttEngine, builtinWhisperModel, localEmbedBaseUrl, localEmbedKey, localVisionBaseUrl, localVisionKey, localImageWorkflow, localTtsEngine,
-    animateBackgrounds, look, myLooks, appIcon, agentTools, agentStudio, chatQuotes, showChatQuotes,
+    animateBackgrounds, look, appIcon, agentTools, agentStudio, chatQuotes, showChatQuotes,
     figureReading, keepOriginalAudio, liveModel, liveVoice,
   ] = await Promise.all([
     getSetting("openrouterKey"),
@@ -414,7 +413,6 @@ export async function loadSettings(): Promise<Settings> {
     getSetting("localTtsEngine"),
     getSetting("animateBackgrounds"),
     getSetting("look"),
-    getSetting("myLooks"),
     getSetting("appIcon"),
     getSetting("agentTools"),
     getSetting("agentStudio"),
@@ -550,7 +548,6 @@ export async function loadSettings(): Promise<Settings> {
     // Missing key → moving backgrounds play.
     animateBackgrounds: animateBackgrounds !== "0",
     look: parseLookPrefs(look),
-    myLooks: parseMyLooks(myLooks),
     appIcon: parseAppIcon(appIcon),
     chatQuotes: parseQuotes(chatQuotes),
     // Missing key → on: new chats show a quote, as they always have.
