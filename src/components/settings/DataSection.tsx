@@ -3,10 +3,10 @@ import { useEffect, useState } from "react";
 import {
   dbFilePath,
   exportBackup,
-  factoryReset,
   importBackup,
   revealDataFolder,
 } from "../../lib/backup";
+import { eraseDevice } from "../../lib/eraseDevice";
 import type { Settings } from "../../lib/types";
 import { platform } from "../../platform";
 import { GhostButton, Modal, Segmented } from "../ui";
@@ -26,6 +26,8 @@ export default function DataSection({
   const [importOpen, setImportOpen] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [resetOpen, setResetOpen] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
 
   // The database file and zip backups live on the desktop; the web build keeps its data in the browser.
   const desktop = platform.kind === "desktop";
@@ -234,7 +236,7 @@ export default function DataSection({
 
       {/* Factory reset confirm */}
       {resetOpen && (
-        <Modal title="Factory reset?" onClose={() => setResetOpen(false)}>
+        <Modal title="Factory reset?" onClose={() => !resetting && setResetOpen(false)}>
           <p className="text-[13px] leading-relaxed text-ink-2">
             This erases <b>all BrewLM data on this machine</b> — every notebook, source, chat,
             studio output, paired device, usage stat, and setting (including API keys).
@@ -243,14 +245,25 @@ export default function DataSection({
             The app restarts fresh, as if just installed. This can't be undone.
           </p>
           <div className="mt-4 flex justify-end gap-2">
-            <GhostButton onClick={() => setResetOpen(false)}>Cancel</GhostButton>
+            <GhostButton onClick={() => setResetOpen(false)} disabled={resetting}>
+              Cancel
+            </GhostButton>
             <button
-              onClick={() => void factoryReset()}
-              className="rounded-full border border-danger-edge bg-danger-bg px-4 py-2 text-[13px] font-medium text-danger transition-opacity hover:opacity-85"
+              onClick={() => {
+                setResetting(true);
+                setResetError(null);
+                eraseDevice({ signOut: false }).catch((e) => {
+                  setResetError(e instanceof Error ? e.message : String(e));
+                  setResetting(false);
+                });
+              }}
+              disabled={resetting}
+              className="rounded-full border border-danger-edge bg-danger-bg px-4 py-2 text-[13px] font-medium text-danger transition-opacity hover:opacity-85 disabled:opacity-40"
             >
-              Erase everything
+              {resetting ? "Erasing…" : "Erase everything"}
             </button>
           </div>
+          {resetError && <p className="mt-3 text-[12.5px] text-danger">{resetError}</p>}
         </Modal>
       )}
     </div>

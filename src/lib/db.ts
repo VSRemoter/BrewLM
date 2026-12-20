@@ -389,6 +389,8 @@ async function ensureSyncTracking(db: SqlDb): Promise<void> {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     )`);
+  // Erasing this device (clearAllData) cut short would leave tracking switched off.
+  await db.execute("DELETE FROM sync_state WHERE key = 'applying'");
   await db.execute("INSERT OR IGNORE INTO sync_state (key, value) VALUES ('device_id', $1)", [uid()]);
   // Rows too big for the change log are uploaded as a file of their own: which
   // file each one's current server record uses, so a storage sweep keeps it.
@@ -1483,35 +1485,28 @@ export async function closeDb(): Promise<void> {
   await d.close();
 }
 
-/** Factory reset: wipe every row from every table (schema and file stay), and every media file. */
+/** Tables that say what synced and what's waiting to, cleared first when erasing. */
+const SYNC_TABLES = ["sync_outbox", "sync_meta", "sync_state"];
+
+/**
+ * Erase this device: every row of every table (schema and file stay), and
+ * every media file. Stop sync first (haltSync in sync.ts).
+ *
+ * The synced copies in the account must survive this, even if the app is
+ * closed halfway. So the sync tables go first (without them, the next launch
+ * pulls everything again instead of sending anything), and the triggers are
+ * silenced, so no deletion is ever queued. Silencing also lifts the guards on
+ * notebooks opened from a shared link, which would refuse to be erased.
+ */
 export async function clearAllData(): Promise<void> {
   const d = await getDb();
-  for (const t of [
-    "messages",
-    "chats",
-    "sources",
-    "source_chunks",
-    "artifacts",
-    "notebooks",
-    "folders",
-    "devices",
-    "jobs",
-    "activity",
-    "usage_events",
-    "images",
-    "settings",
-    // Last: the deletes above leave tombstones. A fresh device id and
-    // backfill are created on the next launch.
-    "sync_meta",
-    "sync_outbox",
-    "sync_state",
-    "sync_record_blobs",
-    "sync_local",
-    "sync_local_gone",
-    "sync_held",
-  ]) {
-    await d.execute(`DELETE FROM ${t}`);
-  }
+  for (const t of SYNC_TABLES) await d.execute(`DELETE FROM ${t}`);
+  await d.execute("INSERT INTO sync_state (key, value) VALUES ('applying', '1')");
+  const tables = await d.select<{ name: string }[]>(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'"
+  );
+  for (const { name } of tables) if (!SYNC_TABLES.includes(name)) await d.execute(`DELETE FROM "${name}"`);
+  for (const t of SYNC_TABLES) await d.execute(`DELETE FROM ${t}`);
   await gcBlobs([], 0);
 }
 

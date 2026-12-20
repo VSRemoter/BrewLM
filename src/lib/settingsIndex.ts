@@ -164,7 +164,7 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   { id: "sync-new-notebooks", section: "sync", label: "Sync new notebooks", help: "Whether new notebooks sync or stay on this device.", keywords: "local only this device" },
   { id: "sync-password", section: "sync", label: "Sync password", help: "Change it on every device at once.", keywords: "change password encryption" },
   { id: "sync-recovery-key", section: "sync", label: "Recovery key", help: "Make a new recovery key; the old one stops working.", keywords: "lost forgot password" },
-  { id: "sync-sign-out", section: "sync", label: "Sign out", help: "Stop syncing here. Your notebooks stay on this device.", keywords: "log out logout disconnect" },
+  { id: "sync-sign-out", section: "sync", label: "Sign out", help: "Stop syncing here, and keep or remove what's on this device.", keywords: "log out logout disconnect remove erase wipe" },
 
   // Sharing
   { id: "shared-links", section: "sharing", label: "Shared links", help: "Read-only links to your notebooks: see, update or stop them.", keywords: "share link public publish" },

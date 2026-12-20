@@ -29,7 +29,6 @@ import {
   setSyncApiKeys,
   setUpSync,
   type SignIn,
-  signOutOfSync,
   startDeviceLink,
   startSignIn,
   type SyncStatus,
@@ -45,6 +44,7 @@ import { confirmAction } from "../ConfirmDialog";
 import { BrewLmAiStatusRow } from "./BrewLmAi";
 import { takePlanPicker } from "../../lib/settingsNav";
 import SyncFitDialog from "../SyncFitDialog";
+import SignOutDialog from "./SignOutDialog";
 
 /** What to call the device this runs on ("this computer" / "this device"). */
 const HERE = platform.kind === "desktop" ? "computer" : "device";
@@ -891,7 +891,7 @@ function UnlockCard() {
   );
 }
 
-function OnCard({ status }: { status: SyncStatus }) {
+function OnCard({ status, onSignOut }: { status: SyncStatus; onSignOut: () => void }) {
   const [changing, setChanging] = useState(false);
   const [pw, setPw] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -998,10 +998,10 @@ function OnCard({ status }: { status: SyncStatus }) {
         <Row
           setting="sync-sign-out"
           label={`Sign out on this ${HERE}`}
-          desc={`Stops syncing here and forgets the key${status.account ? `, and signs this ${HERE} out of your account` : ""}. Your notebooks stay on this ${HERE}.`}
+          desc={`Stops syncing here and forgets the key${status.account ? `, and signs this ${HERE} out of your account` : ""}. You choose whether your notebooks stay on this ${HERE}.`}
         >
-          <GhostButton onClick={() => void run("signout", signOutOfSync)} disabled={busy !== null}>
-            Sign out
+          <GhostButton onClick={onSignOut} disabled={busy !== null}>
+            Sign out…
           </GhostButton>
         </Row>
       </Card>
@@ -1032,6 +1032,8 @@ function OnCard({ status }: { status: SyncStatus }) {
 
 export default function SyncSection() {
   const status = useSyncStatus();
+  // Held here: signing out replaces the card that opened it.
+  const [signingOut, setSigningOut] = useState(false);
   // Fresh plan and storage figures whenever the section is opened.
   useEffect(() => void refreshAccount().catch(() => {}), []);
   return (
@@ -1044,7 +1046,8 @@ export default function SyncSection() {
       {status.account && <AccountCard account={status.account} />}
       {status.state === "setup" && <SetUpCard />}
       {status.state === "locked" && <UnlockCard />}
-      {status.state === "on" && <OnCard status={status} />}
+      {status.state === "on" && <OnCard status={status} onSignOut={() => setSigningOut(true)} />}
+      {signingOut && <SignOutDialog here={HERE} onClose={() => setSigningOut(false)} />}
       {status.state !== "on" && status.error && <Footnote>{status.error}</Footnote>}
       <Footnote>
         Your sync password never leaves this device. If you lose both it and your recovery key, the synced copy can't be

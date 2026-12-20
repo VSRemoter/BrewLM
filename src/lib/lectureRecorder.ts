@@ -405,6 +405,16 @@ export async function forgetRecording(id: string): Promise<void> {
   await idb.deleteSession(id);
 }
 
+/** Recordings that were cut off and never added to a notebook. */
+export async function unsavedRecordings(): Promise<number> {
+  return (await idb.sessions()).length;
+}
+
+/** Erasing this device: forget every recording kept for recovery. */
+export async function forgetAllRecordings(): Promise<void> {
+  for (const s of await idb.sessions()) await idb.deleteSession(s.id);
+}
+
 /* -------------------------------- IndexedDB -------------------------------- */
 
 const idb = (() => {

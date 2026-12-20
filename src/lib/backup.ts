@@ -13,7 +13,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { readFile, writeFile } from "@tauri-apps/plugin-fs";
 import { appDataDir, join } from "@tauri-apps/api/path";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { checkpointWal, clearAllData, closeDb } from "./db";
+import { checkpointWal, closeDb } from "./db";
 
 export async function dbFilePath(): Promise<string> {
   return join(await appDataDir(), "brewlm.db");
@@ -81,10 +81,4 @@ export async function importBackupFrom(picked: string): Promise<void> {
   // next getDb() simply reopens the untouched database.
   if (isZip) await invoke("backup_restore_zip", { src: picked });
   else await writeFile(path, bytes!);
-}
-
-/** Wipe every table (notebooks, sources, chats, studio, settings, usage), then reload. */
-export async function factoryReset(): Promise<void> {
-  await clearAllData();
-  window.location.reload();
 }

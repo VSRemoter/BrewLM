@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "brewlm"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "base64 0.22.1",
  "futures-util",

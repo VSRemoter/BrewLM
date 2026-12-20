@@ -340,7 +340,13 @@ function log(line: string, warn = false): void {
 
 /* --------------------------------- server -------------------------------- */
 
+/** Refuses to talk to the vault once this device is being erased (haltSync). */
+function refuseIfHalted(): void {
+  if (halted) throw new Error("Sync has stopped on this device.");
+}
+
 async function api<T>(cfg: SyncConfig, path: string, body?: unknown, method?: string): Promise<T> {
+  refuseIfHalted();
   const res = await platform.fetch(`${cfg.url.replace(/\/$/, "")}/v1/vaults/${cfg.vault}/${path}`, {
     method: method ?? (body === undefined ? "GET" : "POST"),
     headers: { authorization: `Bearer ${cfg.token}`, "content-type": "application/json" },
@@ -371,6 +377,7 @@ function blobUrl(cfg: SyncConfig, id: string): string {
 }
 
 async function putRemoteBlob(cfg: SyncConfig, id: string, bytes: Uint8Array): Promise<void> {
+  refuseIfHalted();
   const res = await platform.fetch(blobUrl(cfg, id), {
     method: "PUT",
     headers: { authorization: `Bearer ${cfg.token}`, "content-type": "application/octet-stream" },
@@ -397,6 +404,7 @@ function noteUsage(usedBytes: number | undefined): void {
 
 /** The blob's bytes, or null if the server doesn't have it (yet). */
 async function getRemoteBlob(cfg: SyncConfig, id: string): Promise<Uint8Array | null> {
+  refuseIfHalted();
   const res = await platform.fetch(blobUrl(cfg, id), {
     headers: { authorization: `Bearer ${cfg.token}` },
     connectTimeout: 15000,
@@ -1043,6 +1051,9 @@ export const syncTesting = {
   pull,
   newClock: (device: string) => new Clock(device),
   isStorageFull: () => full.at > 0,
+  /** Stand in for a cycle under way, and lift a halt again. */
+  setRunning: (p: Promise<void> | null) => (running = p),
+  unhalt: () => (halted = false),
   resetFull: async () => {
     full.at = 1;
     await clearFull();
@@ -1387,6 +1398,10 @@ let vault: { raw: Uint8Array; keys: VaultKeys } | null = null;
 /** Each start of the loop gets a number; an older loop stops when it sees a newer one. */
 let generation = 0;
 let stopped = false;
+/** The sync cycle under way, if any (haltSync waits for it). */
+let running: Promise<void> | null = null;
+/** This device is being erased: nothing more is sent to the vault or fetched from it. */
+let halted = false;
 
 // Dev: hot-swapping this module would leave views subscribed to the old copy
 // while a new loop starts, so stop the old loop and reload the whole page.
@@ -1435,7 +1450,7 @@ function loop(): void {
     if (stopped || gen !== generation) return; // signed out, or restarted with another vault
     const due = wakeSoon || Date.now() - pulledAt >= PULL_MS || (await somethingToSend().catch(() => false));
     if (!due) {
-      setTimeout(cycle, TICK_MS);
+      setTimeout(tick, TICK_MS);
       return;
     }
     wakeSoon = false;
@@ -1476,9 +1491,53 @@ function loop(): void {
       if (account && msg.includes("HTTP 401")) await forgetAccount("signed-out");
     }
     announceChanges(changed);
-    setTimeout(cycle, delay);
+    setTimeout(tick, delay);
   };
-  void cycle();
+  const tick = () => {
+    const p: Promise<void> = cycle().finally(() => {
+      if (running === p) running = null;
+    });
+    running = p;
+  };
+  tick();
+}
+
+/** How long erasing waits for a sync cycle to finish before giving up. */
+const HALT_WAIT_MS = 30_000;
+
+/**
+ * Stop syncing before this device is erased, and wait until the cycle under
+ * way has ended. Without this, a cycle could take the erased rows for
+ * deletions and send those to the account, or tell the server that none of
+ * its files are used any more. Throws, with sync going again, when the cycle
+ * doesn't end in time: then nothing may be erased.
+ */
+export async function haltSync(waitMs = HALT_WAIT_MS): Promise<void> {
+  halted = true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const ended = await Promise.race([
+    Promise.allSettled([running, ...fetching.values()]).then(() => true),
+    new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), waitMs))),
+  ]);
+  clearTimeout(timer);
+  if (!ended) {
+    halted = false; // the loop carries on
+    throw new Error("Sync is still finishing something, so nothing was removed. Try again in a moment.");
+  }
+  generation += 1; // no further cycles
+}
+
+/**
+ * Whether this device has changes or files the account may not have yet.
+ * Errs on the side of yes: before the first full look at the files, or when
+ * something is too large or waiting for space.
+ */
+export async function hasUnsynced(): Promise<boolean> {
+  if (!media.scanned || media.tooLarge.size > 0 || oversized.size > 0) return true;
+  for (const n of media.toUpload) if (!media.onServer.has(n)) return true;
+  const syncKeys = (await getState("sync_api_keys")) !== "0";
+  const rows = await (await getDb()).select<{ tbl: string; row_id: string }[]>("SELECT tbl, row_id FROM sync_outbox");
+  return rows.some((r) => r.tbl !== "settings" || syncsSetting(r.row_id, syncKeys));
 }
 
 /** Keep the unlocked vault key on this install and start syncing. */
