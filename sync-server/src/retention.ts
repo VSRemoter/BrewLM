@@ -83,7 +83,10 @@ export async function retentionSweep(env: Env, now = Date.now()): Promise<{ chec
   const out = { checked: 0, warned: 0, deleted: 0 };
   const days = deleteAfterDays(env);
   if (!days) return out;
-  const lapsed = `CASE WHEN s.user_id IS NULL THEN u.trial_ends_at ELSE coalesce(s.current_period_end, s.updated_at) END`;
+  // A plan that ended early (a refund) lapsed when it ended, not at the end of the period it had.
+  const live = `s.status IN (${PAYING.map((p) => `'${p}'`).join(", ")})`;
+  const lapsed = `CASE WHEN s.user_id IS NULL THEN u.trial_ends_at WHEN ${live} THEN coalesce(s.current_period_end, s.updated_at)
+    ELSE min(coalesce(s.current_period_end, s.updated_at), s.updated_at) END`;
   // Trial over, no plan that could still be live, and lapsed long enough to warn;
   // new to this sweep, lapsed again since, or due for another look.
   const { results } = await env.DB.prepare(

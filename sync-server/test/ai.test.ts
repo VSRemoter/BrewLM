@@ -130,8 +130,8 @@ describe("BrewLM AI keys", () => {
 
     expect(mine[0].limit).toBeCloseTo(AI_MONTHLY.pro, 4);
     const stored = await row(pro.id);
-    // Expires two days after its cycle.
-    expect(Date.parse(mine[0].expires_at)).toBe(stored!.cycle_end + 2 * 86_400_000);
+    // Expires a few days after its cycle.
+    expect(Date.parse(mine[0].expires_at)).toBe(stored!.cycle_end + 5 * 86_400_000);
 
     expect(stored?.key_hash).toBe(mine[0].hash);
     expect(stored?.key_enc).not.toContain(mine[0].key.slice(9));
@@ -170,7 +170,8 @@ describe("BrewLM AI keys", () => {
   });
 
   it("revokes the key when the plan lapses, and a resubscribe (a new payment) starts a fresh cycle", async () => {
-    const l = await account("lapse@example.com", "pro");
+    const l = await account("lapse@example.com");
+    await subscribe(l.id, "pro", "active", Date.now() + 15 * 86_400_000); // half-way through its month
     await getKey(l.session);
     const old = (await row(l.id))!;
     await setUsage(old.key_hash!, 1.25);
@@ -183,7 +184,7 @@ describe("BrewLM AI keys", () => {
     expect(lapsed.cap).toBeGreaterThanOrEqual(1.25); // never below what was spent
     expect(lapsed.key_hash).toBeNull();
 
-    const renews = Date.now() + 20 * 86_400_000;
+    const renews = addMonthsClamped(Date.now(), 1);
     await subscribe(l.id, "pro", "active", renews);
     const again = await getKey(l.session);
     expect(again.status).toBe(200);
@@ -245,6 +246,7 @@ describe("BrewLM AI keys", () => {
     expect(r.cap).toBeCloseTo(AI_MONTHLY.max * share, 2);
     expect(r.cap).toBeLessThan(AI_MONTHLY.max * 0.1);
     // The next cycle, once renewed, is a whole month again.
+    await subscribe(up.id, "max", "active", addMonthsClamped(renews, 1));
     const rolled = (await reconcile(env, up.id, renews + 3_600_000))!;
     expect(rolled.cap).toBe(AI_MONTHLY.max);
   });
@@ -280,6 +282,7 @@ describe("BrewLM AI keys", () => {
     await setUsage(old.key_hash!, 3);
 
     const later = old.cycle_end + 3_600_000;
+    await subscribe(r.id, "max", "active", addMonthsClamped(old.cycle_end, 1));
     const rolled = (await reconcile(env, r.id, later))!;
     expect(rolled.cycle_start).toBe(old.cycle_end);
     expect(rolled.cycle).not.toBe(old.cycle);
@@ -370,7 +373,7 @@ describe("BrewLM AI proxy", () => {
     expect(await send({ model: vision, provider: { order: ["x"] } })).toMatchObject({ model: vision, provider: { order: ["x"] } });
 
     const web = (extra = {}) => ({ id: "web", max_results: 5, ...extra });
-    expect((await send({ model: smart, plugins: [web(), { id: "file-parser" }] })).plugins).toEqual([web(AI_ROUTING.web), { id: "file-parser" }]);
+    expect((await send({ model: smart, plugins: [web()] })).plugins).toEqual([web(AI_ROUTING.web)]);
     expect((await send({ model: smart, plugins: [web({ engine: "exa" })] })).plugins).toEqual([web({ engine: "exa" })]);
     expect((await send({ model: smart })).plugins).toBeUndefined();
   });

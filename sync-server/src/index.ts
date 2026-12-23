@@ -190,6 +190,8 @@ async function accountRoutes(req: Request, env: Env, path: string): Promise<Resp
   if (!user) return fail(401, "unauthorized");
   const limited = await overLimit(env, user);
   if (limited) return fail(429, limited);
+  // Each of these calls Polar, whose own limit everyone shares.
+  if (path.startsWith("/v1/billing/") && !(await env.BILLING_RATE.limit({ key: user.id })).success) return fail(429, SLOW_DOWN);
   if (path === "/v1/auth/session" && req.method === "DELETE") return signOut(env, bearer(req));
   if (path === "/v1/me" && req.method === "GET") return me(env, user);
   if (path === "/v1/billing/checkout" && req.method === "POST") return checkout(req, env, user);
@@ -368,7 +370,7 @@ async function route(req: Request, env: Env, ctx?: ExecutionContext): Promise<Re
   if (syncAdmin) return syncAdmin;
   const billingAdmin = await billingAdminRoutes(req, env, url.pathname);
   if (billingAdmin) return billingAdmin;
-  const ai = await aiRoutes(req, env, url.pathname);
+  const ai = await aiRoutes(req, env, url.pathname, ctx);
   if (ai) return ai;
   if (url.pathname === "/v1/fetch") {
     if (req.method !== "POST") return fetchFail(405, "method not allowed");

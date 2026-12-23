@@ -124,6 +124,26 @@ export const AI_ESTIMATES = {
   images: 0.01, // Recraft V4.1 Flash, $0.007
 } as const;
 
+/**
+ * Rough prices in US dollars, on the high side (chat ones checked 2026-12-22), for what a request could
+ * cost at most while it runs (aiSlots.ts). Never billed or shown. Add a model here when the config gets one.
+ */
+export const AI_PRICES = {
+  /** Per million tokens read and written. */
+  chatPerM: {
+    "z-ai/glm-5.3-flash": { in: 0.1, out: 0.3 },
+    "deepseek/deepseek-v4.1-flash-1214": { in: 0.1, out: 0.5 },
+    "meta/muse-ember": { in: 0.1, out: 0.5 },
+    "google/gemini-3.5-flash-lite": { in: 0.3, out: 2.5 },
+  } as Record<string, { in: number; out: number }>,
+  chatOther: { in: 0.3, out: 2.5 },
+  search: 0.02,
+  image: 0.01,
+  speechPerMChars: 4,
+  embeddingPerM: 0.02,
+  transcriptionHour: 0.04,
+} as const;
+
 /** Monthly AI allowance per plan, in dollars of OpenRouter credit (pro = AI Tall, max = AI Latte). */
 export const AI_MONTHLY: Record<string, number> = { pro: 4, max: 7 };
 /** During a plan's (card-backed) Polar trial, whatever the plan. */

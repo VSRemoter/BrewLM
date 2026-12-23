@@ -24,7 +24,7 @@
  * - Cancelling and the refund button are in refunds.ts; payment disputes,
  *   which block the account, in disputes.ts.
  */
-import { applyTopup, monthlyAllowance, planSpentSince, reconcile, refundPlanOrder, refundTopup } from "./ai";
+import { applyTopup, monthlyAllowance, planSpentSince, reconcile, refundPlanOrder, refundTopup, renewalPaid, type Renewal } from "./ai";
 import { AI_TOPUP_CREDIT, AI_TOPUP_PRICE, AI_TOPUP_WAIT_DAYS, AI_TOPUPS_PER_MONTH } from "./aiConfig";
 import { BLOCKED_MESSAGE, isBlocked, purchasesBlocked, PURCHASES_BLOCKED_MESSAGE } from "./aiGuard";
 import { isAdmin, page, type User } from "./auth";
@@ -47,7 +47,10 @@ export const LIMITS: Record<Plan, number> = {
   max: 50 * GB,
   none: 10 * GB,
 };
-/** Polar keeps retrying a failed renewal for a while; don't cut sync off meanwhile. */
+/**
+ * Polar keeps retrying a failed renewal for a while; don't cut sync off at once. Counted from the
+ * first failure (Polar moves the period on before it charges), or from a period that ended without word.
+ */
 const GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const PAYING = new Set(["active", "trialing", "past_due"]);
 
@@ -76,17 +79,23 @@ interface SubscriptionRow {
   current_period_end: number | null;
   cancel_at_period_end: number;
   product_id: string | null;
+  updated_at: number;
+  past_due_since: number | null;
 }
+
+/** Where a subscription's payments stand (subscription_billing), joined to its row `s`. */
+const BILLING = "LEFT JOIN subscription_billing b ON b.polar_subscription_id = s.polar_subscription_id";
 
 export async function entitlement(env: Env, user: User): Promise<Entitlement> {
   const now = Date.now();
   const sub = await env.DB.prepare(
-    "SELECT plan, status, current_period_end, cancel_at_period_end, product_id FROM subscriptions WHERE user_id = ?"
+    `SELECT s.plan, s.status, s.current_period_end, s.cancel_at_period_end, s.product_id, s.updated_at, b.past_due_since
+     FROM subscriptions s ${BILLING} WHERE s.user_id = ?`
   )
     .bind(user.id)
     .first<SubscriptionRow>();
   const base = { trialEndsAt: user.trial_ends_at, periodEnd: null, cancelAtPeriodEnd: false, interval: null };
-  if (sub && PAYING.has(sub.status) && (sub.current_period_end === null || sub.current_period_end + GRACE_MS > now))
+  if (sub && isLive(sub, now))
     return {
       ...base,
       plan: sub.plan,
@@ -127,10 +136,12 @@ const isInterval = (i: string): i is Interval => i === "month" || i === "year";
 /** The account's subscription when it still counts (so a second one would double-bill). */
 async function liveSubscription(env: Env, userId: string) {
   const sub = await env.DB.prepare(
-    "SELECT polar_subscription_id, plan, status, current_period_end, cancel_at_period_end FROM subscriptions WHERE user_id = ?"
+    `SELECT s.polar_subscription_id, s.plan, s.status, s.current_period_end, s.cancel_at_period_end, s.product_id, s.updated_at,
+       b.past_due_since, b.started_at, b.period_start, b.paid_at
+     FROM subscriptions s ${BILLING} WHERE s.user_id = ?`
   )
     .bind(userId)
-    .first<SubscriptionRow & { polar_subscription_id: string }>();
+    .first<SubscriptionRow & Renewal & { polar_subscription_id: string }>();
   return sub && PAYING.has(sub.status) ? sub : null;
 }
 
@@ -195,7 +206,10 @@ export async function checkout(req: Request, env: Env, user: User): Promise<Resp
     if (!isPaidPlan(plan) || !isInterval(interval)) return json({ error: "bad plan" }, 400);
     if (isAiPlan(plan) && !aiForSale(env, user)) return json({ error: NOT_FOR_SALE }, 403);
     if (isAiPlan(plan) && (await isBlocked(env, user.id))) return json({ error: BLOCKED_MESSAGE }, 403);
-    if (await liveSubscription(env, user.id))
+    const sub = await liveSubscription(env, user.id);
+    // A payment that failed: Polar's page is where the card is changed and the payment made.
+    if (sub?.status === "past_due") return portal(env, user);
+    if (sub)
       return json({ error: "You already have a plan. Change it instead of buying a second one.", change: true }, 409);
     product = productFor(env, plan, interval);
   }
@@ -234,6 +248,10 @@ export async function changePlan(req: Request, env: Env, user: User): Promise<Re
   if (await purchasesBlocked(env, user.id)) return json({ error: PURCHASES_BLOCKED_MESSAGE }, 403);
   const sub = await liveSubscription(env, user.id);
   if (!sub) return json({ error: "You don't have a plan to change. Choose one instead." }, 409);
+  // A change is priced as if the current period were paid, so that comes first.
+  if (sub.status === "past_due")
+    return json({ error: "Your last payment didn't go through. Update your card in Manage billing, then change your plan." }, 402);
+  if (!renewalPaid(sub, Date.now())) return json({ error: "Your renewal payment is still going through. Try again in an hour." }, 409);
   // Before launch, only early access (or someone already on an AI plan) may move to one.
   if (isAiPlan(plan) && !isAiPlan(sub.plan) && !aiForSale(env, user)) return json({ error: NOT_FOR_SALE }, 403);
   if (isAiPlan(plan) && !isAiPlan(sub.plan) && (await isBlocked(env, user.id))) return json({ error: BLOCKED_MESSAGE }, 403);
@@ -326,8 +344,10 @@ interface PolarSubscription {
   id: string;
   status: string;
   product_id: string;
+  current_period_start?: string | null;
   current_period_end: string | null;
   cancel_at_period_end: boolean;
+  past_due_at?: string | null;
   modified_at: string | null;
   created_at: string;
   metadata?: Record<string, unknown>;
@@ -339,6 +359,7 @@ interface PolarOrder {
   status: string;
   paid?: boolean;
   product_id: string | null;
+  subscription_id?: string | null;
   /** Cents, before tax. */
   net_amount: number;
   refunded_amount: number;
@@ -389,11 +410,46 @@ interface SubState {
   cancel_at_period_end: number;
   product_id: string | null;
   updated_at: number;
+  past_due_since: number | null;
 }
 
 /** Still paid for (or within the grace after its period, while Polar retries a renewal)? */
-const isLive = (s: Pick<SubState, "status" | "current_period_end">, now = Date.now()) =>
-  PAYING.has(s.status) && (s.current_period_end === null || s.current_period_end + GRACE_MS > now);
+function isLive(s: Pick<SubState, "status" | "current_period_end" | "updated_at" | "past_due_since">, now = Date.now()): boolean {
+  if (!PAYING.has(s.status)) return false;
+  if (s.status === "past_due" && (s.past_due_since ?? s.updated_at) + GRACE_MS <= now) return false;
+  return s.current_period_end === null || s.current_period_end + GRACE_MS > now;
+}
+
+const ms = (iso: string | null | undefined): number | null => (iso && Date.parse(iso)) || null;
+
+/** Keeps a subscription's period and failed payment (newest event wins). Returns when its payment first failed. */
+async function noteBilling(env: Env, sub: PolarSubscription, at: number): Promise<number | null> {
+  const failed = sub.status === "past_due" ? (ms(sub.past_due_at) ?? at) : null;
+  // A retry that fails too doesn't move the first failure.
+  await env.DB.prepare(
+    `INSERT INTO subscription_billing (polar_subscription_id, started_at, period_start, past_due_since, state_at) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (polar_subscription_id) DO UPDATE SET started_at = coalesce(excluded.started_at, started_at),
+       period_start = coalesce(excluded.period_start, period_start), state_at = excluded.state_at,
+       past_due_since = CASE WHEN excluded.past_due_since IS NULL THEN NULL ELSE min(excluded.past_due_since, coalesce(past_due_since, excluded.past_due_since)) END
+     WHERE excluded.state_at >= subscription_billing.state_at`
+  )
+    .bind(sub.id, ms(sub.created_at), ms(sub.current_period_start), failed, at)
+    .run();
+  const row = await env.DB.prepare("SELECT past_due_since FROM subscription_billing WHERE polar_subscription_id = ?")
+    .bind(sub.id)
+    .first<{ past_due_since: number | null }>();
+  return row?.past_due_since ?? null;
+}
+
+/** A plan's order was paid: its subscription is paid up to the period the order is in. */
+async function notePaid(env: Env, subscriptionId: string, orderedAt: number): Promise<void> {
+  await env.DB.prepare(
+    `INSERT INTO subscription_billing (polar_subscription_id, paid_at) VALUES (?, ?)
+     ON CONFLICT (polar_subscription_id) DO UPDATE SET paid_at = max(excluded.paid_at, coalesce(paid_at, 0))`
+  )
+    .bind(subscriptionId, orderedAt)
+    .run();
+}
 
 async function writeMain(env: Env, userId: string, s: SubState): Promise<void> {
   // Deliveries can arrive out of order: keep the most recently modified state.
@@ -459,6 +515,7 @@ async function subscriptionEvent(env: Env, sub: PolarSubscription): Promise<Resp
   if (!(await knownUser(env, userId))) return json({ ok: true, ignored: "unknown user" });
 
   const now = Date.now();
+  const updatedAt = ms(sub.modified_at ?? sub.created_at) ?? now;
   const incoming: SubState = {
     polar_subscription_id: sub.id,
     plan: product.plan,
@@ -466,10 +523,12 @@ async function subscriptionEvent(env: Env, sub: PolarSubscription): Promise<Resp
     current_period_end: sub.current_period_end ? Date.parse(sub.current_period_end) : null,
     cancel_at_period_end: sub.cancel_at_period_end ? 1 : 0,
     product_id: sub.product_id,
-    updated_at: Date.parse(sub.modified_at ?? sub.created_at) || now,
+    updated_at: updatedAt,
+    past_due_since: await noteBilling(env, sub, updatedAt),
   };
   const main = await env.DB.prepare(
-    "SELECT polar_subscription_id, plan, status, current_period_end, cancel_at_period_end, product_id, updated_at FROM subscriptions WHERE user_id = ?"
+    `SELECT s.polar_subscription_id, s.plan, s.status, s.current_period_end, s.cancel_at_period_end, s.product_id, s.updated_at, b.past_due_since
+     FROM subscriptions s ${BILLING} WHERE s.user_id = ?`
   )
     .bind(userId)
     .first<SubState>();
@@ -481,7 +540,8 @@ async function subscriptionEvent(env: Env, sub: PolarSubscription): Promise<Resp
     if (!isLive(incoming, now)) {
       // It ended: a still-paid extra subscription takes over.
       const { results } = await env.DB.prepare(
-        "SELECT polar_subscription_id, plan, status, current_period_end, cancel_at_period_end, product_id, updated_at FROM extra_subscriptions WHERE user_id = ?"
+        `SELECT s.polar_subscription_id, s.plan, s.status, s.current_period_end, s.cancel_at_period_end, s.product_id, s.updated_at, b.past_due_since
+         FROM extra_subscriptions s ${BILLING} WHERE s.user_id = ?`
       )
         .bind(userId)
         .all<SubState>();
@@ -524,12 +584,19 @@ async function orderEvent(env: Env, order: PolarOrder): Promise<Response> {
   if (planned) {
     const userId = userIdOf(order);
     if (!(await knownUser(env, userId))) return json({ ok: true, ignored: "unknown user" });
+    const orderedAt = ms(order.created_at) ?? Date.now();
+    if (paid && order.subscription_id) {
+      await notePaid(env, order.subscription_id, orderedAt);
+      // A renewal's AI starts now that it's paid (the hourly cron retries a failure).
+      if (isAiPlan(planned.plan) && !order.refunded_amount)
+        await reconcile(env, userId).catch((e) => console.error(`ai reconcile ${userId}: ${e instanceof Error ? e.message : String(e)}`));
+    }
     // Kept for refund quotes (each payment once; renewals are orders too).
     if (paid && order.net_amount > 0)
       await env.DB.prepare(
         "INSERT OR IGNORE INTO plan_orders (order_id, user_id, plan, interval, net_amount, paid_at) VALUES (?, ?, ?, ?, ?, ?)"
       )
-        .bind(order.id, userId, planned.plan, planned.interval, order.net_amount, (order.created_at && Date.parse(order.created_at)) || Date.now())
+        .bind(order.id, userId, planned.plan, planned.interval, order.net_amount, orderedAt)
         .run();
     if (isAiPlan(planned.plan) && order.refunded_amount > 0) {
       // A refunded Pro/Max payment takes back that share of this month's AI.

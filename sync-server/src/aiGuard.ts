@@ -124,13 +124,16 @@ export async function setPause(env: Env, pause: Pause | null, now = Date.now()):
 
 /* ---------------------------------- blocks -------------------------------- */
 
+/** Accounts at the same inbox as ?1 (auth.ts inboxOf), itself included: a block follows the person, not the spelling of their address. */
+const SAME_INBOX = "SELECT ?1 UNION SELECT u.id FROM users u JOIN users me ON me.inbox = u.inbox WHERE me.id = ?1";
+
 export async function isBlocked(env: Env, userId: string): Promise<boolean> {
-  return !!(await env.DB.prepare("SELECT 1 AS b FROM ai_blocks WHERE user_id = ?").bind(userId).first());
+  return !!(await env.DB.prepare(`SELECT 1 AS b FROM ai_blocks WHERE user_id IN (${SAME_INBOX})`).bind(userId).first());
 }
 
 /** Is the account stopped from buying anything at all (a payment dispute, disputes.ts)? */
 export async function purchasesBlocked(env: Env, userId: string): Promise<boolean> {
-  return !!(await env.DB.prepare("SELECT 1 AS b FROM ai_blocks WHERE user_id = ? AND purchases = 1").bind(userId).first());
+  return !!(await env.DB.prepare("SELECT 1 AS b FROM ai_blocks WHERE user_id IN (" + SAME_INBOX + ") AND purchases = 1").bind(userId).first());
 }
 
 export const PURCHASES_BLOCKED_MESSAGE =

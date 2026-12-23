@@ -337,6 +337,7 @@ describe("AI top-ups", () => {
     await setUsage(r.key_hash!, r.cap + 1); // the allowance and 1 of the top-up spent
 
     const next = r.cycle_end + 3_600_000;
+    await subscription(a.id, "prod-pro-m", "active", { current_period_end: new Date(r.cycle_end + 30 * 86_400_000).toISOString() });
     const rolled = (await reconcile(env, a.id, next))!;
     expect(rolled.cycle_start).toBe(r.cycle_end);
     expect(rolled.cap).toBe(AI_MONTHLY.pro);

@@ -300,7 +300,7 @@ describe("fixes from the third audit", () => {
     await fillFiles(name, 150_000, Date.now());
     const res = await vaultOf(name).sweep(name, 0, [], 1, Date.now());
     expect(res.ok && res.waiting).toBe(150_000);
-  });
+  }, 30_000); // slow when every test file runs at once
 
   it("keeps a pull under MAX_PULL_BYTES, always sending at least one record", async () => {
     const stub = vaultOf("meter-pull");

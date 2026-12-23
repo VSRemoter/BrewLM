@@ -93,6 +93,12 @@ account, so a new key only gets what's left. Top-ups (a one-time Polar
 product) add credit that carries over while the plan lasts. The hourly cron
 grants, revokes and rolls over; webhooks do it right away.
 
+A renewal's month starts when its order is paid (`subscription_billing`); until
+then the last month's leftover stays usable. While a payment has failed, AI
+waits and sync goes on for a week. Requests in progress are counted per account
+(src/aiSlots.ts), so many at once can't go far past what's left. The proxy takes
+web search and the app's own functions, not OpenRouter's other tools or add-ons.
+
 Requests go to the cheapest provider that's up, except where `AI_ROUTING`
 (src/aiConfig.ts) says otherwise: it sets the web search engine and, per
 model, a preferred provider or OpenRouter's half-price tier. A provider can be
@@ -237,8 +243,8 @@ pass their `SYNC_ALERT_*` var. Each email goes out once a day.
 
 A free trial is given once per inbox (Gmail dots and `+tags` don't make a new
 one) and gets no first-week allowance. Sign-in emails are limited per
-address, per IPv6 /64, and to 500 an hour for addresses without an account
-(existing accounts can't be locked out).
+address and per network (IPv6 /64), by the hour and the day, and in total for
+addresses without an account (src/auth.ts).
 
 #### The kill switch (killswitch/)
 

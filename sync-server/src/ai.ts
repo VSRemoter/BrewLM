@@ -15,6 +15,9 @@
  *   change adds or removes the difference for the rest of the cycle — never
  *   below what's already spent. Coming back after the plan ended (a new
  *   payment) starts a fresh cycle on the new billing day.
+ * - A renewal's cycle starts once the renewal is paid; until then the last
+ *   cycle goes on with what it has left. While a payment has failed (past_due)
+ *   AI waits, and the account carries on where it was when it's paid.
  * - Spending is tracked per account, not per key: a key revoked mid-month
  *   (plan lapsed, refund) carries what it spent, so a new key only gets what's
  *   left. Each key's OpenRouter limit = cap + top-ups − carried.
@@ -23,7 +26,7 @@
  *   the next month for as long as the plan lasts.
  * - A key lives for one cycle: the first request of a new cycle deletes it and
  *   the next AI request creates a fresh one.
- *   Keys also expire on OpenRouter two days after their cycle, as a backstop.
+ *   Keys also expire on OpenRouter a few days after their cycle, as a backstop.
  * - The slow start (AI_RAMP_* in aiConfig.ts): for the first week of an
  *   account's first paid plan, the plan's part of the allowance is held to a
  *   share of it (ramp_until); the rest unlocks after. Trials don't count.
@@ -39,14 +42,20 @@
 import { userForSession, type User } from "./auth";
 import { AI_CONFIG, AI_ESTIMATES, AI_MONTHLY, AI_RAMP_DAYS, AI_RAMP_SHARE, AI_ROUTING, AI_TOPUP_CREDIT, AI_TRIAL } from "./aiConfig";
 import { BLOCKED_MESSAGE, currentPause, isBlocked, PAUSED_MESSAGE } from "./aiGuard";
+import { enter, estimateCost, leave, MAX_REPLY_TOKENS, sweepSlots } from "./aiSlots";
 import { overLimit } from "./limits";
 import { createKey, deleteKey, getKey, openKey, OpenRouterError, openRouterConfigured, sealKey, updateKey, usd } from "./openrouter";
 
 const DAY = 86_400_000;
 /** A renewal's webhook can lag the period end a little; AI stays on meanwhile. */
 const PERIOD_GRACE_MS = DAY;
-/** Keys expire on OpenRouter this long after their cycle ends. */
-const KEY_EXPIRY_SLACK_MS = 2 * DAY;
+/**
+ * A renewal's allowance waits for its payment, at most this long while the plan stays active: a
+ * failed payment shows as past_due well before, so by then only its notice can be missing.
+ */
+const RENEWAL_WAIT_MS = 3 * DAY;
+/** Keys expire on OpenRouter this long after their cycle ends (later than any renewal waits). */
+const KEY_EXPIRY_SLACK_MS = RENEWAL_WAIT_MS + 2 * DAY;
 const AI_STATUSES = ["active", "trialing"];
 const CRON_BATCH = 50;
 const RAMP_MS = AI_RAMP_DAYS * DAY;
@@ -55,6 +64,8 @@ const RAMP_MS = AI_RAMP_DAYS * DAY;
  * whole month (the hourly cron may grant it a while after checkout; month lengths differ by days).
  */
 const FRESH_GRANT_MS = 3 * DAY;
+/** Two billing days this close are the same one: short months move a renewal by up to three days. */
+const SAME_DAY_MS = 4 * DAY;
 
 export interface AiAccount {
   user_id: string;
@@ -109,6 +120,23 @@ const cycleFields = (c: { start: number; end: number; label: string }) => ({ cyc
 
 /* ------------------------------- allowance -------------------------------- */
 
+/** What's known about a subscription's current period (subscription_billing; nulls = never told). */
+export interface Renewal {
+  started_at: number | null;
+  period_start: number | null;
+  paid_at: number | null;
+}
+
+/**
+ * Is the subscription's current period paid for? Its first one always is
+ * (Polar starts a subscription once it's paid). A renewal is once an order
+ * dated in it is, or when it has been active for RENEWAL_WAIT_MS.
+ */
+export function renewalPaid(r: Renewal, now: number): boolean {
+  if (r.period_start === null || (r.started_at !== null && r.period_start < r.started_at + DAY)) return true;
+  return (r.paid_at !== null && r.paid_at >= r.period_start - 5 * 60_000) || now >= r.period_start + RENEWAL_WAIT_MS;
+}
+
 /**
  * The account's monthly AI allowance by its subscription right now (0 = none),
  * and when it first had a paid AI plan (null = never; users.ai_paid_since).
@@ -117,19 +145,39 @@ export async function monthlyAllowance(
   env: Env,
   userId: string,
   now = Date.now()
-): Promise<{ monthly: number; plan: string | null; trial: boolean; paidSince: number | null; periodEnd: number | null }> {
+): Promise<{
+  monthly: number;
+  plan: string | null;
+  trial: boolean;
+  paidSince: number | null;
+  periodEnd: number | null;
+  /** The last payment failed and Polar is retrying it: no AI (monthly 0) until it's paid. */
+  pastDue: boolean;
+  /** The current period is a renewal whose payment hasn't been confirmed yet. */
+  renewing: boolean;
+}> {
   const sub = await env.DB.prepare(
-    `SELECT s.plan, s.status, s.current_period_end, u.ai_paid_since
-     FROM users u LEFT JOIN subscriptions s ON s.user_id = u.id WHERE u.id = ?`
+    `SELECT s.plan, s.status, s.current_period_end, u.ai_paid_since, b.started_at, b.period_start, b.paid_at
+     FROM users u LEFT JOIN subscriptions s ON s.user_id = u.id
+       LEFT JOIN subscription_billing b ON b.polar_subscription_id = s.polar_subscription_id WHERE u.id = ?`
   )
     .bind(userId)
-    .first<{ plan: string | null; status: string | null; current_period_end: number | null; ai_paid_since: number | null }>();
+    .first<{ plan: string | null; status: string | null; current_period_end: number | null; ai_paid_since: number | null } & Renewal>();
   const paidSince = sub?.ai_paid_since ?? null;
-  const none = { monthly: 0, plan: null, trial: false, paidSince, periodEnd: null };
-  if (!sub?.plan || !sub.status || !(sub.plan in AI_MONTHLY) || !AI_STATUSES.includes(sub.status)) return none;
+  const none = { monthly: 0, plan: null, trial: false, paidSince, periodEnd: null, pastDue: false, renewing: false };
+  if (!sub?.plan || !sub.status || !(sub.plan in AI_MONTHLY)) return none;
+  if (sub.status === "past_due") return { ...none, pastDue: true };
+  if (!AI_STATUSES.includes(sub.status)) return none;
   if (sub.current_period_end !== null && sub.current_period_end + PERIOD_GRACE_MS < now) return none;
   const trial = sub.status === "trialing";
-  return { monthly: trial ? AI_TRIAL : AI_MONTHLY[sub.plan], plan: sub.plan, trial, paidSince, periodEnd: sub.current_period_end };
+  return {
+    ...none,
+    monthly: trial ? AI_TRIAL : AI_MONTHLY[sub.plan],
+    plan: sub.plan,
+    trial,
+    periodEnd: sub.current_period_end,
+    renewing: !renewalPaid(sub, now),
+  };
 }
 
 /** Notes the account's first paid AI plan (once). */
@@ -172,8 +220,14 @@ const keyLimit = (row: Limits) => usd(Math.max(0, planPart(row) + row.topup - ro
  */
 export async function reconcile(env: Env, userId: string, now = Date.now()): Promise<AiAccount | null> {
   for (let attempt = 0; attempt < 4; attempt++) {
-    const { monthly, trial, paidSince, periodEnd } = await monthlyAllowance(env, userId, now);
+    const { monthly, trial, paidSince, periodEnd, pastDue, renewing } = await monthlyAllowance(env, userId, now);
     const row = await load(env, userId);
+    if (pastDue) {
+      // Nothing changes until the payment goes through or the plan ends. The key goes, its spending counted.
+      if (!row) return null;
+      if (row.key_hash && !(await retireKey(env, row, now))) continue;
+      return { ...((await load(env, userId)) ?? row), monthly: 0 };
+    }
     // The account's first paid plan starts slow; a slow start ends by itself.
     const firstPaid = monthly > 0 && !trial && paidSince === null;
     const ramp = (current: number | null) => (firstPaid ? now + RAMP_MS : current !== null && current > now ? current : null);
@@ -201,36 +255,50 @@ export async function reconcile(env: Env, userId: string, now = Date.now()): Pro
       continue; // someone else created it first
     }
 
-    // Back after the plan ended with a new payment (the renewal date moved): a
-    // fresh cycle from the new billing day. Back within the same billing period
-    // (a failed payment that went through, a switch away and back) carries on
-    // with this cycle and what it already spent.
-    const restarted = row.monthly <= 0 && monthly > 0 && (row.anchor === null || Math.abs(billingDay - row.anchor) > DAY);
+    // The renewal isn't through yet: the finished cycle's leftover lasts until it is.
+    if (now >= row.cycle_end && monthly > 0 && ((periodEnd !== null && periodEnd <= now) || renewing)) return row;
+
+    // Back after the plan ended, on another billing month: a fresh cycle on the
+    // new billing day. Back within the same one (a switch away and back)
+    // carries on with this cycle and what it already spent.
+    const billed = cycleAround(billingDay, now);
+    const restarted = row.monthly <= 0 && monthly > 0 && (row.anchor === null || Math.abs(billed.start - row.cycle_start) > DAY);
     if (now >= row.cycle_end || restarted) {
       // A new cycle: the old key retires with its cycle, and spending starts
       // over. Unused top-up credit (spent after the allowance) carries over.
       let spent = row.carried;
       if (row.key_hash) {
         spent += (await getKey(env, row.key_hash))?.usage ?? 0;
-        await deleteKey(env, row.key_hash);
       }
+      // Once the row no longer names it: a write that loses a race reads the spending again.
+      const dropKey = async () => {
+        if (row.key_hash) await deleteKey(env, row.key_hash);
+      };
       // The finished cycle, for refund quotes (the plan's allowance is spent before top-ups).
       await env.DB.prepare("INSERT OR REPLACE INTO ai_spend (user_id, cycle, plan_spent, spent, ends_at) VALUES (?, ?, ?, ?, ?)")
         .bind(userId, row.cycle, usd(Math.min(spent, row.cap)), usd(spent), Math.min(now, row.cycle_end))
         .run();
       if (monthly <= 0) {
         const del = await env.DB.prepare("DELETE FROM ai_accounts WHERE user_id = ? AND rev = ?").bind(userId, row.rev).run();
-        if (del.meta.changes === 1) return null;
+        if (del.meta.changes === 1) {
+          await dropKey();
+          return null;
+        }
         continue;
       }
       const topup = usd(Math.max(0, row.topup - Math.max(0, spent - row.cap)));
-      // Rows from before cycles followed the billing day pick it up now.
-      const anchor = restarted || row.anchor === null ? billingDay : row.anchor;
+      // The next cycle of the same billing day is a whole one. Otherwise (AI is back after a break, or
+      // the billing day moved) it follows the new day, and only what's left of it is granted if it
+      // began a while ago, as for a first grant.
+      const usual = row.anchor === null ? null : cycleAround(row.anchor, now);
+      const same = usual !== null && row.monthly > 0 && Math.abs(usual.start - billed.start) <= SAME_DAY_MS;
+      const cycle = same ? usual : billed;
+      const whole = same || now - billed.start <= FRESH_GRANT_MS;
       const fresh = {
-        ...cycleFields(cycleAround(anchor, now)),
-        anchor,
+        ...cycleFields(cycle),
+        anchor: same ? row.anchor : billingDay,
         monthly,
-        cap: monthly,
+        cap: whole ? monthly : usd(monthly * restOfCycle({ cycle_start: cycle.start, cycle_end: cycle.end }, now)),
         topup,
         carried: 0,
         key_hash: null,
@@ -239,6 +307,7 @@ export async function reconcile(env: Env, userId: string, now = Date.now()): Pro
         ramp_until: ramp(row.ramp_until),
       };
       if (await save(env, row, fresh, now)) {
+        await dropKey();
         if (firstPaid) await markPaid(env, userId, now);
         return load(env, userId);
       }
@@ -270,7 +339,6 @@ export async function reconcile(env: Env, userId: string, now = Date.now()): Pro
         await updateKey(env, row.key_hash, { disabled: true }).catch(() => {});
         carried += (await getKey(env, row.key_hash))?.usage ?? 0;
         spent = carried;
-        await deleteKey(env, row.key_hash);
         key = { key_hash: null, key_enc: null, key_created_at: null };
       } else {
         spent += (await getKey(env, row.key_hash))?.usage ?? 0;
@@ -283,6 +351,7 @@ export async function reconcile(env: Env, userId: string, now = Date.now()): Pro
     const next = { monthly, cap: usd(cap), carried: usd(carried), ...key, ramp_until: rampUntil };
     if (!(await save(env, row, next, now))) continue;
     if (firstPaid) await markPaid(env, userId, now);
+    if (row.key_hash && !next.key_hash) await deleteKey(env, row.key_hash);
     if (next.key_hash) await updateKey(env, next.key_hash, { limit: keyLimit({ ...row, ...next }) });
     return load(env, userId);
   }
@@ -444,12 +513,16 @@ async function accountKey(env: Env, userId: string, now = Date.now()): Promise<{
   throw new Error("ai account busy");
 }
 
-/** Drops a key OpenRouter no longer accepts (deleted or expired out of band), keeping what it spent. */
-async function forgetKey(env: Env, row: AiAccount, now = Date.now()): Promise<void> {
-  if (!row.key_hash) return;
+/** Drops the account's key, keeping what it spent. False if the row changed meanwhile. */
+async function retireKey(env: Env, row: AiAccount, now = Date.now()): Promise<boolean> {
+  if (!row.key_hash) return true;
+  // Stopped first, so the usage read is final.
+  await updateKey(env, row.key_hash, { disabled: true }).catch(() => {});
   const spent = (await getKey(env, row.key_hash))?.usage ?? 0;
+  // Written before the key goes, so its spending is never lost or counted twice.
+  if (!(await save(env, row, { carried: usd(row.carried + spent), key_hash: null, key_enc: null, key_created_at: null }, now))) return false;
   await deleteKey(env, row.key_hash);
-  await save(env, row, { carried: usd(row.carried + spent), key_hash: null, key_enc: null, key_created_at: null }, now);
+  return true;
 }
 
 /* ---------------------------------- proxy --------------------------------- */
@@ -534,7 +607,38 @@ const orFail = (status: number, message: string) =>
     headers: { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" },
   });
 
+/**
+ * What a request asks for beyond what BrewLM sends, or null when it's fine.
+ * OpenRouter's own tools and add-ons (PDF reading, other models as helpers,
+ * hosted shells…) are billed apart, some by the page, so only web search and
+ * the app's own functions go through.
+ */
+function refuseExtras(endpoint: string, body: Record<string, unknown>): string | null {
+  if (body.models !== undefined && !Array.isArray(body.models)) return "models must be a list";
+  if (body.preset !== undefined) return "presets aren't available";
+  if (endpoint === "audio/speech" && String(body.input ?? "").length > MAX_SPEECH_CHARS) return "that text is too long to speak at once";
+  if (endpoint === "images" && Number(body.n ?? 1) > MAX_PICTURES) return "that's too many pictures at once";
+  if (endpoint !== "chat/completions") return null;
+  const list = (v: unknown): Record<string, unknown>[] | null =>
+    v === undefined || v === null ? [] : Array.isArray(v) && v.every((x) => x && typeof x === "object") ? v : null;
+  if (!list(body.plugins)?.every((p) => p.id === "web" && Number(p.max_results ?? 5) <= MAX_WEB_RESULTS)) return "that plugin isn't available";
+  if (!list(body.tools)?.every((t) => t.type === "function")) return "that tool isn't available";
+  const messages = list(body.messages);
+  const parts = messages?.flatMap((m) => (Array.isArray(m.content) ? m.content : []));
+  if (!messages || !parts?.every((p) => CONTENT_PARTS.has((p as { type?: string } | null)?.type ?? ""))) return "that kind of attachment isn't available";
+  return null;
+}
+const MAX_SPEECH_CHARS = 20_000;
+const MAX_PICTURES = 4;
+const MAX_WEB_RESULTS = 20;
+/** What a message can hold; files (PDFs) are read by the app itself. */
+const CONTENT_PARTS = new Set(["text", "image_url", "input_audio", "refusal", "reasoning"]);
+const TOO_MANY = "Too many BrewLM AI requests at once. Wait for some to finish and try again.";
+
 const resetDate = (at: number) => new Date(at).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" });
+
+const PAYMENT_FAILED = "Your last plan payment didn't go through, so BrewLM AI is waiting for it. Update your card in Settings → Sync → Manage billing.";
+const RENEWING = "You've used this month's BrewLM AI. It refills as soon as your renewal payment goes through, usually within the hour.";
 
 const LIMIT_REACHED = (refillsAt: number) =>
   `You've used this month's BrewLM AI. It refills on ${resetDate(refillsAt)}, or add a top-up in Settings → Sync to keep going now.`;
@@ -544,7 +648,7 @@ const RAMP_REACHED = (until: number) =>
 
 /** "You've used it" for this account: the slow start's or the month's. */
 const reached = (row: AiAccount, now: number) =>
-  row.ramp_until !== null && row.ramp_until > now ? RAMP_REACHED(row.ramp_until) : LIMIT_REACHED(row.cycle_end);
+  row.ramp_until !== null && row.ramp_until > now ? RAMP_REACHED(row.ramp_until) : row.cycle_end <= now ? RENEWING : LIMIT_REACHED(row.cycle_end);
 
 /**
  * An error from OpenRouter, retold for the app. Its own messages can name the
@@ -614,7 +718,7 @@ async function refundUnderway(env: Env, userId: string): Promise<boolean> {
     .first());
 }
 
-async function proxy(req: Request, env: Env, user: User, endpoint: string, now = Date.now()): Promise<Response> {
+async function proxy(req: Request, env: Env, user: User, endpoint: string, ctx?: ExecutionContext, now = Date.now()): Promise<Response> {
   if (!PROXIED.has(endpoint)) return orFail(404, "BrewLM AI doesn't offer that.");
   if (Number(req.headers.get("content-length") ?? 0) > MAX_PROXY_BODY) return orFail(413, "That request is too large.");
   const raw = await req.text();
@@ -633,6 +737,9 @@ async function proxy(req: Request, env: Env, user: User, endpoint: string, now =
   if (!modelAllowed(body.model)) return orFail(403, `BrewLM AI doesn't run ${typeof body.model === "string" ? body.model : "that model"}. Pick a model in Settings → AI Model, or use your own API key.`);
   // Fallback lists would let a request reach other models.
   if (Array.isArray(body.models) && !body.models.every(modelAllowed)) return orFail(403, "BrewLM AI doesn't run one of those models.");
+  const extra = refuseExtras(endpoint, body);
+  if (extra) return orFail(400, `BrewLM AI can't run this request: ${extra}.`);
+  for (const k of ["max_tokens", "max_completion_tokens"]) if (Number(body[k]) > MAX_REPLY_TOKENS) body[k] = MAX_REPLY_TOKENS;
   // The kill switch, and accounts BrewLM AI is turned off for (aiGuard.ts).
   if (await currentPause(env, now)) return orFail(503, PAUSED_MESSAGE);
   if (await isBlocked(env, user.id)) return orFail(403, BLOCKED_MESSAGE);
@@ -650,11 +757,45 @@ async function proxy(req: Request, env: Env, user: User, endpoint: string, now =
   // Speech to text takes no sort, so the cheapest provider is named first (the others still back it up).
   if (endpoint === "audio/transcriptions" && body.provider === undefined && body.model === AI_CONFIG.roles.stt.model)
     body.provider = { order: [...AI_CONFIG.roles.stt.providers] };
+  const cost = estimateCost(endpoint, body);
   const payload = JSON.stringify(body);
 
+  // A place among the account's requests in progress (aiSlots.ts), waiting a little for one.
+  const first = await accountKey(env, user.id, now);
+  if (!first) return orFail(402, (await monthlyAllowance(env, user.id, now)).pastDue ? PAYMENT_FAILED : NO_AI);
+  const left = async () => planPart(first.row) + first.row.topup - (await spentThisCycle(env, first.row));
+  let slot = await enter(env, user.id, cost, left);
+  for (const wait of SLOT_WAITS_MS) {
+    if (slot || req.signal.aborted) break;
+    await scheduler.wait(wait);
+    slot = await enter(env, user.id, cost, left);
+  }
+  if (!slot) return orFail(429, TOO_MANY);
+  const held = slot;
+  let streaming = false;
+  try {
+    const res = await send(req, env, user, endpoint, payload, now);
+    if (!res.ok || !res.body) return res;
+    // The place is kept until the last byte. pipeTo fails when the app hangs up.
+    const { readable, writable } = new IdentityTransformStream();
+    const done = res.body.pipeTo(writable).then(
+      () => leave(env, held),
+      () => leave(env, held, true)
+    );
+    streaming = true;
+    ctx?.waitUntil(done);
+    return new Response(readable, res);
+  } finally {
+    if (!streaming) await leave(env, held, req.signal.aborted);
+  }
+}
+const SLOT_WAITS_MS = [500, 1000, 2000, 4000, 6000];
+
+/** Sends the finished request to OpenRouter on the account's key, retrying what's worth retrying. */
+async function send(req: Request, env: Env, user: User, endpoint: string, payload: string, now: number): Promise<Response> {
   for (let attempt = 0, busy = 0; attempt < 2; attempt++) {
     const acct = await accountKey(env, user.id, now);
-    if (!acct) return orFail(402, NO_AI);
+    if (!acct) return orFail(402, (await monthlyAllowance(env, user.id, now)).pastDue ? PAYMENT_FAILED : NO_AI);
     const res = await fetch(`${env.OPENROUTER_API_URL.replace(/\/$/, "")}/${endpoint}`, {
       method: "POST",
       headers: {
@@ -669,7 +810,7 @@ async function proxy(req: Request, env: Env, user: User, endpoint: string, now =
     if (res.status === 401 && attempt === 0) {
       // The key was deleted or expired on OpenRouter's side: replace it once.
       await res.body?.cancel();
-      await forgetKey(env, acct.row, now);
+      await retireKey(env, acct.row, now);
       continue;
     }
     if (res.status === 402 && busy < BUSY_WAITS_MS.length && (await isBusy(res))) {
@@ -715,7 +856,7 @@ async function usage(env: Env, user: User, now = Date.now()): Promise<Response> 
 }
 
 /** The /v1/ai routes, or null when the path isn't one. */
-export async function aiRoutes(req: Request, env: Env, path: string): Promise<Response | null> {
+export async function aiRoutes(req: Request, env: Env, path: string, ctx?: ExecutionContext): Promise<Response | null> {
   if (!path.startsWith("/v1/ai/")) return null;
   if (path === "/v1/ai/config") {
     if (req.method !== "GET") return fail(405, "method not allowed");
@@ -734,7 +875,7 @@ export async function aiRoutes(req: Request, env: Env, path: string): Promise<Re
   if (limited) return err(429, limited);
   if (!openRouterConfigured(env)) return err(503, UNAVAILABLE);
   try {
-    return proxied !== null ? await proxy(req, env, user, proxied) : await usage(env, user);
+    return proxied !== null ? await proxy(req, env, user, proxied, ctx) : await usage(env, user);
   } catch (e) {
     if (req.signal.aborted) return err(499, "cancelled");
     // OpenRouter's own message, never the key.
@@ -762,17 +903,26 @@ export async function reconcileAll(env: Env, now = Date.now()): Promise<{ checke
        WHERE a.user_id IS NULL AND s.plan IN (${inPlans}) AND s.status IN (${inStatuses})
          AND (s.current_period_end IS NULL OR s.current_period_end + ? >= ?) LIMIT ${CRON_BATCH}`
     ).bind(...plans, ...AI_STATUSES, PERIOD_GRACE_MS, now),
-    // Finished cycles.
-    env.DB.prepare(`SELECT user_id FROM ai_accounts WHERE cycle_end <= ? LIMIT ${CRON_BATCH}`).bind(now),
+    // Finished cycles. In no fixed order: some may be waiting for their renewal's payment.
+    env.DB.prepare(
+      `SELECT a.user_id FROM ai_accounts a LEFT JOIN subscriptions s ON s.user_id = a.user_id
+       WHERE a.cycle_end <= ? AND s.status IS NOT 'past_due' ORDER BY random() LIMIT ${CRON_BATCH}`
+    ).bind(now),
+    // A payment failed: the key goes until it's paid.
+    env.DB.prepare(
+      `SELECT a.user_id FROM ai_accounts a JOIN subscriptions s ON s.user_id = a.user_id
+       WHERE s.status = 'past_due' AND a.key_hash IS NOT NULL LIMIT ${CRON_BATCH}`
+    ),
     // Slow starts that are over: the rest of the allowance unlocks.
     env.DB.prepare(`SELECT user_id FROM ai_accounts WHERE ramp_until IS NOT NULL AND ramp_until <= ? LIMIT ${CRON_BATCH}`).bind(now),
     // Still holding an allowance, but the plan is gone.
     env.DB.prepare(
       `SELECT a.user_id FROM ai_accounts a LEFT JOIN subscriptions s ON s.user_id = a.user_id
-       WHERE a.monthly > 0 AND (s.user_id IS NULL OR s.plan NOT IN (${inPlans}) OR s.status NOT IN (${inStatuses})
+       WHERE a.monthly > 0 AND s.status IS NOT 'past_due' AND (s.user_id IS NULL OR s.plan NOT IN (${inPlans}) OR s.status NOT IN (${inStatuses})
          OR (s.current_period_end IS NOT NULL AND s.current_period_end + ? < ?)) LIMIT ${CRON_BATCH}`
     ).bind(...plans, ...AI_STATUSES, PERIOD_GRACE_MS, now),
   ];
+  await sweepSlots(env, now);
   const ids = new Set<string>();
   for (const q of queries) for (const r of (await q.all<{ user_id: string }>()).results) ids.add(r.user_id);
   let failed = 0;

@@ -21,7 +21,9 @@
   // lecture opening a link with 20 files at once still fits.
   "ratelimits": [
     { "name": "ACCOUNT_RATE", "namespace_id": "1001", "simple": { "limit": 600, "period": 60 } },
-    { "name": "SHARE_RATE", "namespace_id": "1002", "simple": { "limit": 6000, "period": 60 } }
+    { "name": "SHARE_RATE", "namespace_id": "1002", "simple": { "limit": 6000, "period": 60 } },
+    // Billing buttons (checkout, change, cancel…) per account: each one calls Polar.
+    { "name": "BILLING_RATE", "namespace_id": "1003", "simple": { "limit": 15, "period": 60 } }
   ],
   // Accounts, sessions and subscriptions. Run migrations with
   // `npx wrangler d1 migrations apply brewlm-sync --local` (or --remote).

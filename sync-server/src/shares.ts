@@ -458,10 +458,11 @@ async function ownerActive(env: Env, ownerId: string, now = Date.now()): Promise
   const user = await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(ownerId).first<User>();
   if (!user) return false;
   if ((await entitlement(env, user)).canSync) return true;
-  const sub = await env.DB.prepare("SELECT current_period_end, updated_at FROM subscriptions WHERE user_id = ?")
+  const sub = await env.DB.prepare("SELECT status, current_period_end, updated_at FROM subscriptions WHERE user_id = ?")
     .bind(ownerId)
-    .first<{ current_period_end: number | null; updated_at: number }>();
-  const lapsedAt = sub ? sub.current_period_end ?? sub.updated_at : user.trial_ends_at;
+    .first<{ status: string; current_period_end: number | null; updated_at: number }>();
+  // A plan that ended early (a refund) lapsed when it ended, not at the end of the period it had.
+  const lapsedAt = !sub ? user.trial_ends_at : Math.min(sub.current_period_end ?? sub.updated_at, sub.status === "canceled" ? sub.updated_at : Infinity);
   return lapsedAt + LAPSED_GRACE_MS > now;
 }
 
