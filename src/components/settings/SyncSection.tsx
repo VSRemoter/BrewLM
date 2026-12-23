@@ -493,7 +493,7 @@ function LeaveModal({ account, onClose }: { account: AccountInfo; onClose: () =>
   const [busy, setBusy] = useState<"cancel" | "refund" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<"cancelled" | "refunded" | "asked" | null>(null);
-  /** The "Need a refund?" link was clicked. */
+  /** The "Request a refund" link was clicked. */
   const [wantsRefund, setWantsRefund] = useState(false);
   const [why, setWhy] = useState("");
   // As it was when this opened: the account changes under it once a choice goes through.
@@ -538,7 +538,7 @@ function LeaveModal({ account, onClose }: { account: AccountInfo; onClose: () =>
 
   return (
     <Modal
-      title={wantsRefund || cancelled ? "Need a refund?" : `Cancel ${name}?`}
+      title={wantsRefund || cancelled ? "Request a refund" : `Cancel ${name}?`}
       onClose={onClose}
       footer={
         <GhostButton onClick={onClose} disabled={busy !== null}>
@@ -572,13 +572,13 @@ function LeaveModal({ account, onClose }: { account: AccountInfo; onClose: () =>
         )}
         {(wantsRefund || cancelled) && (refund === "full" || refund === "ask") && (
           <LeaveChoice
-            title={refund === "full" ? `Refund and end ${name}` : "Ask for a refund"}
+            title={refund === "full" ? `Refund and end ${name}` : "Send us a request"}
             text={
               refund === "full"
                 ? `Refunds your first payment, once per customer. ${name}${ai ? " and BrewLM AI stop" : " stops"} right away.`
                 : `We'll look at your last payment and reply to ${account.email}. Your plan carries on until then.`
             }
-            button={busy === "refund" ? "Sending…" : refund === "full" ? "Refund and end" : "Ask for a refund"}
+            button={busy === "refund" ? "Sending…" : refund === "full" ? "Refund and end" : "Send request"}
             onClick={askRefund}
             disabled={busy !== null}
           />
@@ -595,7 +595,7 @@ function LeaveModal({ account, onClose }: { account: AccountInfo; onClose: () =>
                 disabled={busy !== null}
                 className="underline underline-offset-2 hover:text-ink disabled:opacity-40"
               >
-                Need a refund?
+                Request a refund
               </button>
             </>
           )}
@@ -641,7 +641,7 @@ function LeaveRow({ account, onError, onLeave }: { account: AccountInfo; onError
                 onClick={onLeave}
                 className="text-[12px] text-ink-3 underline underline-offset-2 hover:text-ink disabled:opacity-40"
               >
-                Need a refund?
+                Request a refund
               </button>
             )}
             <GhostButton disabled={busy} onClick={() => void keep()}>

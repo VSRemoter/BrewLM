@@ -57,6 +57,8 @@ interface Ask {
   amount: number | null;
   parts: string | null;
   problem: string | null;
+  /** What the admin wants to add to the refund's email, until it's decided. */
+  note: string | null;
 }
 interface Part {
   id: string;
@@ -133,13 +135,14 @@ async function reviewPage(env: Env, ask: Ask, token: string, note: string, now: 
   if (now < ask.claimed_at + CLAIM_MS) return show("Going through", `<h1>Going through…</h1><p>Refresh this page in a minute.</p>`);
 
   const token_ = `<input type="hidden" name="token" value="${escapeHtml(token)}">`;
+  const noteBox = `<label style="display:block;margin-top:14px">Add a note (optional, goes in the email to them)<textarea name="message" rows="3" maxlength="${WHY_MAX}" style="${FIELD};margin-top:6px">${escapeHtml(ask.note ?? "")}</textarea></label>`;
   const said = `${Object.hasOwn(NOTES, note) ? warn(NOTES[note]) : ""}${ask.problem ? warn(ask.problem) : ""}`;
   if (ask.parts)
     return show(
       "Finish this refund",
       `<h1>Finish this refund?</h1>${said}
        <p>The last try to refund ${email} <b>${dollars(ask.amount ?? 0)}</b> stopped partway. Trying again never refunds more than that in all.</p>
-       <form method="post" action="${PATH}">${token_}<button type="submit" name="action" value="approve">Finish the refund</button></form>
+       <form method="post" action="${PATH}" style="text-align:left">${token_}${noteBox}<button type="submit" name="action" value="approve" style="width:100%">Finish the refund</button></form>
        <p style="font-size:13px;margin-top:18px">If it keeps failing, do it in Polar: Orders → ${escapeHtml(ask.order_id)}. Cancel their subscription there too.</p>`
     );
 
@@ -181,6 +184,7 @@ async function reviewPage(env: Env, ask: Ask, token: string, note: string, now: 
      <form method="post" action="${PATH}" style="text-align:left;margin-top:18px">${token_}
        <input type="hidden" name="ai" value="${use ? use.spent.toFixed(4) : ""}">
        <label>Refund in dollars, before tax (up to ${dollars(most)})<input name="amount" inputmode="decimal" autocomplete="off" required value="${suggested ? (suggested / 100).toFixed(2) : ""}" style="${FIELD};margin-top:6px"></label>
+       ${noteBox}
        <button type="submit" name="action" value="approve" style="width:100%">Refund and end their plan</button>
        <p style="font-size:13px">Polar adds the tax back. They get an email, and this can't be undone.</p>
      </form>
@@ -213,6 +217,10 @@ const release = (env: Env, ask: Ask, problem: string) =>
 
 /** Refunds, ends the plan, tells the person. Returns a NOTES key when it didn't start. */
 async function approve(env: Env, ask: Ask, form: FormData, now: number): Promise<string> {
+  // Saved first, so the note is still there if this try goes back to the page.
+  const message = form.has("message") ? cleanText(form.get("message")) : (ask.note ?? "");
+  if (message !== (ask.note ?? ""))
+    await env.DB.prepare("UPDATE refund_asks SET note = ? WHERE order_id = ? AND decision IS NULL").bind(message || null, ask.order_id).run();
   if (await disputeOpen(env, ask.user_id)) return "dispute";
   let amount = ask.amount ?? 0;
   let parts: Part[] = [];
@@ -267,7 +275,7 @@ async function approve(env: Env, ask: Ask, form: FormData, now: number): Promise
     return "";
   }
   await env.DB.batch([
-    env.DB.prepare("UPDATE refund_asks SET decision = 'refunded', decided_at = ?, why = NULL, problem = NULL WHERE order_id = ?").bind(now, ask.order_id),
+    env.DB.prepare("UPDATE refund_asks SET decision = 'refunded', decided_at = ?, why = NULL, note = NULL, problem = NULL WHERE order_id = ?").bind(now, ask.order_id),
     env.DB.prepare(
       `INSERT INTO first_refunds (user_id, inbox, claimed_at, subscriptions, net_amount, refunded_at) VALUES (?1, ?2, ?3, ?4, ?5, ?3)
        ON CONFLICT (user_id) DO UPDATE SET inbox = ?2, claimed_at = ?3, subscriptions = ?4, net_amount = ?5, refunded_at = ?3, ended_at = NULL`
@@ -281,7 +289,7 @@ async function approve(env: Env, ask: Ask, form: FormData, now: number): Promise
       "Your BrewLM refund",
       `We've refunded ${dollars(amount)} of what you paid for BrewLM, plus the tax on it. It goes back to the card you paid with, usually within 10 days depending on your bank.
 
-Your plan has ended and you won't be charged again. Everything on your devices stays where it is.
+Your plan has ended and you won't be charged again. Everything on your devices stays where it is.${message ? `\n\n${message}` : ""}
 
 If something didn't work for you, just reply and tell us. Thanks for trying BrewLM.`
     );
@@ -319,7 +327,7 @@ If we've got something wrong, or there's a problem we can fix, just reply to thi
     await release(env, ask, "Your answer didn't send, so nothing has changed. Try again in a minute.");
     return "";
   }
-  await env.DB.prepare("UPDATE refund_asks SET decision = 'declined', decided_at = ?, why = NULL, problem = NULL WHERE order_id = ?")
+  await env.DB.prepare("UPDATE refund_asks SET decision = 'declined', decided_at = ?, why = NULL, note = NULL, problem = NULL WHERE order_id = ?")
     .bind(now, ask.order_id)
     .run();
   return "";

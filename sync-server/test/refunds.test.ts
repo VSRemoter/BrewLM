@@ -277,6 +277,7 @@ describe("the refund review page", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]).toContain(`email to ${a.email}`);
     expect(sent[0]).toContain("refunded $25.00");
+    expect(sent[0]).toContain("stays where it is.\n\nIf something"); // no note, no gap
     for (const [order, amount] of [["order-r1", 500], ["order-r2", 2000]] as const) {
       const refunds = await calls(order);
       expect(refunds).toHaveLength(1);
@@ -349,6 +350,25 @@ describe("the refund review page", () => {
     expect(await approve(token, "12", { ai: /name="ai" value="([\d.]+)"/.exec(again)![1] })).toContain("Refunded $12.00");
   });
 
+  it("puts the admin's note in the email, and keeps it when a try goes back to the page", async () => {
+    const a = await account("review-note");
+    await subscribe(a.id, "prod-pro-m");
+    await pay(a.id, "prod-pro-m", "order-note", 1200, 2);
+    const token = await ask(a.session);
+    expect(await open(token)).toContain('name="message"');
+    const message = "Sorry about the <b>logouts</b>.\r\nFixed today.";
+    // A mistyped amount doesn't lose it.
+    const again = await approve(token, "80", { message });
+    expect(again).toContain("That amount didn");
+    expect(again).toContain("Sorry about the &lt;b&gt;logouts&lt;/b&gt;.\nFixed today.</textarea>");
+    // Emptying the box takes it back out.
+    expect(await approve(token, "80", { message: "" })).not.toContain("Sorry about");
+    const sent = await mails(() => approve(token, "12", { message }));
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("stays where it is.\n\nSorry about the <b>logouts</b>.\nFixed today.\n\nIf something");
+    expect(await env.DB.prepare("SELECT note FROM refund_asks WHERE order_id = 'order-note'").first("note")).toBeNull();
+  });
+
   it("declines with a reason, and moves no money", async () => {
     const a = await account("review-no");
     await subscribe(a.id, "prod-pro-m");
@@ -368,12 +388,14 @@ describe("the refund review page", () => {
     await subscribe(a.id, "prod-pro-m");
     await pay(a.id, "prod-pro-m", "order-flaky", 1200, 2);
     const token = await ask(a.session);
-    const after = await approve(token, "8");
+    const after = await approve(token, "8", { message: "Good luck with the exam." });
     expect(after).toContain("Finish this refund");
+    expect(after).toContain("Good luck with the exam.</textarea>");
     expect((await me(a.session)).plan).toBe("pro");
     // It can't be declined now, and a different amount changes nothing.
     expect(await decide(token, { action: "decline", reason: "no" })).toContain("be declined. Finish it instead");
-    expect(await approve(token, "12")).toContain("Refunded $8.00");
+    const sent = await mails(async () => expect(await approve(token, "12")).toContain("Refunded $8.00"));
+    expect(sent[0]).toContain("Good luck with the exam.");
     expect((await calls("order-flaky")).map((c) => c.body.amount)).toEqual([800]);
     expect((await me(a.session)).plan).toBe("none");
   });

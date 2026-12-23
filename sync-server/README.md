@@ -176,10 +176,10 @@ refunds to head off a chargeback).
 - **Refund**: every request is emailed to you with a suggested amount, their
   optional "What went wrong?" answer, and a link to a review page
   (src/refundReview.ts). Approving there refunds the amount in Polar, ends the
-  plan and emails them; declining emails them your reason. The link works for
-  30 days and decides once; opening it changes nothing. If ending a refunded
-  plan fails, the hourly cron retries. A refund made in Polar itself doesn't
-  end the plan: cancel that there too.
+  plan and emails them, with a note from you if you add one; declining emails
+  them your reason. The link works for 30 days and decides once; opening it
+  changes nothing. If ending a refunded plan fails, the hourly cron retries. A
+  refund made in Polar itself doesn't end the plan: cancel that there too.
 - **Dispute**: the first webhook of a dispute turns off the account's AI,
   stops it buying or changing plans, and stops its plan renewing. You're
   emailed at each change of status with the deadline and the account's
