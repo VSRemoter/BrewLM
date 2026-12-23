@@ -17,7 +17,7 @@ POST   /v1/billing/checkout            { plan, interval } or { plan: "topup" } �
 POST   /v1/billing/change              { plan, interval } → { when: "now"|"renewal" }
 POST   /v1/billing/portal              → { url }
 POST   /v1/billing/cancel              { resume? } → { ok }   (stop renewing, or undo that)
-POST   /v1/billing/refund              → { result: "refunded"|"asked" }
+POST   /v1/billing/refund              { why? } → { result: "asked" }
 POST   /v1/webhooks/polar              Standard Webhooks-signed subscription, order and dispute events
 
 GET    /v1/ai/config                   public: which model does each job (src/aiConfig.ts)
@@ -159,7 +159,7 @@ one isn't for sale), then `npm run deploy`. Cloudflare attaches
 top-ups), and `dispute.created` and `dispute.updated`. The access token needs
 the scopes `checkouts:write`, `customer_sessions:write`,
 `subscriptions:write`, `orders:read` and `refunds:write` (the last two for
-the refund button). Never set
+refunds). Never set
 `SYNC_DEV_TOKEN` in production (the server ignores it there anyway).
 
 Polar settings for BrewLM AI: no trial on the AI Tall and AI Latte products, and turn off plan changes
@@ -173,12 +173,13 @@ refunds to head off a chargeback).
 
 - **Cancel** (Settings → Sync) stops the plan renewing; it stays until the
   period ends, and can be undone until then.
-- **Refund**: within 14 days of an account's first plan payment, the button
-  refunds everything in Polar, ends the plan and emails a confirmation, with
-  no approval, once per person (aliases of one inbox count as one), and only while they've used less than
-  half of a month's AI. Anything else emails you the request with
-  a suggested amount; refund it in Polar (which doesn't end the plan: cancel
-  that there too). If ending a refunded plan fails, the hourly cron retries.
+- **Refund**: every request is emailed to you with a suggested amount, their
+  optional "What went wrong?" answer, and a link to a review page
+  (src/refundReview.ts). Approving there refunds the amount in Polar, ends the
+  plan and emails them; declining emails them your reason. The link works for
+  30 days and decides once; opening it changes nothing. If ending a refunded
+  plan fails, the hourly cron retries. A refund made in Polar itself doesn't
+  end the plan: cancel that there too.
 - **Dispute**: the first webhook of a dispute turns off the account's AI,
   stops it buying or changing plans, and stops its plan renewing. You're
   emailed at each change of status with the deadline and the account's

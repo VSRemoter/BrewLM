@@ -226,6 +226,9 @@ export default defineConfig(async () => ({
           if (url.pathname === "/v1/refunds/") {
             polarCalls.push({ method: req.method, path: url.pathname, body });
             polarOrders.set(body.order_id as string, polarOrders.get(body.order_id as string)! - (body.amount as number));
+            // "flaky": the first refund goes through, but the answer is lost.
+            if ((body.order_id as string).includes("flaky") && polarCalls.filter((c) => (c.body as { order_id?: string })?.order_id === body.order_id).length === 1)
+              return Response.json({ detail: "timeout" }, { status: 504 });
             return Response.json({ id: "refund", status: "succeeded" }, { status: 201 });
           }
           // Plan changes (POST /v1/billing/change). A subscription id containing

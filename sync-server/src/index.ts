@@ -11,7 +11,8 @@
  *   POST   /v1/billing/change        { plan, interval } → { ok, when }   (switch plans; upgrades now, downgrades at renewal)
  *   POST   /v1/billing/portal        → { url }
  *   POST   /v1/billing/cancel        { resume? } → { ok }   (stop renewing, or undo that; refunds.ts)
- *   POST   /v1/billing/refund        → { result: "refunded"|"asked" }   (refunds.ts)
+ *   POST   /v1/billing/refund        { why? } → { result: "asked" }   (refunds.ts)
+ *   GET    /v1/refunds/review?token= the admin's page to approve or decline one;  POST (its buttons) decides (refundReview.ts)
  *   GET    /v1/billing/done          "return to BrewLM" page
  *   POST   /v1/webhooks/polar        subscriptions, orders and disputes (disputes.ts) from Polar
  *   POST   /v1/fetch                 { url, method?, headers?, body? } → the page   (fetch.ts; web app)
@@ -56,6 +57,7 @@ import { fetchFail, pageFetch } from "./fetch";
 import { capFactor, costBudgets, costEnforced, CRON, DAILY_LIMIT, ipKey, overLimit, recordSpend, SLOW_DOWN, spentToday, sweepRequestDays, type Tier, UNAUTH } from "./limits";
 import { Meter, meteredEnv, OverBudget, PRICE, runMetered } from "./meter";
 import { cancelPlan, finishRefunds, refundOption, requestRefund } from "./refunds";
+import { reviewRefund } from "./refundReview";
 import { retentionSweep } from "./retention";
 import { sharedBytes, shareRoutes, sweepShares } from "./shares";
 import { currentSyncPause, pausesAccount, syncAdminRoutes, syncWatch } from "./syncGuard";
@@ -179,6 +181,7 @@ async function accountRoutes(req: Request, env: Env, path: string): Promise<Resp
   if (path === "/v1/auth/done" && req.method === "GET") return signInDone();
   if (path === "/v1/auth/poll" && req.method === "POST") return pollSignIn(req, env);
   if (path === "/v1/billing/done" && req.method === "GET") return billingDone();
+  if (path === "/v1/refunds/review" && (req.method === "GET" || req.method === "POST")) return reviewRefund(req, env);
   if (path === "/v1/webhooks/polar" && req.method === "POST") return polarWebhook(req, env);
 
   const signedIn = ["/v1/auth/session", "/v1/me", "/v1/billing/checkout", "/v1/billing/change", "/v1/billing/portal", "/v1/billing/cancel", "/v1/billing/refund"];
@@ -193,7 +196,7 @@ async function accountRoutes(req: Request, env: Env, path: string): Promise<Resp
   if (path === "/v1/billing/change" && req.method === "POST") return changePlan(req, env, user);
   if (path === "/v1/billing/portal" && req.method === "POST") return portal(env, user);
   if (path === "/v1/billing/cancel" && req.method === "POST") return cancelPlan(req, env, user);
-  if (path === "/v1/billing/refund" && req.method === "POST") return requestRefund(env, user);
+  if (path === "/v1/billing/refund" && req.method === "POST") return requestRefund(req, env, user);
   return fail(405, "method not allowed");
 }
 

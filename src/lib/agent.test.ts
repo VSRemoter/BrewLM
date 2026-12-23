@@ -157,9 +157,11 @@ describe("agentChat", () => {
   it("stops after its last round: tools stay defined but the model must answer", async () => {
     const ask = { calls: [{ name: "list_sources", args: {} }] };
     const r = await run(Array.from({ length: 10 }, (_, i) => ({ ...ask, calls: [{ name: "read_source", args: { source: "S1", page: i + 1 } }] })));
-    expect(r.calls).toHaveLength(MAX_TOOL_ROUNDS + 1);
-    expect(r.calls.slice(0, -1).every((c: any) => c.toolChoice === "auto")).toBe(true);
-    expect(r.calls.at(-1).toolChoice).toBe("none");
+    // One more try without tools, then it says so.
+    expect(r.calls).toHaveLength(MAX_TOOL_ROUNDS + 2);
+    expect(r.calls.slice(0, MAX_TOOL_ROUNDS).every((c: any) => c.toolChoice === "auto")).toBe(true);
+    expect(r.calls[MAX_TOOL_ROUNDS].toolChoice).toBe("none");
+    expect(r.calls.at(-1).tools).toBeUndefined();
     expect(r.text).toBe(OUT_OF_STEPS);
   });
 
@@ -421,8 +423,24 @@ describe("make_study_item", () => {
   });
 
   it("never ends on a blank reply after look-ups", async () => {
-    const r = await run([{ calls: [{ name: "list_sources", args: {} }] }, {}]);
+    const r = await run([{ calls: [{ name: "list_sources", args: {} }] }, {}, {}]);
     expect(r.text).toBe(NO_ANSWER);
+  });
+
+  it("asks once more, without tools, when look-ups end in an empty answer", async () => {
+    const look = (page: number) => ({ calls: [{ name: "read_source", args: { source: "S1", page } }] });
+    const r = await run([look(1), look(2), look(3), {}, { text: "Risk management is…" }]);
+    expect(r.text).toBe("Risk management is…");
+    expect(r.steps).toHaveLength(3);
+    // The last look-ups say they were the last.
+    expect(r.calls[2].messages.at(-1).content).not.toContain("No look-ups are left");
+    expect(r.calls[3].messages.at(-1).content).toContain("No look-ups are left");
+    const retry = r.calls[4];
+    expect(retry.tools).toBeUndefined();
+    expect(retry.messages.some((m: any) => m.role === "tool" || m.toolCalls)).toBe(false);
+    expect(retry.messages).toHaveLength(1);
+    expect(retry.messages[0].content).toMatch(/^q\n\n/);
+    for (const n of [1, 2, 3]) expect(retry.messages[0].content).toContain(`Text of page ${n}.`);
   });
 
   it("offers only documents in a notebook without sources", async () => {

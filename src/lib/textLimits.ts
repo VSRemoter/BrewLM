@@ -13,6 +13,8 @@ export const STORED_TITLE_MAX = 255;
 export const DESCRIPTION_MAX = 1000;
 /** Instructions for something to be made (a report, a revision, a research paper). */
 export const INSTRUCTIONS_MAX = 10_000;
+/** "What went wrong?" when asking for a refund (the server keeps as much, refunds.ts WHY_MAX). */
+export const REFUND_WHY_MAX = 1000;
 /** A notebook's constitution. */
 export const CONSTITUTION_MAX = 50_000;
 /** Links added at once. */

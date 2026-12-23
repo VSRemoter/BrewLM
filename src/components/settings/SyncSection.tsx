@@ -38,7 +38,8 @@ import {
 } from "../../lib/sync";
 import { formatTime } from "../../lib/source";
 import { newNotebooksLocal, setNewNotebooksLocal } from "../../lib/localOnly";
-import { GhostButton, Modal, PrimaryButton } from "../ui";
+import { REFUND_WHY_MAX } from "../../lib/textLimits";
+import { FormField, GhostButton, Modal, PrimaryButton, textareaClass } from "../ui";
 import { Card, Footnote, Row, SectionTitle, Toggle } from "./controls";
 import { platform } from "../../platform";
 import { confirmAction } from "../ConfirmDialog";
@@ -494,6 +495,7 @@ function LeaveModal({ account, onClose }: { account: AccountInfo; onClose: () =>
   const [done, setDone] = useState<"cancelled" | "refunded" | "asked" | null>(null);
   /** The "Need a refund?" link was clicked. */
   const [wantsRefund, setWantsRefund] = useState(false);
+  const [why, setWhy] = useState("");
   // As it was when this opened: the account changes under it once a choice goes through.
   const [{ name, ai, ends, refund, cancelled }] = useState(() => ({
     name: PLAN_LABEL[account.plan],
@@ -515,7 +517,7 @@ function LeaveModal({ account, onClose }: { account: AccountInfo; onClose: () =>
     }
   };
   const cancel = () => void run("cancel", () => cancelPlan().then(() => "cancelled" as const));
-  const askRefund = () => void run("refund", requestRefund);
+  const askRefund = () => void run("refund", () => requestRefund(why));
 
   if (done)
     return (
@@ -553,6 +555,20 @@ function LeaveModal({ account, onClose }: { account: AccountInfo; onClose: () =>
             onClick={cancel}
             disabled={busy !== null}
           />
+        )}
+        {(wantsRefund || cancelled) && (refund === "full" || refund === "ask") && (
+          <FormField label="What went wrong?" note="Optional">
+            <textarea
+              value={why}
+              onChange={(e) => setWhy(e.target.value)}
+              maxLength={REFUND_WHY_MAX}
+              rows={2}
+              disabled={busy !== null}
+              placeholder="We read every answer, and it helps us fix things."
+              aria-label="What went wrong? (optional)"
+              className={textareaClass}
+            />
+          </FormField>
         )}
         {(wantsRefund || cancelled) && (refund === "full" || refund === "ask") && (
           <LeaveChoice

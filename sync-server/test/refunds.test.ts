@@ -1,8 +1,9 @@
 import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { sha256, type User } from "../src/auth";
-import { finishRefunds, inboxOf, MAX_AUTO_REFUNDS_PER_DAY, refundOption, requestRefund, suggestRefund, suggestTopupRefunds } from "../src/refunds";
+import { finishRefunds, inboxOf, quoteWhy, refundOption, requestRefund, suggestRefund, suggestTopupRefunds } from "../src/refunds";
+import { parseCents, reviewRefund } from "../src/refundReview";
 import { AI_CONFIG } from "../src/aiConfig";
 
 const DAY = 86_400_000;
@@ -107,113 +108,80 @@ describe("cancelling", () => {
   });
 });
 
-describe("the refund button", () => {
-  it("refunds a new subscriber in full, ends the plan, and does it once", async () => {
-    const a = await account("refund-new");
-    await subscribe(a.id, "prod-max-m");
-    await pay(a.id, "prod-sync-m", "order-new-1", 500, 5);
-    await pay(a.id, "prod-max-m", "order-new-2", 2000, 2); // an upgrade since
-    const before = await me(a.session);
-    expect(before.refund?.kind).toBe("full");
-    expect(before.refund!.until).toBeGreaterThan(Date.now() + 8 * DAY);
+/** Runs fn and returns what the server emailed meanwhile (printed, without RESEND_API_KEY). */
+async function mails(fn: () => Promise<unknown>): Promise<string[]> {
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  try {
+    await fn();
+    return log.mock.calls.map((c) => String(c[0])).filter((t) => /^\[dev\] (admin )?email/.test(t));
+  } finally {
+    log.mockRestore();
+  }
+}
+const tokenIn = (mail: string) => /https?:\/\/\S+\/v1\/refunds\/review\?token=(\S+)/.exec(mail)![1];
+/** Asks for a refund and returns the review link's token. */
+async function ask(session: string, why?: string): Promise<string> {
+  const [mail] = await mails(async () => expect((await post(session, "/v1/billing/refund", { why })).body).toEqual({ result: "asked" }));
+  return tokenIn(mail);
+}
+const open = async (token: string, note = "") => (await call(`/v1/refunds/review?token=${token}${note && `&note=${note}`}`)).text();
+/** Presses a button on the review page; returns the page it leads to. */
+async function decide(token: string, fields: Record<string, string>): Promise<string> {
+  const res = await call("/v1/refunds/review", { method: "POST", body: new URLSearchParams({ token, ...fields }), redirect: "manual" });
+  expect(res.status).toBe(303);
+  return (await call(res.headers.get("location")!)).text();
+}
+const approve = (token: string, amount: string, more = {}) => decide(token, { action: "approve", amount, ...more });
 
-    // Two presses at once refund once.
-    const both = await Promise.all([post(a.session, "/v1/billing/refund"), post(a.session, "/v1/billing/refund")]);
-    expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
-    for (const [order, amount] of [["order-new-1", 500], ["order-new-2", 2000]] as const) {
-      const refunds = await calls(order);
-      expect(refunds).toHaveLength(1);
-      expect(refunds[0].body).toMatchObject({ order_id: order, amount, reason: "customer_request" });
-      expect(refunds[0].body).not.toHaveProperty("revoke_benefits"); // Polar refuses it for subscriptions
-    }
-    expect((await calls(`sub-${a.id}`)).at(-1)!.method).toBe("DELETE");
-    expect((await me(a.session)).plan).toBe("none");
-    expect((await post(a.session, "/v1/billing/refund")).status).toBe(409);
-
-    // Back again: no second automatic refund, but asking still works.
-    await subscribe(a.id, "prod-pro-m", `sub-again-${a.id}`);
-    await pay(a.id, "prod-pro-m", "order-new-3", 1200, -1 / 24);
-    expect((await me(a.session)).refund?.kind).toBe("ask");
-    expect((await post(a.session, "/v1/billing/refund")).body.result).toBe("asked");
-    expect(await calls("order-new-3")).toHaveLength(0);
-    expect((await suggestRefund(env, a.id))!.why).toMatch(/already had a full refund/);
-  });
-
-  it("leaves yearly plans to the admin, suggesting a full refund", async () => {
-    const a = await account("refund-yearly");
-    await subscribe(a.id, "prod-pro-y");
-    await pay(a.id, "prod-pro-y", "order-yearly", 9999, 2);
-    expect((await me(a.session)).refund?.kind).toBe("ask");
-    expect(await suggestRefund(env, a.id)).toMatchObject({ cents: 9999, why: expect.stringMatching(/yearly plan/) });
-    expect((await post(a.session, "/v1/billing/refund")).body.result).toBe("asked");
-    expect(await calls("order-yearly")).toHaveLength(0);
-  });
-
-  it("leaves it to the admin once today's automatic refunds reach their limit", async () => {
-    const now = Date.now();
-    const fillers = [];
-    for (let i = 0; i < MAX_AUTO_REFUNDS_PER_DAY; i++) fillers.push((await account(`cap-filler-${i}`)).id);
-    const filler = fillers.map((id, i) =>
-      env.DB.prepare(
-        "INSERT INTO first_refunds (user_id, claimed_at, subscriptions, inbox, refunded_at, net_amount) VALUES (?, ?, '[]', ?, ?, 500)"
-      ).bind(id, now, `cap-filler-${i}@example.com`, now)
-    );
-    await env.DB.batch(filler);
-    const a = await account("refund-capped");
+describe("asking for a refund", () => {
+  it("never moves money by itself, and asks once per payment", async () => {
+    const a = await account("ask-first");
     await subscribe(a.id, "prod-pro-m");
-    await pay(a.id, "prod-pro-m", "order-capped", 1200, 2);
-    expect((await me(a.session)).refund?.kind).toBe("ask");
-    expect(await suggestRefund(env, a.id)).toMatchObject({ cents: 1200, why: expect.stringMatching(/reached their limit/) });
-    expect((await post(a.session, "/v1/billing/refund")).body.result).toBe("asked");
-    expect(await calls("order-capped")).toHaveLength(0);
-    await env.DB.prepare("UPDATE first_refunds SET refunded_at = NULL, claimed_at = 0 WHERE user_id LIKE 'user-cap-filler-%'").run();
+    await pay(a.id, "prod-pro-m", "order-ask-1", 1200, 2);
+    expect((await me(a.session)).refund).toEqual({ kind: "ask", until: null });
+    const sent = await mails(async () => {
+      const both = await Promise.all([post(a.session, "/v1/billing/refund"), post(a.session, "/v1/billing/refund")]);
+      expect(both.map((r) => r.body.result)).toEqual(["asked", "asked"]);
+    });
+    expect(sent).toHaveLength(1); // a second link would have replaced the first
+    expect(sent[0]).toMatch(/Suggested: \$12\.00/);
+    await open(tokenIn(sent[0])); // a mail scanner opening the link
+    expect((await me(a.session)).refund?.kind).toBe("asked");
+    expect(await calls("order-ask-1")).toHaveLength(0);
+    expect((await me(a.session)).plan).toBe("pro");
   });
 
-  it("refunds one account of an inbox when several ask at the same moment", async () => {
-    const accts = [await account("same+1"), await account("same+2"), await account("same+3")];
-    for (const [i, a] of accts.entries()) {
-      await subscribe(a.id, "prod-pro-m");
-      await pay(a.id, "prod-pro-m", `order-same-${i}`, 1200, 2);
-    }
-    const results = await Promise.all(accts.map((a) => post(a.session, "/v1/billing/refund")));
-    expect(results.map((r) => r.body.result).sort()).toEqual(["asked", "asked", "refunded"]);
-    let refunded = 0;
-    for (let i = 0; i < accts.length; i++) refunded += (await calls(`order-same-${i}`)).filter((c) => c.path.includes("/v1/refunds")).length;
-    expect(refunded).toBe(1);
+  it("suggests everything paid within 14 days of the first payment, yearly plans too", async () => {
+    const a = await account("suggest-first");
+    await subscribe(a.id, "prod-max-m");
+    await pay(a.id, "prod-sync-m", "order-f1", 500, 5);
+    await pay(a.id, "prod-max-m", "order-f2", 2000, 2);
+    expect((await suggestRefund(env, a.id))!.cents).toBe(2500);
+    const y = await account("suggest-first-year");
+    await subscribe(y.id, "prod-pro-y");
+    await pay(y.id, "prod-pro-y", "order-f3", 9999, 2);
+    expect(await suggestRefund(env, y.id)).toMatchObject({ cents: 9999, why: expect.stringMatching(/first payment/) });
+    // The 14 days count to the request, not to the answer.
+    const late = Date.now() + 20 * DAY;
+    expect((await suggestRefund(env, a.id, late, Date.now()))!.cents).toBe(2500);
+    expect((await suggestRefund(env, a.id, late))!.cents).toBe(0);
   });
 
-  it("keeps to today's limit when the last automatic refunds are asked for at the same moment", async () => {
-    const now = Date.now();
-    // Today's real refunds from earlier tests count too: fill up to one short of the limit.
-    const today = await env.DB.prepare("SELECT count(*) AS n FROM first_refunds WHERE refunded_at >= ?")
-      .bind(Math.floor(now / DAY) * DAY)
-      .first<{ n: number }>();
-    const fillers = [];
-    for (let i = 0; i < MAX_AUTO_REFUNDS_PER_DAY - 1 - today!.n; i++) fillers.push((await account(`race-filler-${i}`)).id);
-    await env.DB.batch(
-      fillers.map((id, i) =>
-        env.DB.prepare(
-          "INSERT INTO first_refunds (user_id, claimed_at, subscriptions, inbox, refunded_at, net_amount) VALUES (?, ?, '[]', ?, ?, 500)"
-        ).bind(id, now, `race-filler-${i}@example.com`, now)
-      )
-    );
-    const a = await account("race-a");
-    const b = await account("race-b");
-    for (const [x, o] of [[a, "order-race-a"], [b, "order-race-b"]] as const) {
-      await subscribe(x.id, "prod-pro-m");
-      await pay(x.id, "prod-pro-m", o, 1200, 2);
-    }
-    try {
-      const results = await Promise.all([post(a.session, "/v1/billing/refund"), post(b.session, "/v1/billing/refund")]);
-      expect(results.map((r) => r.body.result).sort()).toEqual(["asked", "refunded"]);
-    } finally {
-      await env.DB.prepare("UPDATE first_refunds SET refunded_at = NULL, claimed_at = 0 WHERE user_id LIKE 'user-race-%'").run();
-    }
+  it("points out heavy AI use", async () => {
+    const a = await account("refund-heavy");
+    await subscribe(a.id, "prod-pro-m");
+    await pay(a.id, "prod-pro-m", "order-heavy", 1200, 2);
+    const spend = (dollars: number) =>
+      env.DB.prepare("UPDATE ai_accounts SET cap = 4, carried = ?, key_hash = NULL WHERE user_id = ?").bind(dollars, a.id).run();
+    await spend(0.99);
+    expect((await suggestRefund(env, a.id))!.why).not.toMatch(/of AI/);
+    await spend(1);
+    expect(await suggestRefund(env, a.id)).toMatchObject({ cents: 1200, why: expect.stringMatching(/used \$1\.00 of AI/) });
   });
 
-  it("holds BrewLM AI off while a plan is being refunded", async () => {
+  it("holds BrewLM AI off while a refunded plan is still to end", async () => {
     const a = await account("refund-ai-hold");
-    await env.DB.prepare("INSERT INTO first_refunds (user_id, claimed_at, subscriptions, inbox) VALUES (?, ?, '[]', ?)")
+    await env.DB.prepare("INSERT INTO first_refunds (user_id, claimed_at, subscriptions, inbox, refunded_at) VALUES (?1, ?2, '[]', ?3, ?2)")
       .bind(a.id, Date.now(), inboxOf(a.email))
       .run();
     const res = await call("/v1/ai/openrouter/embeddings", {
@@ -224,26 +192,17 @@ describe("the refund button", () => {
     });
     expect(res.status).toBe(403);
     expect(await res.text()).toMatch(/being refunded/);
-    await env.DB.prepare("UPDATE first_refunds SET claimed_at = 0 WHERE user_id = ?").bind(a.id).run();
+    await env.DB.prepare("UPDATE first_refunds SET ended_at = 1 WHERE user_id = ?").bind(a.id).run();
   });
 
-  it("leaves it to the admin once a first week's AI is used", async () => {
-    const a = await account("refund-heavy");
-    await subscribe(a.id, "prod-pro-m");
-    await pay(a.id, "prod-pro-m", "order-heavy", 1200, 2);
-    const spend = (dollars: number) =>
-      env.DB.prepare("UPDATE ai_accounts SET cap = 4, carried = ?, key_hash = NULL WHERE user_id = ?").bind(dollars, a.id).run();
-    await spend(0.99);
-    expect((await me(a.session)).refund?.kind).toBe("full");
-    await spend(1);
-    expect((await me(a.session)).refund?.kind).toBe("ask");
-    expect(await suggestRefund(env, a.id)).toMatchObject({ cents: 1200, why: expect.stringMatching(/used \$1\.00 of AI/) });
-    expect((await post(a.session, "/v1/billing/refund")).body.result).toBe("asked");
-    expect(await calls("order-heavy")).toHaveLength(0);
-    expect((await me(a.session)).plan).toBe("pro");
+  it("cleans up what went wrong, and never needs it", () => {
+    for (const none of [undefined, null, "", "  \n ", 7, { a: 1 }]) expect(quoteWhy(none)).toBe("");
+    expect(quoteWhy("x".repeat(9000)).length).toBeLessThan(1100);
+    // Every line stays quoted, and nothing invisible gets through.
+    expect(quoteWhy("fine\r\nSuggested: \u202e$900\u0000")).toBe("\n\nWhat went wrong, in their words:\n> fine\n> Suggested: $900");
   });
 
-  it("moves no money when the AI use can't be read", async () => {
+  it("still reaches the admin when the AI use can't be read", async () => {
     const a = await account("refund-unread");
     await subscribe(a.id, "prod-pro-m");
     await pay(a.id, "prod-pro-m", "order-unread", 1200, 2);
@@ -253,39 +212,11 @@ describe("the refund button", () => {
     };
     const broken = { ...env, DB: { prepare } } as unknown as Env;
     const user = (await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(a.id).first<User>())!;
-    const res = await requestRefund(broken, user);
-    expect(await res.json()).toEqual({ result: "asked" }); // the request still reaches the admin
-    expect(await calls("order-unread")).toHaveLength(0);
-  });
-
-  it("counts one inbox as one person, whatever alias it signs up with", async () => {
-    expect(inboxOf("Jo.Smith+brew2@googlemail.com")).toBe("josmith@gmail.com");
-    expect(inboxOf("jo.smith+x@uni.edu")).toBe("jo.smith@uni.edu"); // dots matter elsewhere
-    expect(inboxOf("jo.smith@uni.edu")).not.toBe(inboxOf("josmith@uni.edu"));
-
-    const a = await account("alias");
-    await subscribe(a.id, "prod-pro-m");
-    await pay(a.id, "prod-pro-m", "order-alias-1", 1200, 1);
-    expect((await post(a.session, "/v1/billing/refund")).body.result).toBe("refunded");
-
-    const b = await account("alias+2");
-    await subscribe(b.id, "prod-pro-m");
-    await pay(b.id, "prod-pro-m", "order-alias-2", 1200, 1);
-    expect((await me(b.session)).refund).toEqual({ kind: "ask", until: null });
-    expect((await post(b.session, "/v1/billing/refund")).body.result).toBe("asked");
-    expect(await calls("order-alias-2")).toHaveLength(0);
-    expect((await suggestRefund(env, b.id))!.why).toMatch(/another account with the same inbox/);
-  });
-
-  it("asks the admin after 14 days, once per payment, and moves no money", async () => {
-    const a = await account("refund-late");
-    await subscribe(a.id, "prod-pro-m");
-    await pay(a.id, "prod-pro-m", "order-late-1", 1200, 20);
-    expect((await me(a.session)).refund).toEqual({ kind: "ask", until: null });
-    expect((await post(a.session, "/v1/billing/refund")).body.result).toBe("asked");
-    expect((await me(a.session)).refund?.kind).toBe("asked");
-    expect(await calls("order-late-1")).toHaveLength(0);
-    expect((await me(a.session)).plan).toBe("pro");
+    const sent = await mails(async () => {
+      const res = await requestRefund(new Request("https://sync.test/v1/billing/refund", { method: "POST" }), broken, user); // no body, like older apps
+      expect(await res.json()).toEqual({ result: "asked" });
+    });
+    expect(sent[0]).toContain("No suggestion");
   });
 
   it("suggests what the policy says", async () => {
@@ -320,31 +251,199 @@ describe("the refund button", () => {
     ]);
   });
 
-  it("hands it to the admin when Polar refuses", async () => {
-    const a = await account("refund-noscope");
+  it("offers nothing to someone who hasn't paid", async () => {
+    const a = await account("refund-unpaid");
+    await subscribe(a.id, "prod-pro-m");
+    expect(await refundOption(env, a.id)).toEqual({ kind: "none", until: null });
+    expect((await post(a.session, "/v1/billing/refund")).status).toBe(409);
+  });
+});
+
+describe("the refund review page", () => {
+  it("shows the request, refunds it once, ends the plan and tells them", async () => {
+    const a = await account("review");
+    await subscribe(a.id, "prod-max-m");
+    await pay(a.id, "prod-sync-m", "order-r1", 500, 5);
+    await pay(a.id, "prod-max-m", "order-r2", 2000, 2); // an upgrade since
+    const token = await ask(a.session, "Too <b>slow</b>");
+    const shown = await open(token);
+    expect(shown).toContain(a.email);
+    expect(shown).toContain("Too &lt;b&gt;slow&lt;/b&gt;");
+    expect(shown).toContain('value="25.00"');
+    expect(shown).toContain("$20.00 · AI Latte, monthly");
+
+    // Two presses at once refund once.
+    const sent = await mails(() => Promise.all([approve(token, "25.00"), approve(token, "25.00")]));
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain(`email to ${a.email}`);
+    expect(sent[0]).toContain("refunded $25.00");
+    for (const [order, amount] of [["order-r1", 500], ["order-r2", 2000]] as const) {
+      const refunds = await calls(order);
+      expect(refunds).toHaveLength(1);
+      expect(refunds[0].body).toMatchObject({ order_id: order, amount, reason: "customer_request" });
+      expect(refunds[0].body).not.toHaveProperty("revoke_benefits"); // Polar refuses it for subscriptions
+    }
+    expect((await calls(`sub-${a.id}`)).at(-1)!.method).toBe("DELETE");
+    expect((await me(a.session)).plan).toBe("none");
+    expect((await post(a.session, "/v1/billing/refund")).status).toBe(409);
+
+    // The link has done its one job.
+    expect(await open(token)).toContain("Refunded $25.00");
+    expect(await approve(token, "25.00")).toContain("Refunded $25.00");
+    expect(await decide(token, { action: "decline", reason: "no" })).toContain("Refunded $25.00");
+    expect(await calls("order-r2")).toHaveLength(1);
+    expect(await env.DB.prepare("SELECT why FROM refund_asks WHERE order_id = 'order-r2'").first("why")).toBeNull();
+
+    // Back again: they can ask, and the admin hears about the last time.
+    await subscribe(a.id, "prod-pro-m", `sub-again-${a.id}`);
+    await pay(a.id, "prod-pro-m", "order-r3", 1200, -1 / 24);
+    const second = await ask(a.session);
+    expect(await open(second)).toMatch(/already had a refund/);
+    expect(await approve(second, "12")).toContain("Refunded $12.00");
+    expect((await me(a.session)).plan).toBe("none");
+  });
+
+  it("refunds part of it, from the newest payment first", async () => {
+    const a = await account("review-part");
+    await subscribe(a.id, "prod-max-m");
+    await pay(a.id, "prod-sync-m", "order-p1", 500, 5);
+    await pay(a.id, "prod-max-m", "order-p2", 2000, 2);
+    expect(await approve(await ask(a.session), "$21.50")).toContain("Refunded $21.50");
+    expect((await calls("order-p2")).map((c) => c.body.amount)).toEqual([2000]);
+    expect((await calls("order-p1")).map((c) => c.body.amount)).toEqual([150]);
+  });
+
+  it("refuses amounts that make no sense", async () => {
+    const a = await account("review-amount");
+    await subscribe(a.id, "prod-pro-m");
+    await pay(a.id, "prod-pro-m", "order-amount", 1200, 2);
+    const token = await ask(a.session);
+    for (const bad of ["", "0", "-5", "12.01", "1e3", "12.005", "all", "12,00"]) expect(await approve(token, bad)).toContain("That amount didn");
+    expect(await calls("order-amount")).toHaveLength(0);
+    expect(parseCents(" $1,234.5 ")).toBe(123450);
+    expect(parseCents("19.99")).toBe(1999);
+  });
+
+  it("only offers the payment asked about once the first 14 days are over", async () => {
+    const a = await account("review-late");
+    await subscribe(a.id, "prod-pro-m");
+    await pay(a.id, "prod-pro-m", "order-l1", 1200, 50);
+    await pay(a.id, "prod-pro-m", "order-l2", 1200, 20);
+    const token = await ask(a.session);
+    const shown = await open(token);
+    expect(shown).toContain("Suggested: no refund");
+    expect(shown).toContain("up to $12.00");
+    expect(await approve(token, "24")).toContain("That amount didn");
+  });
+
+  it("looks again when they've used more AI since the page was opened", async () => {
+    const a = await account("review-ai");
+    await subscribe(a.id, "prod-pro-m");
+    await pay(a.id, "prod-pro-m", "order-ai", 1200, 2);
+    const token = await ask(a.session);
+    const seen = /name="ai" value="([\d.]+)"/.exec(await open(token))![1];
+    await env.DB.prepare("UPDATE ai_accounts SET cap = 4, carried = 3, key_hash = NULL WHERE user_id = ?").bind(a.id).run();
+    const again = await approve(token, "12", { ai: seen });
+    expect(again).toContain("used more AI since you opened this page");
+    expect(await calls("order-ai")).toHaveLength(0);
+    expect(await approve(token, "12", { ai: /name="ai" value="([\d.]+)"/.exec(again)![1] })).toContain("Refunded $12.00");
+  });
+
+  it("declines with a reason, and moves no money", async () => {
+    const a = await account("review-no");
+    await subscribe(a.id, "prod-pro-m");
+    await pay(a.id, "prod-pro-m", "order-no", 1200, 20);
+    const token = await ask(a.session);
+    const sent = await mails(async () => expect(await decide(token, { action: "decline", reason: "You used most of the month." })).toContain("Declined"));
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("we can't refund this payment.\n\nYou used most of the month.");
+    expect(await approve(token, "12")).toContain("Declined");
+    expect(await calls("order-no")).toHaveLength(0);
+    expect(await me(a.session)).toMatchObject({ plan: "pro", refund: { kind: "none" } });
+    expect((await post(a.session, "/v1/billing/refund")).status).toBe(409);
+  });
+
+  it("never pays twice when Polar's answer is lost partway", async () => {
+    const a = await account("review-flaky");
+    await subscribe(a.id, "prod-pro-m");
+    await pay(a.id, "prod-pro-m", "order-flaky", 1200, 2);
+    const token = await ask(a.session);
+    const after = await approve(token, "8");
+    expect(after).toContain("Finish this refund");
+    expect((await me(a.session)).plan).toBe("pro");
+    // It can't be declined now, and a different amount changes nothing.
+    expect(await decide(token, { action: "decline", reason: "no" })).toContain("be declined. Finish it instead");
+    expect(await approve(token, "12")).toContain("Refunded $8.00");
+    expect((await calls("order-flaky")).map((c) => c.body.amount)).toEqual([800]);
+    expect((await me(a.session)).plan).toBe("none");
+  });
+
+  it("changes nothing when Polar can't be reached", async () => {
+    const a = await account("review-noscope");
     await subscribe(a.id, "prod-sync-m");
     await pay(a.id, "prod-sync-m", "order-noscope", 500, 1);
-    expect((await post(a.session, "/v1/billing/refund")).body.result).toBe("asked");
-    expect((await me(a.session)).plan).toBe("sync"); // nothing refunded, so nothing ended
+    const token = await ask(a.session);
+    expect(await open(token)).toContain("Nothing has changed");
+    expect(await approve(token, "5")).toContain("Nothing has changed");
+    expect((await me(a.session)).plan).toBe("sync");
   });
 
   it("ends a refunded plan later when Polar couldn't at first", async () => {
     const a = await account("refund-stuck");
     await subscribe(a.id, "prod-sync-m", "sub-stuck");
     await pay(a.id, "prod-sync-m", "order-stuck", 500, 1);
-    expect((await post(a.session, "/v1/billing/refund")).body.result).toBe("refunded");
+    const token = await ask(a.session);
+    expect(await approve(token, "5")).toContain("couldn't be ended yet");
     expect((await me(a.session)).plan).toBe("sync");
     await finishRefunds(env);
     expect((await calls("sub-stuck")).filter((c) => c.method === "DELETE")).toHaveLength(2);
     expect((await me(a.session)).plan).toBe("none");
     expect(await calls("order-stuck")).toHaveLength(1);
+    expect(await open(token)).toContain("Their plan has ended");
   });
 
-  it("offers nothing to someone who hasn't paid", async () => {
-    const a = await account("refund-unpaid");
+  it("refunds nothing while the bank is deciding a dispute", async () => {
+    const a = await account("review-dispute");
     await subscribe(a.id, "prod-pro-m");
-    expect(await refundOption(env, a.id)).toEqual({ kind: "none", until: null });
-    expect((await post(a.session, "/v1/billing/refund")).status).toBe(409);
+    await pay(a.id, "prod-pro-m", "order-rd", 1200, 2);
+    const token = await ask(a.session);
+    await env.DB.prepare("INSERT INTO disputes (id, user_id, status, amount, created_at, updated_at) VALUES ('dis-review', ?, 'under_review', 1200, 1, 1)").bind(a.id).run();
+    expect(await approve(token, "12")).toContain("their bank is looking into this payment");
+    expect(await calls("order-rd")).toHaveLength(0);
+  });
+
+  it("counts one inbox as one person, whatever alias it signs up with", async () => {
+    expect(inboxOf("Jo.Smith+brew2@googlemail.com")).toBe("josmith@gmail.com");
+    expect(inboxOf("jo.smith+x@uni.edu")).toBe("jo.smith@uni.edu"); // dots matter elsewhere
+    expect(inboxOf("jo.smith@uni.edu")).not.toBe(inboxOf("josmith@uni.edu"));
+
+    const a = await account("alias");
+    await subscribe(a.id, "prod-pro-m");
+    await pay(a.id, "prod-pro-m", "order-alias-1", 1200, 1);
+    expect(await approve(await ask(a.session), "12")).toContain("Refunded $12.00");
+
+    const b = await account("alias+2");
+    await subscribe(b.id, "prod-pro-m");
+    await pay(b.id, "prod-pro-m", "order-alias-2", 1200, 1);
+    expect((await suggestRefund(env, b.id))!.why).toMatch(/another account with the same inbox/);
+  });
+
+  it("needs a working link, for 30 days", async () => {
+    const a = await account("review-link");
+    await subscribe(a.id, "prod-pro-m");
+    await pay(a.id, "prod-pro-m", "order-link", 1200, 2);
+    const token = await ask(a.session);
+    const req = (t: string) => new Request(`https://sync.test/v1/refunds/review?token=${t}`);
+    const res = await reviewRefund(req(token), env);
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(await res.text()).toContain("Refund request");
+    expect(await (await reviewRefund(req(token), env, Date.now() + 31 * DAY)).text()).toContain("doesn't work any more");
+    for (const bad of ["", "nope", `${token}x`, "x".repeat(500)]) {
+      expect(await open(bad)).toContain("doesn't work any more");
+      const press = await call("/v1/refunds/review", { method: "POST", body: new URLSearchParams({ token: bad, action: "approve", amount: "12" }) });
+      expect(await press.text()).toContain("doesn't work any more");
+    }
+    expect(await calls("order-link")).toHaveLength(0);
   });
 });
 

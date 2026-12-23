@@ -605,16 +605,12 @@ async function isBusy(res: Response): Promise<boolean> {
  * request is OpenRouter's own format, so the app only swaps the base URL and
  * sends its BrewLM session in place of a key. Streams pass straight through.
  */
-/** How long a refund's claim holds (refunds.ts): AI waits while it's being refunded. */
-export const REFUND_CLAIM_MS = 2 * 60_000;
-
-/** Is a plan refund going through, or done with the plan not ended yet? AI waits meanwhile. */
-async function refundUnderway(env: Env, userId: string, now: number): Promise<boolean> {
+/** Is a plan refunded but not ended yet (refunds.ts)? AI waits meanwhile. */
+async function refundUnderway(env: Env, userId: string): Promise<boolean> {
   return !!(await env.DB.prepare(
-    `SELECT 1 AS b FROM first_refunds WHERE user_id = ?
-     AND ((refunded_at IS NULL AND claimed_at >= ?) OR (refunded_at IS NOT NULL AND ended_at IS NULL))`
+    "SELECT 1 AS b FROM first_refunds WHERE user_id = ? AND refunded_at IS NOT NULL AND ended_at IS NULL"
   )
-    .bind(userId, now - REFUND_CLAIM_MS)
+    .bind(userId)
     .first());
 }
 
@@ -640,7 +636,7 @@ async function proxy(req: Request, env: Env, user: User, endpoint: string, now =
   // The kill switch, and accounts BrewLM AI is turned off for (aiGuard.ts).
   if (await currentPause(env, now)) return orFail(503, PAUSED_MESSAGE);
   if (await isBlocked(env, user.id)) return orFail(403, BLOCKED_MESSAGE);
-  if (await refundUnderway(env, user.id, now)) return orFail(403, "BrewLM AI is off on this account while your plan is being refunded.");
+  if (await refundUnderway(env, user.id)) return orFail(403, "BrewLM AI is off on this account while your plan is being refunded.");
   // OpenRouter's per-user id, for its abuse checks; the account id is opaque.
   if (endpoint === "chat/completions" || endpoint === "audio/transcriptions") body.user = user.id;
   // Who serves it, and the search engine (the config's prices assume both);

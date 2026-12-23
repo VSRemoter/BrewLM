@@ -2,54 +2,50 @@
  * Cancelling and refunds, without leaving the app (Settings → Sync).
  *
  *   POST /v1/billing/cancel   { resume?: true } → { ok }   stop renewing, or undo that
- *   POST /v1/billing/refund   → { result: "refunded" | "asked" }
+ *   POST /v1/billing/refund   { why? } → { result: "asked" }
  *
  * The refund policy, kept simple so asking us is easier than asking the bank
  * (a dispute costs far more than any plan payment):
- * - Within REFUND_DAYS of an account's first plan payment, everything it paid
- *   for plans goes back in full and the plan ends at once. The admin decides
- *   instead from AUTO_AI_SHARE of a month's AI on (a first week's whole
- *   allowance, AI_RAMP_SHARE), for yearly plans (their fees are large), and
- *   past MAX_AUTO_REFUNDS_PER_DAY automatic refunds a day across everyone,
- *   so nobody drains the AI or cycles payments and gets the money back unseen.
- *   Once per person (one inbox, whatever aliases it signs up with), no
- *   approval needed.
- * - Anything else is emailed to the admin with a suggested amount
- *   (suggestRefund), who refunds it in Polar.
+ * - Every request is emailed to the admin with a suggested amount
+ *   (suggestRefund) and a link to approve or decline it (refundReview.ts).
+ *   Nothing is refunded without them.
+ * - Within REFUND_DAYS of a person's first plan payment, the suggestion is
+ *   everything they paid for plans. Once per person: one inbox, whatever
+ *   aliases it signs up with.
  *
  * Polar doesn't end a subscription when its payment is refunded, so this does:
  * otherwise the next renewal would charge someone who was just refunded. If
  * ending it fails, the hourly cron tries again (finishRefunds).
  */
-import { planSpentSince, reconcile, REFUND_CLAIM_MS, topupLeft } from "./ai";
+import { planSpentSince, reconcile, topupLeft } from "./ai";
 import { AI_MONTHLY } from "./aiConfig";
-import { isBlocked, purchasesBlocked, PURCHASES_BLOCKED_MESSAGE } from "./aiGuard";
-import { inboxOf, type User } from "./auth";
+import { purchasesBlocked, PURCHASES_BLOCKED_MESSAGE } from "./aiGuard";
+import { inboxOf, randomToken, sha256, type User } from "./auth";
 
 export { inboxOf };
 import { refundQuote } from "./billing";
-import { sendAdminEmail, sendUserEmail } from "./email";
+import { sendAdminEmail } from "./email";
 import { polar, PolarError } from "./polar";
 
 export const REFUND_DAYS = 14;
-/** The button refunds by itself only below this share of a month's AI allowance: a first week's whole allowance (AI_RAMP_SHARE) goes to the admin. */
-export const AUTO_AI_SHARE = 0.25;
-/** Automatic refunds a UTC day, across every account; past it the admin decides. Real refunds never come this fast. */
-export const MAX_AUTO_REFUNDS_PER_DAY = 10;
+/** From this share of a month's AI allowance on, a first payment's suggestion says so: a first week's whole allowance (AI_RAMP_SHARE). */
+const HEAVY_AI_SHARE = 0.25;
 /** A renewal counts as barely used below this share of the month's AI. */
 const BARELY_USED = 0.1;
-const DAY = 86_400_000;
-/** A second press within this long of the first waits for it (AI waits too, ai.ts). */
-const CLAIM_MS = REFUND_CLAIM_MS;
+export const DAY = 86_400_000;
 const LIVE = "('active', 'trialing', 'past_due')";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
-const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 export const dollars = (cents: number) => `$${(cents / 100).toFixed(2)}`;
-const date = (ms: number) => new Date(ms).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
+export const date = (ms: number) => new Date(ms).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
 
-interface Order {
+/** The plans' names as customers know them. */
+const PLAN_NAMES: Record<string, string> = { sync: "Sync", plus: "Sync Latte", pro: "AI Tall", max: "AI Latte" };
+export const planName = (plan: string) => PLAN_NAMES[plan] ?? plan;
+
+export interface Order {
   order_id: string;
   plan: string;
   interval: "month" | "year";
@@ -58,7 +54,7 @@ interface Order {
 }
 
 /** Every subscription of the account that still renews or runs, a duplicate included. */
-async function liveSubscriptions(env: Env, userId: string): Promise<string[]> {
+export async function liveSubscriptions(env: Env, userId: string): Promise<string[]> {
   const { results } = await env.DB.prepare(
     `SELECT polar_subscription_id AS id FROM subscriptions WHERE user_id = ?1 AND status IN ${LIVE}
      UNION SELECT polar_subscription_id FROM extra_subscriptions WHERE user_id = ?1 AND status IN ${LIVE}`
@@ -120,13 +116,12 @@ export async function cancelPlan(req: Request, env: Env, user: User): Promise<Re
 /* --------------------------------- refunds -------------------------------- */
 
 export interface RefundOption {
-  /** full: the button refunds by itself; ask: it asks the admin; asked: already did; none: nothing to refund. */
-  kind: "full" | "ask" | "asked" | "none";
-  /** full: until when. */
-  until: number | null;
+  /** ask: the button asks the admin; asked: it's waiting for them; none: nothing to refund, or already decided. ("full", from before every refund was reviewed, is in older apps only.) */
+  kind: "ask" | "asked" | "none";
+  until: null;
 }
 
-async function planOrders(env: Env, userId: string): Promise<Order[]> {
+export async function planOrders(env: Env, userId: string): Promise<Order[]> {
   const { results } = await env.DB.prepare(
     "SELECT order_id, plan, interval, net_amount, paid_at FROM plan_orders WHERE user_id = ? ORDER BY paid_at"
   )
@@ -135,8 +130,8 @@ async function planOrders(env: Env, userId: string): Promise<Order[]> {
   return results;
 }
 
-/** When the person had their full refund, on this account or another one of theirs (null = not yet). */
-async function fullRefundAt(env: Env, userId: string): Promise<{ at: number; here: boolean } | null> {
+/** When the person last had a refund, on this account or another one of theirs (null = never). */
+export async function hadRefund(env: Env, userId: string): Promise<{ at: number; here: boolean } | null> {
   const user = await env.DB.prepare("SELECT email FROM users WHERE id = ?").bind(userId).first<{ email: string }>();
   if (!user) return null;
   const r = await env.DB.prepare(
@@ -147,144 +142,66 @@ async function fullRefundAt(env: Env, userId: string): Promise<{ at: number; her
   return r ? { at: r.at, here: r.user_id === userId } : null;
 }
 
-/** AI used since the first payment, and a month's allowance on the best plan paid for (dollars). */
-async function aiUse(env: Env, userId: string, orders: Order[], now: number): Promise<{ spent: number; monthly: number }> {
+/** AI used since the first of these payments, and a month's allowance on the best plan paid for (dollars). */
+export async function aiUse(env: Env, userId: string, orders: Order[], now: number): Promise<{ spent: number; monthly: number }> {
   const monthly = Math.max(0, ...orders.map((o) => AI_MONTHLY[o.plan] ?? 0));
   return { monthly, spent: monthly > 0 ? await planSpentSince(env, userId, orders[0].paid_at, now) : 0 };
 }
 
-/**
- * What the refund button does for this account now. Throws when the AI use
- * matters and can't be read.
- */
-export async function refundOption(env: Env, userId: string, now = Date.now()): Promise<RefundOption> {
-  const orders = await planOrders(env, userId);
-  const latest = orders.at(-1);
-  const had = await fullRefundAt(env, userId);
+/** Was this asked within REFUND_DAYS of the person's first plan payment ever? */
+export const isFirstPayment = (orders: Order[], had: unknown, askedAt: number) => had === null && askedAt < orders[0].paid_at + REFUND_DAYS * DAY;
+
+/** What the refund button does for this account now. */
+export async function refundOption(env: Env, userId: string): Promise<RefundOption> {
+  const latest = (await planOrders(env, userId)).at(-1);
+  const had = await hadRefund(env, userId);
   if (!latest || (had?.here && latest.paid_at <= had.at)) return { kind: "none", until: null };
-  if (await env.DB.prepare("SELECT 1 FROM refund_asks WHERE order_id = ? AND emailed_at IS NOT NULL").bind(latest.order_id).first())
-    return { kind: "asked", until: null };
-  const until = orders[0].paid_at + REFUND_DAYS * DAY;
-  if (had === null && now < until && !orders.some((o) => o.interval === "year") && !(await autoRefundsSpent(env, now)) && !(await isBlocked(env, userId))) {
-    const { spent, monthly } = await aiUse(env, userId, orders, now);
-    if (monthly === 0 || spent < monthly * AUTO_AI_SHARE) return { kind: "full", until };
-  }
-  return { kind: "ask", until: null };
+  const ask = await env.DB.prepare("SELECT emailed_at, decision FROM refund_asks WHERE order_id = ?")
+    .bind(latest.order_id)
+    .first<{ emailed_at: number | null; decision: string | null }>();
+  return { kind: ask?.decision ? "none" : ask?.emailed_at ? "asked" : "ask", until: null };
 }
 
-/** Has today (UTC) had its MAX_AUTO_REFUNDS_PER_DAY automatic refunds already? */
-async function autoRefundsSpent(env: Env, now: number): Promise<boolean> {
-  const day = Math.floor(now / DAY) * DAY;
-  const row = await env.DB.prepare("SELECT count(*) AS n FROM first_refunds WHERE refunded_at >= ?").bind(day).first<{ n: number }>();
-  return (row?.n ?? 0) >= MAX_AUTO_REFUNDS_PER_DAY;
+/** The longest answer to "What went wrong?" kept. */
+export const WHY_MAX = 1000;
+
+/** Text someone typed, safe to put in an email or on the review page: at most WHY_MAX characters, nothing invisible. */
+export function cleanText(v: unknown): string {
+  if (typeof v !== "string") return "";
+  return v
+    .slice(0, WHY_MAX)
+    .replace(/\r\n?/g, "\n")
+    // Control characters and invisible direction marks could disguise what the text says.
+    .replace(/[^\P{C}\n]/gu, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/** The answer to "What went wrong?" (optional), quoted for the admin's email; "" without one. */
+export function quoteWhy(why: unknown): string {
+  const text = cleanText(why);
+  return text ? `\n\nWhat went wrong, in their words:\n${text.split("\n").map((l) => `> ${l}`).join("\n")}` : "";
+}
+
+/** Is a bank deciding one of the account's payments? Polar refuses refunds of it meanwhile. */
+export async function disputeOpen(env: Env, userId: string): Promise<boolean> {
+  return !!(await env.DB.prepare("SELECT 1 FROM disputes WHERE user_id = ? AND status IN ('needs_response', 'under_review')").bind(userId).first());
 }
 
 /** POST /v1/billing/refund */
-export async function requestRefund(env: Env, user: User, now = Date.now()): Promise<Response> {
-  const open = await env.DB.prepare("SELECT 1 FROM disputes WHERE user_id = ? AND status IN ('needs_response', 'under_review')")
-    .bind(user.id)
-    .first();
-  // Polar refuses refunds of a disputed payment: the bank is deciding it.
-  if (open) return json({ error: "Your bank is already looking into this payment, so it can't be refunded here. Write to contact@brewlm.com if you need help." }, 409);
-  const option = await refundOption(env, user.id, now).catch((e): RefundOption => {
-    console.error(`refund option ${user.id}: ${errorText(e)}`);
-    return { kind: "ask", until: null }; // AI use unknown: a person looks at it
-  });
-  if (option.kind === "none") return json({ error: "There's no plan payment to refund." }, 409);
-  if (option.kind === "asked") return json({ result: "asked" });
-  let problem: string | undefined;
-  if (option.kind === "full") {
-    const done = await refundInFull(env, user, now);
-    if (done instanceof Response) return done;
-    problem = done.problem;
-  }
-  return askAdmin(env, user, now, problem);
-}
-
-/**
- * Refunds every plan payment of the account and ends its plan. Returns the
- * problem instead when Polar wouldn't, for the admin to sort out: the person
- * asking still gets an answer, and never a dead end.
- */
-async function refundInFull(env: Env, user: User, now: number): Promise<Response | { problem?: string }> {
-  // One statement, so requests at the same moment can't all pass: no other
-  // account of the same inbox refunded or being refunded, and today's
-  // automatic refunds (those under way included) under the limit.
-  const claim = await env.DB.prepare(
-    `INSERT INTO first_refunds (user_id, claimed_at, subscriptions, inbox)
-     SELECT ?1, ?2, ?3, ?5
-     WHERE NOT EXISTS (SELECT 1 FROM first_refunds WHERE inbox = ?5 AND user_id != ?1 AND (refunded_at IS NOT NULL OR claimed_at >= ?4))
-       AND (SELECT count(*) FROM first_refunds WHERE user_id != ?1 AND (refunded_at >= ?6 OR (refunded_at IS NULL AND claimed_at >= ?4))) < ?7
-     ON CONFLICT (user_id) DO UPDATE SET claimed_at = ?2, subscriptions = ?3
-     WHERE first_refunds.refunded_at IS NULL AND first_refunds.claimed_at < ?4`
-  )
-    .bind(user.id, now, JSON.stringify(await liveSubscriptions(env, user.id)), now - CLAIM_MS, inboxOf(user.email), Math.floor(now / DAY) * DAY, MAX_AUTO_REFUNDS_PER_DAY)
-    .run();
-  if (claim.meta.changes === 0) {
-    const mine = await env.DB.prepare("SELECT 1 AS b FROM first_refunds WHERE user_id = ? AND refunded_at IS NULL AND claimed_at >= ?")
-      .bind(user.id, now - CLAIM_MS)
-      .first();
-    if (mine) return json({ error: "Your refund is already on its way. Give it a minute." }, 409);
-    return {}; // another account of theirs, or today's limit: the admin decides
-  }
-
-  const orders = await planOrders(env, user.id);
-  // A second look at AI use now that the claim holds AI off (ai.ts): spending
-  // between the button's check and the claim can't slip through.
-  const use = await aiUse(env, user.id, orders, now).catch(() => null);
-  if (!use || (use.monthly > 0 && use.spent >= use.monthly * AUTO_AI_SHARE)) {
-    await env.DB.prepare("UPDATE first_refunds SET claimed_at = 0 WHERE user_id = ? AND refunded_at IS NULL").bind(user.id).run();
-    return {};
-  }
-
-  let total = 0;
-  try {
-    for (const o of orders) {
-      // Polar's own count of what's left to refund, so a retry never pays twice.
-      const left = Number((await polar(env, `/v1/orders/${encodeURIComponent(o.order_id)}`, undefined, "GET")).refundable_amount);
-      if (!Number.isFinite(left)) throw new Error(`order ${o.order_id}: no refundable amount`);
-      total += o.net_amount;
-      if (left <= 0) continue;
-      const refund = await polar(env, "/v1/refunds/", {
-        order_id: o.order_id,
-        reason: "customer_request",
-        amount: left, // before tax: Polar refunds the tax with it
-        comment: `Full refund within ${REFUND_DAYS} days, from the app`,
-      });
-      if (refund.status === "failed" || refund.status === "canceled") throw new Error(`order ${o.order_id}: refund ${String(refund.status)}`);
-    }
-  } catch (e) {
-    console.error(`refund ${user.id}: ${errorText(e)}`);
-    return { problem: errorText(e) };
-  }
-  await env.DB.prepare("UPDATE first_refunds SET refunded_at = ?, net_amount = ? WHERE user_id = ?").bind(now, total, user.id).run();
-  const ended = await endRefunded(env, user.id);
-
-  const mails = [
-    sendUserEmail(
-      env,
-      user.email,
-      "Your BrewLM refund",
-      `We've refunded your BrewLM plan in full: ${dollars(total)}, plus any tax you paid. It goes back to the card you paid with, usually within 10 days depending on your bank.
-
-Your plan has ended and you won't be charged again. Everything on your devices stays where it is.
-
-If something didn't work for you, just reply and tell us. Thanks for trying BrewLM.`
-    ),
-    sendAdminEmail(
-      env,
-      `BrewLM: refunded ${user.email}`,
-      `${user.email} used the refund button within ${REFUND_DAYS} days of their first payment: ${dollars(total)} before tax (${orders.map((o) => `${o.plan}, ${o.interval}ly, ${o.order_id}`).join("; ")}).
-
-${ended ? "Their plan has ended. Nothing to do." : "Their plan couldn't be ended yet. The server tries again every hour; if it's still active in Polar tomorrow, cancel it there so they aren't charged again."}`
-    ),
-  ];
-  for (const r of await Promise.allSettled(mails)) if (r.status === "rejected") console.error(`refund email: ${errorText(r.reason)}`);
-  return json({ result: "refunded" });
+export async function requestRefund(req: Request, env: Env, user: User, now = Date.now()): Promise<Response> {
+  const body = await req.json<{ why?: unknown } | null>().catch(() => null); // older apps send nothing
+  if (await disputeOpen(env, user.id))
+    return json({ error: "Your bank is already looking into this payment, so it can't be refunded here. Write to contact@brewlm.com if you need help." }, 409);
+  const { kind } = await refundOption(env, user.id);
+  if (kind === "none")
+    return json({ error: "There's no plan payment left to refund. If you've had a reply from us about it, just answer that email." }, 409);
+  if (kind === "asked") return json({ result: "asked" });
+  return askAdmin(env, user, now, cleanText(body?.why));
 }
 
 /** Ends the subscriptions a refund covers. False when Polar couldn't; the cron tries again. */
-async function endRefunded(env: Env, userId: string): Promise<boolean> {
+export async function endRefunded(env: Env, userId: string): Promise<boolean> {
   const row = await env.DB.prepare("SELECT subscriptions FROM first_refunds WHERE user_id = ? AND refunded_at IS NOT NULL AND ended_at IS NULL")
     .bind(userId)
     .first<{ subscriptions: string }>();
@@ -318,28 +235,30 @@ export async function finishRefunds(env: Env): Promise<void> {
   for (const r of results) await endRefunded(env, r.user_id);
 }
 
-/** What the policy suggests refunding of the latest payment, in cents before tax, and why. */
-export async function suggestRefund(env: Env, userId: string, now = Date.now()): Promise<{ cents: number; why: string } | null> {
+/**
+ * What the policy suggests refunding, in cents before tax, and why: of the
+ * latest payment, or of everything paid within REFUND_DAYS of the first one.
+ * Those days count to when they asked, however long the answer takes.
+ */
+export async function suggestRefund(env: Env, userId: string, now = Date.now(), askedAt = now): Promise<{ cents: number; why: string } | null> {
   const quote = await refundQuote(env, userId, now);
   if (!quote) return null;
   const left = quote.paidCents - quote.alreadyRefundedCents;
-  const had = await fullRefundAt(env, userId);
-  const recent = now < quote.paidAt + REFUND_DAYS * DAY;
+  const had = await hadRefund(env, userId);
+  const recent = askedAt < quote.paidAt + REFUND_DAYS * DAY;
   const orders = await planOrders(env, userId);
-  if (had === null && now < orders[0].paid_at + REFUND_DAYS * DAY) {
+  if (isFirstPayment(orders, had, askedAt)) {
     const { spent, monthly } = await aiUse(env, userId, orders, now);
-    if (monthly > 0 && spent >= monthly * AUTO_AI_SHARE)
-      return {
-        cents: left,
-        why: `their first payment, less than ${REFUND_DAYS} days old, but they've used $${spent.toFixed(2)} of AI (a month's allowance is $${monthly.toFixed(2)}), so it wasn't refunded automatically. Refunding it in full is usually still cheaper than a dispute; say no if it looks like abuse.`,
-      };
-    const reason = orders.some((o) => o.interval === "year")
-      ? "It's a yearly plan, so it comes to you"
-      : (await autoRefundsSpent(env, now))
-        ? `Today's automatic refunds reached their limit (${MAX_AUTO_REFUNDS_PER_DAY}), so it comes to you`
-        : null;
-    if (reason)
-      return { cents: left, why: `their first payment, less than ${REFUND_DAYS} days old: refund it in full. ${reason}; say no if it looks like abuse.` };
+    const all = orders.reduce((n, o) => n + o.net_amount, 0) - quote.alreadyRefundedCents;
+    const heavy = monthly > 0 && spent >= monthly * HEAVY_AI_SHARE;
+    return {
+      cents: all,
+      why: `their first payment, asked for within ${REFUND_DAYS} days, which your terms normally refund in full. ${
+        heavy
+          ? `They've used $${spent.toFixed(2)} of AI, though (a month's allowance is $${monthly.toFixed(2)}), so you may take that off. A full refund is usually still cheaper than a dispute`
+          : "Say no only if it looks like abuse"
+      }.`,
+    };
   }
   if (had === null && recent) {
     if (quote.interval === "year") return { cents: left, why: `a yearly payment less than ${REFUND_DAYS} days old: refund it in full` };
@@ -347,7 +266,7 @@ export async function suggestRefund(env: Env, userId: string, now = Date.now()):
     if (monthly === 0 || (await planSpentSince(env, userId, quote.paidAt, now)) < monthly * BARELY_USED)
       return { cents: left, why: `a payment less than ${REFUND_DAYS} days old that was barely used: refund it in full` };
   }
-  const again = had !== null ? ` They already had a full refund on ${date(had.at)}${had.here ? "" : ", on another account with the same inbox"}.` : "";
+  const again = had !== null ? ` They already had a refund on ${date(had.at)}${had.here ? "" : ", on another account with the same inbox"}.` : "";
   if (quote.interval === "year")
     return { cents: quote.refundCents, why: `a yearly payment, less the larger of the time used and the AI used.${again}` };
   return {
@@ -372,40 +291,40 @@ export async function suggestTopupRefunds(env: Env, userId: string, now = Date.n
   });
 }
 
-async function askAdmin(env: Env, user: User, now: number, problem?: string): Promise<Response> {
+/** How long the review link works. */
+export const REVIEW_DAYS = 30;
+
+/** Emails the admin the request, with the link that decides it. */
+async function askAdmin(env: Env, user: User, now: number, why: string): Promise<Response> {
   const order = (await planOrders(env, user.id)).at(-1)!;
-  await env.DB.prepare("INSERT OR IGNORE INTO refund_asks (order_id, user_id, created_at) VALUES (?, ?, ?)").bind(order.order_id, user.id, now).run();
   const s = await suggestRefund(env, user.id, now).catch((e) => {
     console.error(`refund suggestion ${user.id}: ${errorText(e)}`);
     return null;
   });
-  const topups = await suggestTopupRefunds(env, user.id, now).catch((e) => {
-    console.error(`refund request top-ups ${user.id}: ${errorText(e)}`);
-    return [];
-  });
-  const advice = problem
-    ? `This one should have been refunded in full automatically (first payment, under ${REFUND_DAYS} days old), but Polar said:
-
-  ${problem}
-
-Check each of their orders in Polar first, in case part of it went through, then refund the rest in full.`
-    : s
-      ? `Suggested: ${dollars(s.cents)} before tax. It's ${s.why}`
-      : "No suggestion: the server couldn't work out how much they've used. The daily AI summary or OpenRouter can tell you.";
+  const token = randomToken();
+  await env.DB.prepare("INSERT OR IGNORE INTO refund_asks (order_id, user_id, created_at) VALUES (?, ?, ?)").bind(order.order_id, user.id, now).run();
+  // Two presses at once send one email: a second link would replace the first.
+  const mine = await env.DB.prepare("UPDATE refund_asks SET emailed_at = ?, token_hash = ?, why = ? WHERE order_id = ? AND emailed_at IS NULL")
+    .bind(now, await sha256(token), why || null, order.order_id)
+    .run();
+  if (mine.meta.changes === 0) return json({ result: "asked" });
   try {
     await sendAdminEmail(
       env,
       `BrewLM: ${user.email} asked for a refund`,
-      `${user.email} asked for a refund of their ${order.plan} payment (${order.interval}ly, ${dollars(order.net_amount)} before tax, ${date(order.paid_at)}).
+      `${user.email} asked for a refund of their ${planName(order.plan)} payment (${order.interval}ly, ${dollars(order.net_amount)} before tax, ${date(order.paid_at)}).${quoteWhy(why)}
 
-${advice}
-${topups.length ? `\nThey also bought AI top-ups in the last ${REFUND_DAYS} days. If that's what they mean, refund the unused part:\n${topups.map((t) => `  ${t.order_id}: ${dollars(t.cents)} of ${dollars(t.paid)}`).join("\n")}\n` : ""}
-In Polar: Orders → ${order.order_id} → Refund. A refund doesn't end the plan, so cancel the subscription there too if they're leaving. Then write to ${user.email}: the sooner they hear back, the less likely they are to dispute it with their bank.`
+${s ? `Suggested: ${dollars(s.cents)} before tax. It's ${s.why}` : "No suggestion: the server couldn't work out how much they've used. Opening the link tries again."}
+
+Approve or decline it here (only you have this link; it works for ${REVIEW_DAYS} days):
+${env.PUBLIC_URL.replace(/\/$/, "")}/v1/refunds/review?token=${token}
+
+Opening it does nothing by itself. The sooner they hear back, the less likely they are to dispute it with their bank.`
     );
   } catch (e) {
     console.error(`refund request email: ${errorText(e)}`);
+    await env.DB.prepare("UPDATE refund_asks SET emailed_at = NULL WHERE order_id = ?").bind(order.order_id).run();
     return json({ error: "Your request didn't go through. Write to contact@brewlm.com and we'll sort it out." }, 502);
   }
-  await env.DB.prepare("UPDATE refund_asks SET emailed_at = ? WHERE order_id = ?").bind(now, order.order_id).run();
   return json({ result: "asked" });
 }

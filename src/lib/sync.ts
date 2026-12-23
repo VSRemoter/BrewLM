@@ -108,9 +108,9 @@ export interface AccountInfo {
   /** Whether BrewLM AI and the AI Tall and AI Latte plans are offered to this account (the server's for-sale switch). */
   aiForSale?: boolean;
   /**
-   * Paid plans: what "Get a refund" does now. full: refunds everything at once
-   * (until `until`); ask: sends a request to BrewLM; asked: one is waiting;
-   * none: nothing was paid. Missing on older servers, which can't cancel either.
+   * Paid plans: what "Get a refund" does now. ask: sends a request to BrewLM;
+   * asked: one is waiting; none: nothing to refund. full: refunds everything at
+   * once (older servers only). Missing on even older ones, which can't cancel either.
    */
   refund?: { kind: "full" | "ask" | "asked" | "none"; until: number | null } | null;
 }
@@ -1807,11 +1807,11 @@ export async function cancelPlan(resume = false): Promise<void> {
 
 /**
  * Ask for a refund. "refunded": all of it is on its way back and the plan has
- * ended; "asked": BrewLM will answer by email.
+ * ended; "asked": BrewLM will answer by email. `why` is what they say went wrong, if anything.
  */
-export async function requestRefund(): Promise<"refunded" | "asked"> {
+export async function requestRefund(why = ""): Promise<"refunded" | "asked"> {
   if (!account) throw new Error("Sign in first.");
-  const { result } = await accountApi<{ result: "refunded" | "asked" }>("/v1/billing/refund", "POST", undefined, account.session);
+  const { result } = await accountApi<{ result: "refunded" | "asked" }>("/v1/billing/refund", "POST", { why: why.trim() }, account.session);
   await refreshAccount().catch(() => {});
   return result;
 }

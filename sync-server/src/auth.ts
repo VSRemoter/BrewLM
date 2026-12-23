@@ -76,7 +76,7 @@ export async function sha256(s: string): Promise<string> {
   return [...d].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function randomToken(): string {
+export function randomToken(): string {
   const b = crypto.getRandomValues(new Uint8Array(32));
   return btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
@@ -87,7 +87,7 @@ const json = (body: unknown, status = 200) =>
     headers: { "content-type": "application/json", "cache-control": "no-store" },
   });
 
-function escapeHtml(s: string): string {
+export function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
 
@@ -226,7 +226,7 @@ function confirmPage(env: Env, row: { email: string; code: string }, token: stri
  * Where the button leads. A plain page at its own address: answering the form
  * itself made Safari ask to send the form again each time it reopened the tab.
  */
-const seeOther = (path: string) => new Response(null, { status: 303, headers: { location: path, "cache-control": "no-store" } });
+export const seeOther = (path: string) => new Response(null, { status: 303, headers: { location: path, "cache-control": "no-store" } });
 
 export function signInDone(): Response {
   return page("Signed in", `<h1>You're signed in</h1><p>You can close this page and return to BrewLM.</p>`);
